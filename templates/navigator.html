@@ -16,9 +16,9 @@
   </section>
   <section class="nv-bottom">
     <article class="nv-card nv-panel"><header class="nv-exceptions-header"><h2>비정상 진행 현황</h2><span id="nv-exception-count" class="nv-muted"></span><div class="nv-panel-actions"><button type="button" id="nv-download" class="nv-excel-download" data-export="{{ url_for('navigator.export_exceptions') }}" disabled><img src="{{ url_for('static', filename='icons/excel-icon.png') }}" width="16" height="16" alt="" aria-hidden="true"><span id="nv-download-label">엑셀 다운로드</span></button><button data-dialog="exceptions" class="nv-link">전체 보기 ›</button></div></header><div id="nv-exceptions" class="nv-table-wrap"></div></article>
-    <article class="nv-card nv-panel"><header><h2>협력사 상태 조회</h2><form id="nv-search"><input id="nv-search-input" type="search" placeholder="협력사명 검색" aria-label="협력사명 검색" maxlength="100"><button type="submit" aria-label="협력사 검색"><i class="bi bi-search" aria-hidden="true"></i></button></form></header><div id="nv-partner" class="nv-partner"></div></article>
+    <article class="nv-card nv-panel"><header><h2>협력사 상태 조회</h2><form id="nv-search"><input id="nv-search-input" type="search" placeholder="업체명 / 사업자번호" aria-label="협력사명 또는 사업자번호 검색" maxlength="100"><button type="submit" aria-label="협력사 검색"><i class="bi bi-search" aria-hidden="true"></i></button></form></header><div id="nv-partner" class="nv-partner"></div></article>
   </section>
 </main>
 <dialog id="nv-dialog" aria-labelledby="nv-dialog-title"><header><h2 id="nv-dialog-title"></h2><button type="button" id="nv-close" class="nv-dialog-close" aria-label="닫기" title="닫기"><span aria-hidden="true">✕</span></button></header><div id="nv-dialog-body"></div></dialog>
-<script src="{{ url_for('static', filename='js/navigator.js', v='fixed-sites-2') }}" defer></script>
+<script src="{{ url_for('static', filename='js/navigator.js', v='partner-roster-1') }}" defer></script>
 {% endblock %}

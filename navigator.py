@@ -37,6 +37,11 @@ def dashboard_site_order(entry):
     return len(SITE_ORDER)
 
 
+def partner_number(value):
+    value = value.strip()
+    return re.sub(r'[-\s]', '', value) if re.fullmatch(r'[0-9\s-]+', value) else value
+
+
 def load_settings(path=None):
     config = configparser.ConfigParser(interpolation=None)
     config.optionxform = str
@@ -271,6 +276,9 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
     statuses = settings['statuses']
     keys = [s['key'] for s in statuses]
     groups = {'work': {}, 'sites': {}, 'partners': {}}
+    master_work = 'contract_evaluation'
+    use_contract_roster = any(work['id'].casefold() == master_work for work in settings.get('works', []))
+    roster = {}
     total = {key: 0 for key in keys}
     gate = {'completed': 0, 'incomplete': 0}
     seen = set()
@@ -308,7 +316,17 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
         gate['incomplete'] += gi
         for key in keys:
             total[key] += counts[key]
-        group_keys = [('work', work_id, work_name), ('partners', partner_id, text_value(row['partner_name']))]
+        partner_name = ' '.join(text_value(row['partner_name']).split())
+        partner_ids = [partner_id]
+        if use_contract_roster:
+            partner_ids = list(dict.fromkeys(filter(None, map(partner_number, partner_id.split(',')))))
+            if work_id.casefold() == master_work:
+                if ',' in partner_id:
+                    raise ValueError('Expected a single contract evaluation partner_id')
+                if partner_ids:
+                    roster.setdefault(partner_ids[0], partner_name)
+        group_keys = [('work', work_id, work_name)]
+        group_keys.extend(('partners', number, partner_name) for number in partner_ids)
         site_names = sites if sites is not None else ((site,) if site else ())
         group_keys.extend(('sites', name, name) for name in dict.fromkeys(map(dashboard_site_name, site_names)))
         for group_name, group_key, group_label in group_keys:
@@ -328,6 +346,10 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
                 detail = details.setdefault(detail_key, new_entry(work_id, work_name))
                 detail['site'] = site
                 add_counts(detail, counts, gc, gi)
+    if use_contract_roster:
+        groups['partners'] = {number: groups['partners'][number] for number in roster}
+        for number, name in roster.items():
+            groups['partners'][number]['name'] = name
     for mapping in groups.values():
         for entry in mapping.values():
             entry['sites'] = sorted(entry['sites'])

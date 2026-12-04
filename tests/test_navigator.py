@@ -243,6 +243,39 @@ class NavigatorWorkScopeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build([self.company(site='A'), self.company(site='B')])
 
+    def test_contract_roster_allocates_joint_work_only_to_known_numbers(self):
+        self.settings['works'][0]['id'] = 'contract_evaluation'
+        self.settings['works'][1]['split_sites'] = True
+        companies = [self.company(partner_name='한양이엔지(주)', partner_id='012-34-56789'),
+                     self.company(partner_name='한양이엔지(주)', partner_id='5555555555'),
+                     self.company(partner_name='Hidden', partner_id='8888888888', owner_login_id='bob')]
+        sites = [dict(fixture(), partner_name='한양,백산,기타', site='기흥,화성',
+                      partner_id='0123456789, 5555555555,012-34-56789,9999999999,8888888888,'),
+                 dict(fixture(), partner_name='한양이엔지(주)', partner_id='9999999999', site='기흥'),
+                 dict(fixture(), partner_id='0123456789', owner_login_id='bob')]
+        self.settings['works'][1]['enabled'] = True
+        self.settings['works'].reverse()
+        def runner(sql, source):
+            rows = companies if sql == 'COMPANY' else sites
+            return rows, list(rows[0])
+        result = navigator.build_dashboard(self.settings, 1, 'alice', 'D1', runner)
+        self.assertEqual(result['summary']['partners'], 2)
+        self.assertEqual({entry['id'] for entry in result['partners']}, {'0123456789', '5555555555'})
+        for partner in result['partners']:
+            self.assertEqual(partner['name'], '한양이엔지(주)')
+            self.assertEqual(partner['total'], 20)
+            self.assertEqual([entry['total'] for entry in partner['site_work']], [10])
+        self.assertEqual(result['summary']['total'], 40)
+        self.assertEqual({entry['name']: entry['total'] for entry in result['sites']}, {'기흥': 20, '화성': 10})
+        self.assertEqual(result['gate'], {'completed': 4, 'incomplete': 2})
+
+    def test_no_visible_contracts_means_no_managed_partners(self):
+        self.settings['works'][0]['id'] = 'contract_evaluation'
+        result = self.build([], [fixture()])
+        self.assertEqual(result['partners'], [])
+        self.assertEqual(result['summary']['partners'], 0)
+        self.assertEqual(result['summary']['total'], 10)
+
     def test_split_contract_sites_only_changes_site_totals(self):
         self.settings['works'][0]['split_sites'] = True
         rows = [self.company(site=site, contract_id=str(index), gate_completed=1, gate_incomplete=0)

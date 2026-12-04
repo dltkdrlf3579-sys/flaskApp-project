@@ -109,9 +109,6 @@
     body.scrollTop = 0;
     body.scrollLeft = 0;
   }
-  function partnerContext(partner) {
-    return [...(partner.company_work.length ? ['업체 공통'] : []), ...partner.sites].join(' · ');
-  }
   function partnerDetails(partner) {
     const nodes = [];
     if (partner.company_work.length) {
@@ -145,7 +142,7 @@
       openDialog(`${partner.name} · 업무 현황`, partnerDetails(partner));
     });
     foot.append(el('span', `Gate 미완료 ${count(partner.gate_incomplete)}`, partner.gate_incomplete ? 'nv-danger' : ''), detail);
-    target.replaceChildren(heading, el('div', partnerContext(partner), 'nv-partner-info'), stats, track(partner.counts, false), foot);
+    target.replaceChildren(heading, el('div', `사업자번호 ${partner.id}`, 'nv-partner-info'), stats, track(partner.counts, false), foot);
   }
   function updateDownload() {
     const button = $('nv-download');
@@ -232,11 +229,12 @@
   $('nv-search').addEventListener('submit', event => {
     event.preventDefault();
     if (!data) return;
-    const query = $('nv-search-input').value.trim().toLocaleLowerCase();
-    const matches = data.partners.filter(p => p.name.toLocaleLowerCase().includes(query));
+    const query = $('nv-search-input').value.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+    const number = query.replace(/[-\s]/g, '');
+    const matches = data.partners.filter(p => p.name.toLocaleLowerCase().includes(query) || p.id === number);
     if (matches.length === 1) { showPartner(matches[0]); return; }
     const nodes = matches.map(p => {
-      const button = el('button', `${p.name} · ${partnerContext(p)} · 전체 ${count(p.total)}`, 'nv-result');
+      const button = el('button', `${p.name} · ${p.id} · 전체 ${count(p.total)}`, 'nv-result');
       button.addEventListener('click', () => { showPartner(p); $('nv-dialog').close(); });
       return button;
     });
