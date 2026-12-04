@@ -21,7 +21,7 @@ EXCEPTION_FIELDS = ('exception_id', 'partner_id', 'partner_name', 'work_name',
                     'issue', 'status', 'category', 'owner_name', 'owner_login_id', 'owner_dept_id')
 EXCEPTION_PRIVATE_COLUMNS = {'owner_login_id', 'owner_dept_id'}
 LOCAL_TIMEZONE = timezone(timedelta(hours=9))
-SITE_ORDER = ('기흥', '화성', '평택', '천안', '온양', '수원')
+SITE_ORDER = ('기흥', '화성', '평택', '천안', '온양', '수원', '미확정')
 
 
 def dashboard_site_name(name):
@@ -34,7 +34,7 @@ def dashboard_site_order(entry):
     name = entry['name']
     if name in SITE_ORDER:
         return SITE_ORDER.index(name)
-    return len(SITE_ORDER) + (name == '미확정')
+    return len(SITE_ORDER)
 
 
 def load_settings(path=None):
@@ -365,7 +365,7 @@ def dashboard():
         return denied
     from audit_logger import record_menu_view
     record_menu_view(MENU_CODE)
-    return render_template('navigator.html')
+    return render_template('navigator.html', site_order=SITE_ORDER)
 
 
 @navigator_bp.get('/api/ax-ehs-navigator/dashboard')

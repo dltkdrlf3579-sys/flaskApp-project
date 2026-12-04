@@ -1,6 +1,8 @@
 (() => {
   'use strict';
   const root = document.getElementById('navigator');
+  const siteOrder = JSON.parse(root.dataset.siteOrder);
+  const mainSiteOrder = siteOrder.filter(name => name !== '미확정');
   const $ = id => document.getElementById(id);
   const fmt = value => Number(value).toLocaleString('ko-KR');
   const count = value => `${fmt(value)}건`;
@@ -76,9 +78,13 @@
     tableNode.append(head, body);
     return tableNode;
   }
-  function siteTable(rows) {
+  function siteTable(includeOtherSites = false) {
+    const sitesByName = new Map(data.sites.map(row => [row.name, row]));
+    const names = includeOtherSites ? siteOrder : mainSiteOrder;
+    const rows = names.map(name => sitesByName.get(name) || {name, total: 0, counts: {}});
+    if (includeOtherSites) rows.push(...data.sites.filter(row => !siteOrder.includes(row.name)));
     const result = table(['사업장', '대상', ...data.statuses.map(s => s.label)],
-      rows.map(r => [r.name, fmt(r.total), ...data.statuses.map(s => fmt(r.counts[s.key]))]));
+      rows.map(r => [r.name, fmt(r.total), ...data.statuses.map(s => fmt(r.counts[s.key] ?? 0))]));
     result.style.minWidth = `${(data.statuses.length + 2) * 62}px`;
     return result;
   }
@@ -170,10 +176,9 @@
     }));
     $('nv-legend').replaceChildren(...legend().childNodes);
     const rowLimit = window.innerHeight < 800 ? 3 : 4;
-    const sitePreviewLimit = 6;
     $('nv-work').replaceChildren(bars(data.work.slice(0, rowLimit)));
-    if (data.sites.length) $('nv-sites').replaceChildren(siteTable(data.sites.slice(0, sitePreviewLimit)));
-    else empty($('nv-sites'), data.site_work_linked ? '조회 범위에 해당하는 데이터가 없습니다.' : '사업장 단위 업무가 아직 연계되지 않았습니다.');
+    if (data.site_work_linked || data.sites.length) $('nv-sites').replaceChildren(siteTable());
+    else empty($('nv-sites'), '사업장 단위 업무가 아직 연계되지 않았습니다.');
     const gateTotal = data.gate.completed + data.gate.incomplete;
     $('nv-gate-total').textContent = count(gateTotal);
     $('nv-gate-completed').textContent = count(data.gate.completed);
@@ -187,13 +192,13 @@
     updateDownload();
     showPartner(selectedPartner || data.partners[0]);
     document.querySelector('[data-dialog="work"]').hidden = data.work.length <= rowLimit && data.statuses.length <= 3;
-    document.querySelector('[data-dialog="sites"]').hidden = !data.sites.length || (data.sites.length <= sitePreviewLimit && data.statuses.length <= 2);
+    document.querySelector('[data-dialog="sites"]').hidden = !data.site_work_linked && !data.sites.length;
   }
   document.querySelectorAll('[data-dialog]').forEach(button => button.addEventListener('click', () => {
     if (!data) return;
     const type = button.dataset.dialog;
     if (type === 'work') openDialog('업무별 현황', [legend(), bars(data.work), table(['업무', ...data.statuses.map(s => s.label)], data.work.map(r => [r.name, ...data.statuses.map(s => fmt(r.counts[s.key]))]))]);
-    if (type === 'sites') openDialog('사업장별 업무 현황', [el('p', '사업장 단위 업무 기준', 'nv-muted'), siteTable(data.sites)]);
+    if (type === 'sites') openDialog('사업장별 업무 현황', [el('p', '사업장 단위 업무 기준', 'nv-muted'), siteTable(true)]);
     if (type === 'exceptions') openDialog('비정상 진행 현황', [data.exceptions.length ? exceptionTable(data.exceptions) : el('p', data.exceptions_linked ? '비정상 진행 항목이 없습니다.' : '아직 연계되지 않은 항목입니다.', 'nv-empty')]);
   }));
   $('nv-close').addEventListener('click', () => $('nv-dialog').close());

@@ -279,7 +279,7 @@ class NavigatorWorkScopeTests(unittest.TestCase):
         result = self.build([], [dict(fixture(), site=name) for name in names])
         self.assertEqual([(row['name'], row['total']) for row in result['sites']],
                          [('기흥', 10), ('화성', 10), ('평택', 10), ('천안', 10), ('온양', 10),
-                          ('수원', 40), ('기흥(SAIT)', 10), ('미확정', 10)])
+                          ('수원', 40), ('미확정', 10), ('기흥(SAIT)', 10)])
         self.assertEqual(result['summary']['total'], 100)
         self.assertEqual(result['work'][0]['total'], 100)
 
