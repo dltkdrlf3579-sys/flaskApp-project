@@ -9,8 +9,11 @@ import logging
 from numbers import Number
 from pathlib import Path
 import re
+import threading
+from time import monotonic
 
-from flask import Blueprint, jsonify, render_template, send_file, session
+from flask import Blueprint, current_app, jsonify, render_template, send_file, session
+from werkzeug.serving import is_running_from_reloader
 from permission_helpers import enforce_permission, get_user_permission_level
 
 navigator_bp = Blueprint('navigator', __name__)
@@ -380,6 +383,65 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
     }
 
 
+def load_dashboard_snapshot():
+    settings = load_settings()
+    results = {}
+
+    def collect(sql, source):
+        if (source, sql) not in results:
+            results[source, sql] = query_rows(sql, source)
+        return results[source, sql]
+
+    full = build_dashboard(settings, 3, runner=collect)
+    return settings, results, full
+
+
+class NavigatorSnapshots:
+    interval = 600
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.worker = None
+        self.snapshot = None
+        self.failed = False
+
+    def start(self):
+        with self.lock:
+            if self.worker is None:
+                self.worker = threading.Thread(target=self.run, name='navigator-refresh', daemon=True)
+                self.worker.start()
+
+    def run(self):
+        while not self.stopped.is_set():
+            started = monotonic()
+            try:
+                snapshot = load_dashboard_snapshot()
+            except Exception:
+                logger.exception('Navigator background refresh failed')
+                with self.lock:
+                    self.failed = True
+                delay = 60
+            else:
+                with self.lock:
+                    self.snapshot, self.failed = snapshot, False
+                logger.info('Navigator refreshed in %.1fs', monotonic() - started)
+                delay = max(1, self.interval - (monotonic() - started))
+            self.stopped.wait(delay)
+
+    def read(self):
+        with self.lock:
+            return self.snapshot, self.failed
+
+
+@navigator_bp.record_once
+def init_navigator_snapshots(state):
+    cache = NavigatorSnapshots()
+    state.app.extensions['navigator_snapshots'] = cache
+    if not state.app.testing and (not state.app.debug or is_running_from_reloader()):
+        cache.start()
+
+
 @navigator_bp.get('/ax-ehs-navigator')
 def dashboard():
     denied = enforce_permission(MENU_CODE, 'view')
@@ -396,9 +458,22 @@ def dashboard_data():
     if denied is not None:
         return denied
     try:
-        payload = build_dashboard(load_settings(), get_user_permission_level(MENU_CODE, 'read'),
-                                  session.get('user_id'), session.get('deptid'))
-        response = jsonify(payload)
+        cache = current_app.extensions['navigator_snapshots']
+        if not current_app.testing:
+            cache.start()
+        snapshot, failed = cache.read()
+        if snapshot is None:
+            if failed:
+                return jsonify({'error': '현황을 불러오지 못했습니다. 조회 설정과 데이터 연결을 확인해 주세요.'}), 503
+            return jsonify({'preparing': True}), 202, {'Cache-Control': 'no-store', 'Retry-After': '2'}
+        settings, results, full = snapshot
+        level = get_user_permission_level(MENU_CODE, 'read')
+        if level >= 3:
+            payload = full
+        else:
+            payload = build_dashboard(settings, level, session.get('user_id'), session.get('deptid'),
+                                      runner=lambda sql, source: results[source, sql])
+        response = jsonify({**payload, 'queried_at': full['queried_at'], 'refresh_failed': failed})
         response.headers['Cache-Control'] = 'no-store'
         return response
     except Exception:

@@ -6,6 +6,7 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 import tempfile
+from threading import Event
 from unittest.mock import patch, MagicMock
 
 from flask import Flask
@@ -93,6 +94,7 @@ class NavigatorTests(unittest.TestCase):
 
     def test_permission_blocks_page_and_api_before_queries(self):
         app = Flask(__name__)
+        app.testing = True
         app.register_blueprint(navigator.navigator_bp)
         with patch.object(navigator, 'enforce_permission', return_value=('Forbidden', 403)), patch.object(navigator, 'query_rows') as query:
             client = app.test_client()
@@ -103,13 +105,71 @@ class NavigatorTests(unittest.TestCase):
 
     def test_source_failure_is_not_zero_or_sample_fallback(self):
         app = Flask(__name__)
+        app.testing = True
         app.secret_key = 'test-only'
         app.register_blueprint(navigator.navigator_bp)
-        with patch.object(navigator, 'enforce_permission', return_value=None), patch.object(navigator, 'get_user_permission_level', return_value=3), patch.object(navigator, 'build_dashboard', side_effect=RuntimeError('query details')):
+        app.extensions['navigator_snapshots'].failed = True
+        with patch.object(navigator, 'enforce_permission', return_value=None):
             response = app.test_client().get('/api/ax-ehs-navigator/dashboard')
             self.assertEqual(response.status_code, 503)
             self.assertNotIn('query details', response.get_data(as_text=True))
             self.assertNotIn('summary', response.json)
+
+    def test_cold_then_cached_reads_reapply_current_permissions_without_sql(self):
+        app = Flask(__name__)
+        app.testing = True
+        app.secret_key = 'test-only'
+        app.register_blueprint(navigator.navigator_bp)
+        client = app.test_client()
+        cache = app.extensions['navigator_snapshots']
+        url = '/api/ax-ehs-navigator/dashboard'
+        rows = [fixture(), dict(fixture(), partner_id='P2', owner_login_id='bob', owner_dept_id='D2')]
+        with patch.object(navigator, 'enforce_permission', return_value=None), \
+             patch.object(navigator, 'get_user_permission_level') as permission, \
+             patch.object(navigator, 'load_settings', return_value=self.settings), \
+             patch.object(navigator, 'query_rows', return_value=(rows, list(rows[0]))) as query:
+            self.assertEqual(client.get(url).status_code, 202)
+            query.assert_not_called()
+            cache.snapshot = navigator.load_dashboard_snapshot()
+            cache.snapshot[2]['queried_at'] = 'snapshot time'
+            for level, user, dept, expected in [(3, 'alice', 'D1', 20), (1, 'alice', 'D1', 10),
+                                                (2, 'unknown', 'D2', 10), (1, 'unknown', 'D2', 0)]:
+                with client.session_transaction() as sess:
+                    sess.update(user_id=user, deptid=dept)
+                permission.return_value = level
+                response = client.get(url)
+                self.assertEqual(response.json['summary']['total'], expected)
+                self.assertEqual(response.json['queried_at'], 'snapshot time')
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            query.assert_called_once()
+
+    def test_registration_starts_single_worker_without_a_request(self):
+        app = Flask(__name__)
+        app.debug = False
+        loaded = Event()
+        with patch.object(navigator, 'load_dashboard_snapshot', side_effect=loaded.set) as load:
+            app.register_blueprint(navigator.navigator_bp)
+            cache = app.extensions['navigator_snapshots']
+            cache.start()
+            self.assertTrue(loaded.wait(3))
+            cache.stopped.set()
+            cache.worker.join(3)
+            self.assertFalse(cache.worker.is_alive())
+            load.assert_called_once()
+
+    def test_refresh_keeps_good_snapshot_and_recovers_after_failed_batch(self):
+        cache = navigator.NavigatorSnapshots()
+        records = []
+        def wait(delay):
+            records.append((*cache.read(), delay))
+            if len(records) == 3:
+                cache.stopped.set()
+        with patch.object(cache.stopped, 'wait', side_effect=wait), \
+             patch.object(navigator, 'monotonic', return_value=10), \
+             patch.object(navigator, 'load_dashboard_snapshot', side_effect=['first', ValueError(), 'second']), \
+             self.assertLogs('navigator', level='ERROR'):
+            cache.run()
+        self.assertEqual(records, [('first', False, 600), ('first', True, 60), ('second', False, 600)])
 
     def test_menu_admin_and_request_discovery(self):
         from permission_helpers import resolve_menu_code
@@ -444,6 +504,7 @@ class NavigatorExceptionExportTests(unittest.TestCase):
         self.settings['queries']['exceptions'] = 'EXCEPTIONS'
         self.app = Flask(__name__)
         self.app.secret_key = 'export-test-only'
+        self.app.testing = True
         self.app.register_blueprint(navigator.navigator_bp)
         self.client = self.app.test_client()
         with self.client.session_transaction() as sess:

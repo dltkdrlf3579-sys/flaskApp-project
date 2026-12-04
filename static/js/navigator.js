@@ -98,8 +98,10 @@
     return badge;
   }
   function exceptionTable(rows) {
-    return table(['협력사', '사업장', '해당 업무', '확인 내용', '담당', '상태'],
+    const result = table(['협력사', '사업장', '해당 업무', '확인 내용', '담당', '상태'],
       rows.map(r => [r.partner_name, r.site || '업체 공통', r.work_name, r.issue, r.owner_name, statusBadge(r.status)]));
+    result.classList.add('nv-exception-table');
+    return result;
   }
   function openDialog(title, nodes) {
     $('nv-dialog-title').textContent = title;
@@ -154,7 +156,7 @@
   }
   function render() {
     const summary = data.summary;
-    $('nv-time').textContent = `조회 기준 ${data.queried_at}`;
+    $('nv-time').textContent = `조회 기준 ${data.queried_at}${data.refresh_failed ? ' · 갱신 실패, 이전 자료 표시' : ''}`;
     $('nv-sample').hidden = !data.sample;
     const cards = [
       {label: '관리 대상 협력사', value: `${fmt(summary.partners)}개사`, note: '현재 조회 범위 기준', color: '#2f5fd3'},
@@ -241,9 +243,23 @@
     openDialog('협력사 검색', nodes.length ? nodes : [el('p', '검색 결과가 없습니다.', 'nv-empty')]);
   });
   window.addEventListener('resize', () => { if (data) render(); });
-  fetch(root.dataset.api, {cache: 'no-store', credentials: 'same-origin'})
-    .then(async response => { const result = await response.json(); if (!response.ok) throw new Error(result.error || '현황을 불러오지 못했습니다.'); return result; })
-    .then(result => { data = result; render(); $('nv-message').textContent = ''; })
-    .catch(error => { $('nv-message').textContent = error.message; })
-    .finally(() => root.setAttribute('aria-busy', 'false'));
+  async function loadDashboard() {
+    try {
+      const response = await fetch(root.dataset.api, {cache: 'no-store', credentials: 'same-origin'});
+      const result = await response.json();
+      if (response.status === 202 && result.preparing) {
+        $('nv-message').textContent = '서버에서 첫 현황을 준비하고 있습니다. 준비되면 자동으로 표시됩니다.';
+        window.setTimeout(loadDashboard, 2000);
+        return;
+      }
+      if (!response.ok) throw new Error(result.error || '현황을 불러오지 못했습니다.');
+      data = result;
+      render();
+      $('nv-message').textContent = '';
+    } catch (error) {
+      $('nv-message').textContent = error.message;
+    }
+    root.setAttribute('aria-busy', 'false');
+  }
+  loadDashboard();
 })();
