@@ -8,6 +8,8 @@ body:has(.navigator){background:#f4f8fc;color:#183054}
 .navigator .nv-partner-stats strong{font-size:17px}
 #nv-sites{overflow:auto}
 #nv-exceptions{overflow:auto}
+#nv-dialog-body:has(> .nv-exception-table){padding-top:0}
+.nv-table.nv-exception-table{border-collapse:separate;border-spacing:0}
 .nv-exception-table thead th{position:sticky;top:0;z-index:1}
 #nv-sites .nv-table td{padding:4px}
 #nv-sites .nv-table{min-width:370px}
