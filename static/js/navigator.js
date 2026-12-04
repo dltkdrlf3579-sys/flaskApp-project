@@ -170,8 +170,9 @@
     }));
     $('nv-legend').replaceChildren(...legend().childNodes);
     const rowLimit = window.innerHeight < 800 ? 3 : 4;
+    const sitePreviewLimit = 6;
     $('nv-work').replaceChildren(bars(data.work.slice(0, rowLimit)));
-    if (data.sites.length) $('nv-sites').replaceChildren(siteTable(data.sites.slice(0, window.innerHeight < 800 ? 4 : 5)));
+    if (data.sites.length) $('nv-sites').replaceChildren(siteTable(data.sites.slice(0, sitePreviewLimit)));
     else empty($('nv-sites'), data.site_work_linked ? '조회 범위에 해당하는 데이터가 없습니다.' : '사업장 단위 업무가 아직 연계되지 않았습니다.');
     const gateTotal = data.gate.completed + data.gate.incomplete;
     $('nv-gate-total').textContent = count(gateTotal);
@@ -186,7 +187,7 @@
     updateDownload();
     showPartner(selectedPartner || data.partners[0]);
     document.querySelector('[data-dialog="work"]').hidden = data.work.length <= rowLimit && data.statuses.length <= 3;
-    document.querySelector('[data-dialog="sites"]').hidden = !data.sites.length || (data.sites.length <= (window.innerHeight < 800 ? 4 : 5) && data.statuses.length <= 2);
+    document.querySelector('[data-dialog="sites"]').hidden = !data.sites.length || (data.sites.length <= sitePreviewLimit && data.statuses.length <= 2);
   }
   document.querySelectorAll('[data-dialog]').forEach(button => button.addEventListener('click', () => {
     if (!data) return;

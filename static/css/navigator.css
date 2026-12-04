@@ -6,7 +6,8 @@ body:has(.navigator){background:#f4f8fc;color:#183054}
 .navigator .nv-kpi h2{white-space:normal;font-size:12px}
 .navigator .nv-partner-stats{grid-template-columns:repeat(auto-fit,minmax(60px,1fr));gap:8px 0;max-height:105px;overflow:auto;flex-shrink:0}
 .navigator .nv-partner-stats strong{font-size:17px}
-#nv-sites{overflow-x:auto}
+#nv-sites{overflow:auto}
+#nv-sites .nv-table td{padding:4px}
 #nv-sites .nv-table{min-width:370px}
 #nv-sites .nv-table th{white-space:normal;padding:7px 4px;font-size:11px}
 .nv-caption{margin:4px 0 0;font-size:11px;color:#7b8da5}.nv-detail-heading{font-size:14px;margin:20px 0 9px}.nv-detail-heading:first-child{margin-top:0}
