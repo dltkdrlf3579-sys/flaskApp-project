@@ -28,7 +28,7 @@
     });
     return wrapper;
   }
-  function track(counts, showNumbers = true, widthTotal) {
+  function track(counts, showNumbers = true) {
     const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
     const bar = el('div', undefined, 'nv-track');
     bar.setAttribute('role', 'img');
@@ -36,22 +36,21 @@
     data.statuses.forEach(status => {
       const n = counts[status.key];
       if (!n) return;
-      const segment = el('span', showNumbers && n / (widthTotal || total) >= 0.08 ? fmt(n) : '', 'nv-segment');
-      segment.style.width = `${100 * n / (widthTotal || total)}%`;
+      const segment = el('span', showNumbers && n / total >= 0.08 ? fmt(n) : '', 'nv-segment');
+      segment.style.width = `${100 * n / total}%`;
       segment.style.background = status.color;
-      segment.title = `${status.label} ${count(n)}`;
+      segment.title = `${status.label} ${count(n)} (${rate(n, total)})`;
       bar.append(segment);
     });
     return bar;
   }
   function bars(rows) {
     const wrapper = el('div', undefined, 'nv-bars');
-    const max = Math.max(1, ...rows.map(r => r.total));
     rows.forEach(row => {
       const line = el('div', undefined, 'nv-bar-row');
       const name = el('span', row.name, 'nv-bar-name');
       name.title = row.scope ? `${row.name} · ${row.scope === 'company' ? '업체 공통' : '사업장 단위'}` : row.name;
-      line.append(name, track(row.counts, true, max), el('span', fmt(row.total), 'nv-bar-total'));
+      line.append(name, track(row.counts), el('span', fmt(row.total), 'nv-bar-total'));
       wrapper.append(line);
     });
     if (!rows.length) empty(wrapper);
