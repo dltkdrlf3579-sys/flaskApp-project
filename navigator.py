@@ -64,6 +64,7 @@ def load_settings(path=None):
             raise ValueError('Missing enabled work query')
         work_ids.add(work_id.casefold())
         works.append({'id': work_id, 'name': name, 'scope': scope,
+                      'split_sites': config.getboolean(section, 'split_sites', fallback=False),
                       'enabled': enabled, 'query': query})
     if works and queries['workload']:
         raise ValueError('Use WORK queries or legacy workload, not both')
@@ -223,15 +224,24 @@ def workload_rows(settings, level, user_id, dept_id, runner):
             if not work['enabled']:
                 continue
             rows, columns = runner(work['query'], settings['source'])
-            needed = required + (['site'] if work['scope'] == 'site' else [])
+            split_sites = work.get('split_sites', False)
+            needed = required + (['site'] if work['scope'] == 'site' or split_sites else [])
             rows = normalize_rows(rows, columns, needed)
             names = {str(name).casefold() for name in columns}
             if ('gate_completed' in names) != ('gate_incomplete' in names):
                 raise ValueError('Gate columns must be supplied together')
             for row in scope_rows(rows, level, user_id, dept_id):
+                site = text_value(row.get('site'))
+                sites = tuple(dict.fromkeys(part.strip() for part in site.split(',') if part.strip())) if split_sites else ()
+                if split_sites and work['scope'] == 'site' and not sites:
+                    raise ValueError('Missing workload site')
+                contract = text_value(row.get('contract_id')) if split_sites and 'contract_id' in names else None
+                if contract == '':
+                    raise ValueError('Missing workload contract_id')
                 yield {**row, 'work_id': work['id'], 'work_name': work['name'],
                        'scope': work['scope'],
-                       'site': text_value(row.get('site')) if work['scope'] == 'site' else '',
+                       'site': site if work['scope'] == 'site' else '',
+                       '_site_breakdown': sites if split_sites else None, '_contract': contract,
                        'gate_completed': row.get('gate_completed', 0),
                        'gate_incomplete': row.get('gate_incomplete', 0)}
     else:
@@ -239,7 +249,8 @@ def workload_rows(settings, level, user_id, dept_id, runner):
         rows, columns = runner(settings['queries']['workload'], settings['source'])
         rows = normalize_rows(rows, columns, required + ['site', 'work_name', 'gate_completed', 'gate_incomplete'])
         for row in scope_rows(rows, level, user_id, dept_id):
-            yield {**row, 'work_id': text_value(row['work_name']), 'scope': 'site'}
+            yield {**row, 'work_id': text_value(row['work_name']), 'scope': 'site',
+                   '_site_breakdown': None, '_contract': None}
 
 
 def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
@@ -262,7 +273,12 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
     for row in workload_rows(settings, level, user_id, dept_id, runner):
         partner_id, site, work_id, work_name = (text_value(row[k]) for k in (
             'partner_id', 'site', 'work_id', 'work_name'))
-        identity = (work_id, partner_id, site, text_value(row['owner_login_id']), text_value(row['owner_dept_id']))
+        sites = row['_site_breakdown']
+        if row['_contract'] is not None:
+            identity = (work_id, partner_id, row['_contract'])
+        else:
+            identity = (work_id, partner_id, site if sites is None else tuple(sorted(sites)),
+                        text_value(row['owner_login_id']), text_value(row['owner_dept_id']))
         if (not all(text_value(row[k]) for k in ('partner_id', 'partner_name', 'work_name', 'tier'))
                 or (row['scope'] == 'site' and not site)):
             raise ValueError('Missing workload identity')
@@ -279,12 +295,14 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
         for key in keys:
             total[key] += counts[key]
         group_keys = [('work', work_id, work_name), ('partners', partner_id, text_value(row['partner_name']))]
-        if row['scope'] == 'site':
-            group_keys.append(('sites', site, site))
+        site_names = sites if sites is not None else ((site,) if site else ())
+        group_keys.extend(('sites', name, name) for name in site_names)
         for group_name, group_key, group_label in group_keys:
             entry = groups[group_name].setdefault(group_key, new_entry(group_key, group_label))
             add_counts(entry, counts, gc, gi)
-            if site:
+            if group_name == 'sites':
+                entry['sites'].add(group_key)
+            elif site:
                 entry['sites'].add(site)
             entry['tiers'].add(text_value(row['tier']))
             if group_name == 'work':
@@ -319,7 +337,7 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
         'gate': gate, 'work': list(groups['work'].values()), 'sites': list(groups['sites'].values()),
         'partners': list(groups['partners'].values()), 'exceptions': exceptions,
         'exceptions_linked': exceptions_linked,
-        'site_work_linked': (any(w['enabled'] and w['scope'] == 'site' for w in settings.get('works', []))
+        'site_work_linked': (any(w['enabled'] and (w['scope'] == 'site' or w.get('split_sites')) for w in settings.get('works', []))
                              if settings.get('works') else True),
         'categories': dict(Counter(e['category'] for e in exceptions)),
     }

@@ -243,6 +243,35 @@ class NavigatorWorkScopeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build([self.company(site='A'), self.company(site='B')])
 
+    def test_split_contract_sites_only_changes_site_totals(self):
+        self.settings['works'][0]['split_sites'] = True
+        rows = [self.company(site=site, contract_id=str(index), gate_completed=1, gate_incomplete=0)
+                for index, site in enumerate(('기흥', '기흥, 화성,기흥,', '기흥', None))]
+        rows.append(dict(rows[0], contract_id='other', site='평택', owner_login_id='other'))
+        def build():
+            return navigator.build_dashboard(self.settings, 1, 'alice', 'D1',
+                                             runner=lambda *_: (rows, list(rows[0])))
+        result = build()
+        self.assertTrue(result['site_work_linked'])
+        self.assertEqual({row['name']: row['total'] for row in result['sites']}, {'기흥': 30, '화성': 10})
+        self.assertEqual(result['summary']['total'], 40)
+        self.assertEqual(result['gate']['completed'], 4)
+        self.assertEqual(result['work'][0]['total'], 40)
+        self.assertEqual(result['partners'][0]['company_work'][0]['total'], 40)
+        rows.append(dict(rows[0], site='화성'))
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            build()
+
+    def test_site_breakdown_opt_in_for_site_scoped_work(self):
+        result = self.build([], [dict(fixture(), site='기흥,화성')])
+        self.assertEqual([row['name'] for row in result['sites']], ['기흥,화성'])
+        self.settings['works'][1]['split_sites'] = True
+        result = self.build([], [dict(fixture(), site='기흥,화성')])
+        self.assertEqual([row['name'] for row in result['sites']], ['기흥', '화성'])
+        self.assertEqual(len(result['partners'][0]['site_work']), 1)
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            self.build([], [dict(fixture(), site='기흥,화성'), dict(fixture(), site='화성, 기흥')])
+
     def test_site_work_requires_site_even_for_empty_result_schema(self):
         with self.assertRaises(ValueError):
             self.build([self.company()], [dict(fixture(), site='')])
