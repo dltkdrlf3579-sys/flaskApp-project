@@ -272,6 +272,17 @@ class NavigatorWorkScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             self.build([], [dict(fixture(), site='기흥,화성'), dict(fixture(), site='화성, 기흥')])
 
+    def test_dashboard_site_order_and_suwon_aliases(self):
+        self.settings['works'][1]['split_sites'] = True
+        names = ['미확정', 'SAIT', '수원 (sait), 온양, 수원, SAIT', '수원(SAIT)', '수원',
+                 '천안', '평택', '화성', '기흥', '기흥(SAIT)']
+        result = self.build([], [dict(fixture(), site=name) for name in names])
+        self.assertEqual([(row['name'], row['total']) for row in result['sites']],
+                         [('기흥', 10), ('화성', 10), ('평택', 10), ('천안', 10), ('온양', 10),
+                          ('수원', 40), ('기흥(SAIT)', 10), ('미확정', 10)])
+        self.assertEqual(result['summary']['total'], 100)
+        self.assertEqual(result['work'][0]['total'], 100)
+
     def test_site_work_requires_site_even_for_empty_result_schema(self):
         with self.assertRaises(ValueError):
             self.build([self.company()], [dict(fixture(), site='')])

@@ -21,6 +21,20 @@ EXCEPTION_FIELDS = ('exception_id', 'partner_id', 'partner_name', 'work_name',
                     'issue', 'status', 'category', 'owner_name', 'owner_login_id', 'owner_dept_id')
 EXCEPTION_PRIVATE_COLUMNS = {'owner_login_id', 'owner_dept_id'}
 LOCAL_TIMEZONE = timezone(timedelta(hours=9))
+SITE_ORDER = ('기흥', '화성', '평택', '천안', '온양', '수원')
+
+
+def dashboard_site_name(name):
+    if re.fullmatch(r'SAIT|수원\s*\(\s*SAIT\s*\)', name, re.IGNORECASE):
+        return '수원'
+    return name
+
+
+def dashboard_site_order(entry):
+    name = entry['name']
+    if name in SITE_ORDER:
+        return SITE_ORDER.index(name)
+    return len(SITE_ORDER) + (name == '미확정')
 
 
 def load_settings(path=None):
@@ -296,7 +310,7 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
             total[key] += counts[key]
         group_keys = [('work', work_id, work_name), ('partners', partner_id, text_value(row['partner_name']))]
         site_names = sites if sites is not None else ((site,) if site else ())
-        group_keys.extend(('sites', name, name) for name in site_names)
+        group_keys.extend(('sites', name, name) for name in dict.fromkeys(map(dashboard_site_name, site_names)))
         for group_name, group_key, group_label in group_keys:
             entry = groups[group_name].setdefault(group_key, new_entry(group_key, group_label))
             add_counts(entry, counts, gc, gi)
@@ -334,7 +348,8 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
         'statuses': statuses, 'sample': settings['source'] == 'sample_postgres',
         'queried_at': datetime.now(LOCAL_TIMEZONE).strftime('%Y.%m.%d %H:%M'),
         'summary': {'partners': len(groups['partners']), 'total': sum(total.values()), 'counts': total},
-        'gate': gate, 'work': list(groups['work'].values()), 'sites': list(groups['sites'].values()),
+        'gate': gate, 'work': list(groups['work'].values()),
+        'sites': sorted(groups['sites'].values(), key=dashboard_site_order),
         'partners': list(groups['partners'].values()), 'exceptions': exceptions,
         'exceptions_linked': exceptions_linked,
         'site_work_linked': (any(w['enabled'] and (w['scope'] == 'site' or w.get('split_sites')) for w in settings.get('works', []))
