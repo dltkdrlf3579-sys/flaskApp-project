@@ -35,10 +35,13 @@ class SavedAttachmentUnreadable(Exception):
 
 def _validate_file_contents(source: Path, extension: str) -> None:
     if extension == "pdf":
-        from .pdf_render import PDFIUM_LOCK, open_pdf
-        with open_pdf(source) as document, PDFIUM_LOCK:
-            if not len(document):
-                raise ValueError("페이지가 없는 PDF입니다.")
+        from .pdf_render import PDFIUM_LOCK, PdfOpenError, open_pdf
+        try:
+            with open_pdf(source) as document, PDFIUM_LOCK:
+                if not len(document):
+                    raise ValueError("페이지가 없는 PDF입니다.")
+        except PdfOpenError as exc:
+            raise SavedAttachmentUnreadable(str(exc)) from exc
     elif extension in OFFICE_DOCUMENTS:
         path, suffix = OFFICE_DOCUMENTS[extension]
         with ZipFile(source) as package:

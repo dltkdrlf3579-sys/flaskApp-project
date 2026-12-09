@@ -74,6 +74,42 @@ def test_last_page_after_199_pages(tmp_path, reader):
     assert len(reader.analysis_client.calls) == 0
 
 
+def test_saved_pdf_stream_recovers_path_open_failure(tmp_path, reader, monkeypatch):
+    from pathlib import Path
+    import pypdfium2
+    from contract_evaluation_ai.assessment_documents import prepare_document
+
+    source = tmp_path / "평가 자료.pdf"
+    make_pdf(source, ["accounted page"])
+    real_open = pypdfium2.PdfDocument
+    streams = []
+
+    def reject_native_path(value, **options):
+        if isinstance(value, Path):
+            raise pypdfium2.PdfiumError("File access error", err_code=2)
+        streams.append(value)
+        return real_open(value, **options)
+
+    monkeypatch.setattr(pypdfium2, "PdfDocument", reject_native_path)
+    doc = prepare_document(reader, dict(id=12, file_path=str(source), file_name=source.name),
+                           "CE-test", {}, lambda n: None)
+    assert doc["counts"] == {"ok": 2} and reader.analysis_client.calls == ["1쪽"]
+    assert len(streams) == 2 and all(stream.closed for stream in streams)
+
+
+def test_saved_pdf_failure_reports_both_reader_results(tmp_path):
+    from contract_evaluation_ai.assessment_documents import inspect_saved_attachment, SavedAttachmentUnreadable
+
+    source = tmp_path / "fixture.pdf"
+    source.write_bytes(b"test-fixture")
+    with pytest.raises(SavedAttachmentUnreadable) as error:
+        inspect_saved_attachment(dict(file_name=source.name, file_path=str(source)))
+    reason = str(error.value)
+    assert reason.count("PDFium 3") == 2
+    assert "12바이트" in reason and "PDF 헤더 없음" in reason
+    assert "test-fixture" not in reason
+
+
 def test_vm_pdf_cli_and_worker_render_same_pages(tmp_path, reader):
     import subprocess
     import sys

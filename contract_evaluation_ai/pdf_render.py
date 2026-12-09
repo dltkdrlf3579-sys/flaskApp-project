@@ -1,6 +1,6 @@
 """Open a saved PDF by path and render its pages on the VM."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import tempfile
 import threading
@@ -13,19 +13,57 @@ class PdfReaderUnavailable(Exception):
     pass
 
 
+class PdfOpenError(Exception):
+    """PDF open failure suitable for the per-attachment status."""
+
+
+def _error_code(pdfium, exc):
+    code = getattr(exc, "err_code", None)
+    return code if code is not None else pdfium.raw.FPDF_GetLastError()
+
+
+def _open_saved_pdf(pdfium, path, resources):
+    try:
+        return pdfium.PdfDocument(path)
+    except pdfium.PdfiumError as direct:
+        code = _error_code(pdfium, direct)
+        detail = f"저장 경로 열기 실패 (PDFium {code}): {direct}"
+        if code == 4:
+            raise PdfOpenError(f"PDF를 열려면 비밀번호가 필요합니다. {detail}") from direct
+        if code not in (2, 3):
+            raise PdfOpenError(detail) from direct
+
+    # Use the same stored file. PDFium may request more bytes while rendering.
+    try:
+        stream = resources.enter_context(path.open("rb"))
+        size = stream.seek(0, 2)
+        stream.seek(0)
+        header = b"%PDF-" in stream.read(1024)
+        stream.seek(0)
+        return pdfium.PdfDocument(stream, autoclose=False)
+    except OSError as exc:
+        raise PdfOpenError(f"{detail} / Python 파일 읽기 실패 ({type(exc).__name__}, "
+                           f"OS 코드 {getattr(exc, 'winerror', None) or exc.errno})") from exc
+    except pdfium.PdfiumError as exc:
+        marker = "있음" if header else "없음"
+        raise PdfOpenError(f"{detail} / 저장본 스트림 열기 실패 (PDFium {_error_code(pdfium, exc)}): {exc} "
+                           f"/ 읽은 파일 크기 {size}바이트, 처음 1024바이트에 PDF 헤더 {marker}") from exc
+
+
 @contextmanager
 def open_pdf(path):
     try:
         import pypdfium2 as pdfium
     except (ImportError, OSError) as exc:
         raise PdfReaderUnavailable("pypdfium2 모듈을 불러올 수 없습니다.") from exc
-    with PDFIUM_LOCK:
-        document = pdfium.PdfDocument(Path(path))
-    try:
-        yield document
-    finally:
+    with ExitStack() as resources:
         with PDFIUM_LOCK:
-            document.close()
+            document = _open_saved_pdf(pdfium, Path(path), resources)
+        try:
+            yield document
+        finally:
+            with PDFIUM_LOCK:
+                document.close()
 
 
 def render_page_image(page):
