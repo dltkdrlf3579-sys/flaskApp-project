@@ -94,6 +94,25 @@ def _upload_server_error(message, status=500):
     return jsonify(success=False, message=message, reference=reference), status
 
 
+class _PdfUploadReader:
+    """Provide PDFium's binary stream interface on older upload streams."""
+
+    def __init__(self, stream):
+        self.read = stream.read
+        self.tell = stream.tell
+        self._stream = stream
+
+    def seek(self, offset, whence=0):
+        self._stream.seek(offset, whence)
+        return self.tell()
+
+    def readinto(self, buffer):
+        view = memoryview(buffer).cast("B")
+        data = self.read(len(view))
+        view[:len(data)] = data
+        return len(data)
+
+
 def _validate_file_contents(file, extension: str) -> None:
     try:
         if extension == "pdf":
@@ -102,7 +121,10 @@ def _validate_file_contents(file, extension: str) -> None:
             except (ImportError, OSError) as exc:
                 raise PdfReaderUnavailable() from exc
             from contract_evaluation_ai.evidence_extraction import PDFIUM_LOCK
-            with PDFIUM_LOCK, closing(pypdfium2.PdfDocument(file.stream, autoclose=False)) as document:
+            stream = file.stream
+            if not callable(getattr(stream, "readinto", None)):
+                stream = _PdfUploadReader(stream)
+            with PDFIUM_LOCK, closing(pypdfium2.PdfDocument(stream, autoclose=False)) as document:
                 if not len(document):
                     raise ValueError("페이지가 없는 PDF입니다.")
         elif extension in OFFICE_DOCUMENTS:

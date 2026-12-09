@@ -14,6 +14,31 @@ from contract_evaluation_ai.settings import PROJECT_ROOT
 from db_connection import get_db_connection
 
 
+@pytest.mark.parametrize("large", [False, True], ids=["memory", "disk"])
+def test_pdf_upload_with_legacy_spooled_stream(large):
+    import tempfile
+    from PIL import Image
+    from werkzeug.datastructures import FileStorage
+
+    class SpooledTemporaryFile(tempfile.SpooledTemporaryFile):
+        # Older Python versions did not expose readinto on this wrapper.
+        readinto = None
+
+    image = Image.effect_noise((1500, 1500), 64) if large else Image.new("L", (10, 10))
+    pdf = BytesIO()
+    image.save(pdf, format="PDF")
+    content = pdf.getvalue()
+    threshold = 512 * 1024
+    assert (len(content) > threshold) == large
+    with SpooledTemporaryFile(max_size=threshold, mode="w+b") as stream:
+        stream.write(content)
+        stream.seek(0)
+        upload = FileStorage(stream, filename="evidence.pdf")
+        board._validate_file_contents(upload, "pdf")
+        assert stream.tell() == 0
+        assert stream.read() == content
+
+
 def test_pdf_upload_reports_missing_reader_and_schema(tmp_path, monkeypatch, caplog):
     import sys
     from unittest.mock import Mock
