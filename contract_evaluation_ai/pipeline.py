@@ -44,6 +44,18 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         try:
             doc = prepare_document(extractor, attachment, evaluation_id,
                                    settings["runtime"]["CONTRACT_TEXT_EXTRACTOR"], progress)
+            if not attachment.get("file_sha256"):
+                with job_write_connection(job_id) as conn:
+                    pinned = conn.execute(
+                        """UPDATE attachments SET file_sha256=%s, file_size=%s WHERE id=%s
+                           AND (file_sha256 IS NULL OR file_sha256=%s) RETURNING id""",
+                        (doc["file_sha256"], doc["file_size"], attachment["id"], doc["file_sha256"]),
+                    ).fetchone()
+                    if not pinned:
+                        raise ValueError("첨부 원본이 변경되었습니다. 파일을 교체하고 재채점해 주세요.")
+                    conn.execute("""UPDATE contract_evaluation_job_inputs SET file_sha256=%s
+                                    WHERE job_id=%s AND attachment_id=%s""",
+                                 (doc["file_sha256"], job_id, attachment["id"]))
         except RunOwnershipLost:
             raise
         except Exception as exc:

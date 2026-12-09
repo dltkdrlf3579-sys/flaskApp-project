@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from PIL import Image, ImageOps
 
 from .document_extraction import _xlsx_media_locations
-from .pdf_render import PDFIUM_LOCK, open_pdf, render_page_image
 from .run_store import RunOwnershipLost
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
@@ -284,6 +283,7 @@ class EvidenceReader:
 
     def _pdf(self, path, *, slides=False, slide_numbers=None, read_page_images=False):
         import pypdfium2 as pdfium
+        from .pdf_render import PDFIUM_LOCK, open_pdf, render_page_image
 
         with open_pdf(path) as document:
             with PDFIUM_LOCK:

@@ -101,7 +101,7 @@ def test_job_skips_subcontract_grading_and_displays_training_numbers(monkeypatch
     declarations = {4: [("yes", (4, 9), form)], 5: [("no", (), form)]}
     calls, results = [], {}
     monkeypatch.setattr(pipeline, "load_contract_ai_config", lambda: cfg)
-    monkeypatch.setattr(pipeline, "load_run_inputs", lambda *a: ({}, [form], settings))
+    monkeypatch.setattr(pipeline, "load_run_inputs", lambda *a: ({}, [dict(form, file_sha256="a" * 64)], settings))
     monkeypatch.setattr(pipeline, "prepare_document", lambda *a: dict(form, counts={"ok": 1}, extracted_char_count=50))
     monkeypatch.setattr(pipeline, "index_document", lambda *a: None)
     monkeypatch.setattr(pipeline, "_upsert_document_success", lambda *a: None)

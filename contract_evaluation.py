@@ -10,18 +10,14 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
-from zipfile import BadZipFile, ZipFile
-from xml.etree import ElementTree
 
-from PIL import Image
 
 from flask import Blueprint, abort, jsonify, render_template, request, send_file, session, url_for
 
 from audit_logger import record_menu_view
 from db.rows import row_to_dict
 from db_connection import get_db_connection
-from contract_evaluation_ai.assessment_documents import stream_sha256
-from contract_evaluation_ai.pdf_render import PDFIUM_LOCK, PdfReaderUnavailable, open_pdf
+from contract_evaluation_ai.pending_uploads import cleanup_pending_uploads
 from contract_evaluation_ai.manual import parse_active_manual_items
 from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path
 from contract_evaluation_ai import JobRevisionConflict, queue_contract_evaluation_job
@@ -34,11 +30,6 @@ contract_evaluation_bp = Blueprint("contract_evaluation", __name__)
 CONTRACT_EVALUATION_MENU_CODE = "CONTRACT_EVALUATION"
 ATTACHMENT_BOARD_TYPE = "contract_evaluation"
 ARCHIVE_EXTENSIONS = {"zip", "7z", "rar", "tar", "gz", "alz", "egg"}
-OFFICE_DOCUMENTS = {
-    "docx": ("word/document.xml", "wordprocessingml.document.main+xml"),
-    "xlsx": ("xl/workbook.xml", "spreadsheetml.sheet.main+xml"),
-    "pptx": ("ppt/presentation.xml", "presentationml.presentation.main+xml"),
-}
 ALLOWED_PER_PAGE = {10, 25, 50, 100}
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -82,65 +73,10 @@ def _load_upload_settings() -> dict[str, Any]:
     }
 
 
-@contract_evaluation_bp.errorhandler(PdfReaderUnavailable)
-def _pdf_reader_unavailable(exc):
-    return _upload_server_error("PDF 판독 모듈(pypdfium2)을 불러올 수 없습니다. 포털 실행 환경의 설치 상태를 확인해 주세요.", 503)
-
-
 def _upload_server_error(message, status=500):
     reference = uuid4().hex[:12]
     logging.exception("계약평가 업로드 오류 [%s] %s", reference, message)
     return jsonify(success=False, message=message, reference=reference), status
-
-
-class SavedAttachmentUnreadable(Exception):
-    pass
-
-
-def _validate_file_contents(source: Path, extension: str) -> None:
-    if extension == "pdf":
-        with open_pdf(source) as document, PDFIUM_LOCK:
-            if not len(document):
-                raise ValueError("페이지가 없는 PDF입니다.")
-    elif extension in OFFICE_DOCUMENTS:
-        path, suffix = OFFICE_DOCUMENTS[extension]
-        with ZipFile(source) as package:
-            entry = package.getinfo("[Content_Types].xml")
-            if entry.file_size > 4 * 1024 * 1024:
-                raise ValueError("Office 문서 형식 정보를 확인할 수 없습니다.")
-            root = ElementTree.fromstring(package.read(entry))
-            if path not in package.namelist() or not any(
-                node.get("PartName") == "/" + path
-                and node.get("ContentType") == "application/vnd.openxmlformats-officedocument." + suffix
-                for node in root
-            ):
-                raise ValueError("확장자와 Office 문서의 실제 형식이 다릅니다.")
-    else:
-        with Image.open(source) as image:
-            expected = "PNG" if extension == "png" else "JPEG"
-            if image.format != expected:
-                raise ValueError("확장자와 이미지 형식이 다릅니다.")
-            image.verify()
-
-
-def _inspect_saved_attachment(info):
-    path = PROJECT_ROOT / info["file_path"]
-    name = info["file_name"]
-    stage = "저장본 형식 확인"
-    try:
-        _validate_file_contents(path, path.suffix[1:].lower())
-        stage = "저장본 체크섬 확인"
-        with path.open("rb") as stream:
-            digest = stream_sha256(stream)
-            return digest, stream.tell()
-    except (ValueError, OSError, KeyError, RuntimeError, BadZipFile, ElementTree.ParseError,
-            Image.DecompressionBombError) as exc:
-        logging.warning("계약평가 %s 실패 (%s)", stage, path.name, exc_info=True)
-        if path.suffix.lower() == ".pdf" and getattr(exc, "err_code", None) == 4:
-            message = "PDF를 열려면 비밀번호가 필요합니다."
-        else:
-            message = f"{stage} 실패 ({type(exc).__name__}). 포털 실행 로그에서 상세 오류를 확인해 주세요."
-        raise SavedAttachmentUnreadable(f"{name}: {message}") from exc
 
 
 def _validate_contract_evaluation_files(
@@ -771,7 +707,7 @@ def contract_evaluation_attachment_download(evaluation_id: str, attachment_id: i
             abort(404)
         attachment = conn.execute(
             """
-            SELECT a.file_name, a.file_path, a.mime_type
+            SELECT a.file_name, a.file_path, a.mime_type, a.file_sha256
             FROM attachments a JOIN contract_evaluations ce ON ce.evaluation_id = a.item_key
             WHERE a.id = %s AND a.board_type = %s AND a.item_key = %s AND ce.is_deleted = 0
             AND ((%s::bigint IS NULL AND COALESCE(a.is_deleted, 0) = 0)
@@ -795,7 +731,7 @@ def contract_evaluation_attachment_download(evaluation_id: str, attachment_id: i
     if not file_path.is_file():
         abort(404)
     inline_type = mimetypes.guess_type(attachment["file_name"])[0]
-    inline = job_id is not None and inline_type in {"application/pdf", "image/jpeg", "image/png"}
+    inline = job_id is not None and attachment["file_sha256"] and inline_type in {"application/pdf", "image/jpeg", "image/png"}
     response = send_file(
         file_path, as_attachment=not inline, download_name=attachment["file_name"],
         mimetype=inline_type if inline else "application/octet-stream",
@@ -844,7 +780,7 @@ def contract_evaluation_unit(evaluation_id: str, job_id: int, attachment_id: int
     abort(404)
 
 
-def _store_upload(file_info, settings, group, paths: list[Path]):
+def _store_upload(file_info, settings, group, paths: list[Path], *, reserve=None):
     vm_folder = settings.get("vm_folder")
     directory = vm_folder or settings["upload_root"] / ATTACHMENT_BOARD_TYPE / group
     directory.mkdir(parents=True, exist_ok=True)
@@ -854,14 +790,16 @@ def _store_upload(file_info, settings, group, paths: list[Path]):
         stem = Path(file_info["safe_filename"]).stem.encode("utf-8")[:180].decode("utf-8", errors="ignore")
         name += "_" + stem
     path = directory / f"{name}.{extension}"
-    with path.open("xb") as target:
-        paths.append(path)
-        file_info["file"].save(target, buffer_size=1024 * 1024)
-    return {
+    info = {
         "file_name": file_info["safe_filename"], "file_path": _attachment_storage_path(path),
         "mime_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
-        "file_size": path.stat().st_size, "file_sha256": None,
     }
+    with path.open("xb") as target:
+        paths.append(path)
+        if reserve:
+            reserve(info)
+        file_info["file"].save(target, buffer_size=1024 * 1024)
+    return dict(info, file_size=path.stat().st_size)
 
 
 @contract_evaluation_bp.post("/api/contract-evaluations/uploads")
@@ -882,27 +820,27 @@ def contract_evaluation_stage_upload():
     except Exception:
         return _upload_server_error("업로드 정보를 저장할 데이터베이스에 연결하지 못했습니다.", 503)
     try:
-        stale = conn.execute(
-            """DELETE FROM contract_evaluation_pending_uploads
-               WHERE created_at < CURRENT_TIMESTAMP - INTERVAL '48 hours' RETURNING file_path"""
-        ).fetchall()
+        cleanup_pending_uploads(conn)
         conn.commit()
-        for old in stale:
-            old_path = Path(old["file_path"])
-            _cleanup_saved_files([PROJECT_ROOT / old_path], None)
         upload_id = str(uuid4())
+        def reserve(info):
+            conn.execute(
+                """INSERT INTO contract_evaluation_pending_uploads
+                   (id, owner_id, file_name, file_path, mime_type, file_size)
+                   VALUES (%s,%s,%s,%s,%s,0)""",
+                (upload_id, actor, info["file_name"], info["file_path"], info["mime_type"]),
+            )
+            conn.commit()
         try:
-            info = _store_upload(files[0], settings, "objects", paths)
+            info = _store_upload(files[0], settings, "objects", paths, reserve=reserve)
         except OSError as exc:
             _cleanup_saved_files(paths, None)
             if isinstance(exc, PermissionError):
                 return _upload_server_error("첨부 저장 폴더에 쓰기 권한이 없습니다. 포털 실행 계정의 폴더 권한을 확인해 주세요.")
             return _upload_server_error("첨부파일을 디스크에 저장하지 못했습니다. 저장 경로와 남은 공간을 확인해 주세요.")
         conn.execute(
-            """INSERT INTO contract_evaluation_pending_uploads
-               (id, owner_id, file_name, file_path, mime_type, file_size, file_sha256)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-            (upload_id, actor, info["file_name"], info["file_path"], info["mime_type"], info["file_size"], info["file_sha256"]),
+            "UPDATE contract_evaluation_pending_uploads SET file_size=%s WHERE id=%s",
+            (info["file_size"], upload_id),
         )
         committing = True
         conn.commit()
@@ -929,16 +867,8 @@ def contract_evaluation_discard_uploads():
         ids = [str(UUID(value)) for value in request.form.getlist("upload_ids")]
     except ValueError:
         return jsonify(success=False, message="첨부 목록을 확인해 주세요."), 400
-    paths = []
     with get_db_connection() as conn:
-        for upload_id in set(ids):
-            row = conn.execute(
-                """DELETE FROM contract_evaluation_pending_uploads WHERE id=%s AND owner_id=%s RETURNING file_path""",
-                (upload_id, _current_evaluator()["id"]),
-            ).fetchone()
-            if row:
-                paths.append(PROJECT_ROOT / row["file_path"])
-    _cleanup_saved_files(paths, None)
+        cleanup_pending_uploads(conn, ids=ids, owner=_current_evaluator()["id"])
     return jsonify(success=True)
 
 
@@ -1041,7 +971,7 @@ def contract_evaluation_create(evaluation_id: str | None = None):
         incoming = []
         for upload_id in pending_ids:
             pending = conn.execute(
-                """DELETE FROM contract_evaluation_pending_uploads WHERE id = %s AND owner_id = %s
+                """DELETE FROM contract_evaluation_pending_uploads WHERE id = %s AND owner_id = %s AND file_size > 0
                    AND created_at >= CURRENT_TIMESTAMP - INTERVAL '48 hours'
                    RETURNING file_name, file_path, mime_type, file_size, file_sha256""", (upload_id, actor["id"]),
             ).fetchone()
@@ -1081,13 +1011,12 @@ def contract_evaluation_create(evaluation_id: str | None = None):
         for file_info in direct:
             incoming.append(_store_upload(file_info, settings, evaluation_id, paths))
         for i, info in enumerate(incoming):
-            digest, size = _inspect_saved_attachment(info)
             annotation = str(descriptions[i] or "")[:1000] if i < len(descriptions) else ""
             conn.execute(
                 """INSERT INTO attachments (board_type,item_key,file_name,file_path,mime_type,file_size,description,uploaded_by,file_sha256)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (ATTACHMENT_BOARD_TYPE, evaluation_id, info["file_name"], info["file_path"], info["mime_type"],
-                 size, annotation, actor["id"], digest),
+                 info["file_size"], annotation, actor["id"], None),
             )
         if not editing or request.form.get("regrade") == "1":
             try:
@@ -1099,12 +1028,6 @@ def contract_evaluation_create(evaluation_id: str | None = None):
             job_id = job["id"]
         committing = True
         conn.commit()
-    except (PdfReaderUnavailable, SavedAttachmentUnreadable) as exc:
-        conn.rollback()
-        _cleanup_saved_files(paths, None)
-        if isinstance(exc, PdfReaderUnavailable):
-            raise
-        return jsonify(success=False, message=str(exc)), 422
     except Exception:
         if not committing:
             _cleanup_saved_files(paths, None)

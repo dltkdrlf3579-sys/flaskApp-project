@@ -9,6 +9,7 @@ from db.rows import row_to_dict
 from db_connection import get_db_connection
 
 from .pipeline import run_contract_evaluation_job
+from .pending_uploads import cleanup_pending_uploads
 from .run_notifications import notification_loop
 from .run_store import RunOwnershipLost, create_run, finish_run, run_claim
 from .settings import load_contract_ai_config, positive_int
@@ -50,6 +51,7 @@ def start_contract_evaluation_worker() -> bool:
 
 def _worker_loop(worker_mode="embedded"):
     next_recovery = 0.0
+    next_upload_cleanup = 0.0
     while True:
         try:
             config = load_contract_ai_config()
@@ -61,6 +63,13 @@ def _worker_loop(worker_mode="embedded"):
             if time.monotonic() >= next_recovery:
                 _recover_stale_jobs(config)
                 next_recovery = time.monotonic() + 30
+            if time.monotonic() >= next_upload_cleanup:
+                next_upload_cleanup = time.monotonic() + 600
+                try:
+                    with get_db_connection() as conn:
+                        cleanup_pending_uploads(conn)
+                except Exception:
+                    logging.exception("계약평가 임시 첨부 정리 실패")
             job = _claim_next_job()
             if job:
                 _execute_claim(job)

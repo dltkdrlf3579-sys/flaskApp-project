@@ -10,6 +10,8 @@ from openpyxl import Workbook
 
 import contract_evaluation as board
 from contract_evaluation_ai import worker
+from contract_evaluation_ai.assessment_documents import inspect_saved_attachment
+from contract_evaluation_ai.pdf_render import PdfReaderUnavailable
 from contract_evaluation_ai.evidence import _assess_links, _pack, _validated_facts, evaluate_item
 from contract_evaluation_ai.settings import PROJECT_ROOT
 from db_connection import get_db_connection
@@ -39,7 +41,7 @@ def test_pdf_upload_with_legacy_spooled_stream(large, tmp_path):
             "allowed_extensions": ["pdf"], "max_upload_size_mb": 10})
         assert not errors
         info = board._store_upload(files[0], {"upload_root": tmp_path}, "objects", [])
-    digest, size = board._inspect_saved_attachment(info)
+    digest, size = inspect_saved_attachment(info)
     assert digest == hashlib.sha256(content).hexdigest()
     assert size == len(content)
 
@@ -66,8 +68,8 @@ def test_pdf_upload_reports_missing_reader_and_schema(tmp_path, monkeypatch, cap
     path.write_bytes(pdf.getvalue())
     with monkeypatch.context() as patch:
         patch.setitem(sys.modules, "pypdfium2", None)
-        with pytest.raises(board.PdfReaderUnavailable):
-            board._inspect_saved_attachment(dict(file_path=str(path), file_name="evidence.pdf"))
+        with pytest.raises(PdfReaderUnavailable):
+            inspect_saved_attachment(dict(file_path=str(path), file_name="evidence.pdf"))
     assert upload(b"").status_code == 400
     connection = Mock()
     error = RuntimeError("private DB error")
@@ -212,16 +214,9 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         assert client.post(base, data=create).status_code == 400
         assert client.post(base, data=dict(create, business_number="999-99-99999")).status_code == 400
         create.update(business_number="012-34-56789", company_name="잘못 입력된 이름")
-        response = client.post(base, data=create)
-        assert response.status_code == 422 and "첨부00.xlsx" in response.json["message"]
-        direct = client.post(base, data={"title": "test", "business_number": "012-34-56789",
-                                         "files": (BytesIO(originals[0]), "invalid.pdf")})
-        assert direct.status_code == 422 and not list(tmp_path.rglob("*.pdf"))
         with get_db_connection() as database:
             saved = database.execute("SELECT file_path FROM contract_evaluation_pending_uploads WHERE id=%s",
                                      (uploads[0].json["upload_id"],)).fetchone()
-        # Simulate the server exposing the readable document after upload.
-        (PROJECT_ROOT / saved["file_path"]).write_bytes(originals[0])
         config.set("CONTRACT_EVALUATION_AI", "worker_enabled", "false")
         assert client.post(base, data=create).status_code == 503
         with get_db_connection() as database:
@@ -231,6 +226,8 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         config.set("CONTRACT_EVALUATION_AI", "worker_enabled", "true")
         post = client.post(base, data=create)
         assert post.status_code == 201, post.get_data(as_text=True)
+        # The post exists even before the VM can read the protected document.
+        (PROJECT_ROOT / saved["file_path"]).write_bytes(originals[0])
         evaluation = post.json["evaluation_id"]
         endpoint = base + "/" + evaluation
         first = post.json["job_id"]
@@ -343,6 +340,57 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         assert 'id="save-button"' not in reader and 'id="add-file-button"' not in reader
         with get_db_connection() as database:
             assert database.execute("SELECT COUNT(*) AS n FROM contract_evaluation_notification_outbox WHERE status='mock'").fetchone()["n"] == 3
+        from pptx import Presentation
+        from contract_evaluation_ai import assessment_documents
+        presentation = Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[0])
+        slide.shapes.title.text = "VM reader test"
+        pptx = BytesIO()
+        presentation.save(pptx)
+        failed = stage("판독시험.pptx", pptx.getvalue())
+        mixed = client.post(base, data={"title": "혼합 첨부", "business_number": "012-34-56789",
+                                        "upload_ids": [failed.json["upload_id"]],
+                                        "files": (BytesIO(originals[0]), "정상.xlsx")})
+        assert mixed.status_code == 201
+        read_saved_file = assessment_documents._validate_file_contents
+        def unavailable_to_reader(path, extension):
+            if extension == "pptx":
+                raise PermissionError("test service account")
+            read_saved_file(path, extension)
+        with monkeypatch.context() as patch:
+            patch.setattr(assessment_documents, "_validate_file_contents", unavailable_to_reader)
+            worker._execute_claim(worker._claim_next_job())
+        panel = client.get(f"/contract-evaluation/{mixed.json['evaluation_id']}?panel=grading").json
+        assert {f["status"] for f in panel["files"]} == {"판독 실패", "평가 완료"}
+        assert any("PermissionError" in (f["note"] or "") for f in panel["files"])
+        original_pptx, = vm_folder.glob("*판독시험.pptx")
+        assert original_pptx.read_bytes() == pptx.getvalue()
+        read_saved_file(original_pptx, "pptx")
+
+        abandoned = stage("abandoned.pdf", b"unused")
+        pending_id = abandoned.json["upload_id"]
+        with get_db_connection() as database:
+            pending = database.execute("""UPDATE contract_evaluation_pending_uploads SET created_at =
+                CURRENT_TIMESTAMP - INTERVAL '49 hours' WHERE id=%s RETURNING file_path""",
+                (pending_id,)).fetchone()
+        path = PROJECT_ROOT / pending["file_path"]
+        with get_db_connection() as database, monkeypatch.context() as patch:
+            from pathlib import Path
+            real_unlink = Path.unlink
+            def locked(file, **kw):
+                if file == path:
+                    raise PermissionError()
+                return real_unlink(file, **kw)
+            patch.setattr(Path, "unlink", locked)
+            worker.cleanup_pending_uploads(database)
+            assert database.execute("SELECT id FROM contract_evaluation_pending_uploads WHERE id=%s",
+                                    (pending_id,)).fetchone()
+        with get_db_connection() as database:
+            worker.cleanup_pending_uploads(database)
+            assert not database.execute("SELECT id FROM contract_evaluation_pending_uploads WHERE id=%s",
+                                        (pending_id,)).fetchone()
+        assert not path.exists()
+        assert len(list(vm_folder.glob("*판독시험.pptx"))) == 1
     finally:
         control.execute(f'DROP SCHEMA "{schema}" CASCADE')
         control.commit()
