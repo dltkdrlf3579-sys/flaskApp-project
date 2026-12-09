@@ -63,6 +63,7 @@ def _load_upload_settings() -> dict[str, Any]:
     if not upload_root.is_absolute():
         upload_root = PROJECT_ROOT / upload_root
 
+    vm_folder = config.get("CONTRACT_EVALUATION", "vm_upload_folder", fallback="").strip()
     default_max_upload_size_mb = config.getint(
         "SECURITY",
         "max_upload_size_mb",
@@ -75,6 +76,7 @@ def _load_upload_settings() -> dict[str, Any]:
     )
     return {
         "upload_root": upload_root,
+        "vm_folder": (PROJECT_ROOT / vm_folder).resolve() if vm_folder else None,
         "max_upload_size_mb": max(1, max_upload_size_mb),
         "allowed_extensions": list(ALLOWED_EXTENSIONS),
     }
@@ -851,13 +853,19 @@ def contract_evaluation_unit(evaluation_id: str, job_id: int, attachment_id: int
     abort(404)
 
 
-def _store_upload(file_info, directory: Path, paths: list[Path]):
+def _store_upload(file_info, settings, group, paths: list[Path]):
+    vm_folder = settings.get("vm_folder")
+    directory = vm_folder or settings["upload_root"] / ATTACHMENT_BOARD_TYPE / group
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{uuid4().hex}.{file_info['extension']}"
-    paths.append(path)
+    extension = file_info["extension"]
+    name = uuid4().hex
+    if vm_folder:
+        stem = Path(file_info["safe_filename"]).stem.encode("utf-8")[:180].decode("utf-8", errors="ignore")
+        name += "_" + stem
+    path = directory / f"{name}.{extension}"
     with path.open("xb") as target:
-        while chunk := file_info["file"].read(1024 * 1024):
-            target.write(chunk)
+        paths.append(path)
+        file_info["file"].save(target, buffer_size=1024 * 1024)
     return {
         "file_name": file_info["safe_filename"], "file_path": _attachment_storage_path(path),
         "mime_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
@@ -893,7 +901,7 @@ def contract_evaluation_stage_upload():
             _cleanup_saved_files([PROJECT_ROOT / old_path], None)
         upload_id = str(uuid4())
         try:
-            info = _store_upload(files[0], settings["upload_root"] / ATTACHMENT_BOARD_TYPE / "objects", paths)
+            info = _store_upload(files[0], settings, "objects", paths)
         except OSError as exc:
             _cleanup_saved_files(paths, None)
             if isinstance(exc, PermissionError):
@@ -1049,6 +1057,9 @@ def contract_evaluation_create(evaluation_id: str | None = None):
             if not pending or not (PROJECT_ROOT / pending["file_path"]).is_file():
                 return jsonify(success=False, missing_upload_id=upload_id,
                                message="임시 업로드가 만료되었습니다. 표시된 파일을 다시 선택해 주세요."), 409
+            if settings.get("vm_folder") and (PROJECT_ROOT / pending["file_path"]).resolve().parent != settings["vm_folder"]:
+                return jsonify(success=False, missing_upload_id=upload_id,
+                               message=f"{pending['file_name']}: 첨부 저장 폴더가 변경되었습니다. 새 경로에 업로드하려면 파일을 다시 선택해 주세요."), 409
             incoming.append(pending)
         if editing:
             conn.execute(
@@ -1077,7 +1088,7 @@ def contract_evaluation_create(evaluation_id: str | None = None):
                  actor["dept_id"], actor["dept_name"], actor["id"], description, key, company_name, business_number),
             )
         for file_info in direct:
-            incoming.append(_store_upload(file_info, settings["upload_root"] / ATTACHMENT_BOARD_TYPE / evaluation_id, paths))
+            incoming.append(_store_upload(file_info, settings, evaluation_id, paths))
         for i, info in enumerate(incoming):
             digest, size = _inspect_saved_attachment(info)
             annotation = str(descriptions[i] or "")[:1000] if i < len(descriptions) else ""

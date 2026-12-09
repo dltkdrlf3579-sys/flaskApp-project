@@ -38,7 +38,7 @@ def test_pdf_upload_with_legacy_spooled_stream(large, tmp_path):
         files, errors = board._validate_contract_evaluation_files([upload], {
             "allowed_extensions": ["pdf"], "max_upload_size_mb": 10})
         assert not errors
-        info = board._store_upload(files[0], tmp_path, [])
+        info = board._store_upload(files[0], {"upload_root": tmp_path}, "objects", [])
     digest, size = board._inspect_saved_attachment(info)
     assert digest == hashlib.sha256(content).hexdigest()
     assert size == len(content)
@@ -168,7 +168,14 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         client = app.test_client()
         monkeypatch.setattr(board, "enforce_permission", lambda *a, **k: None)
         monkeypatch.setattr(board, "get_user_permission_level", lambda *a: 3)
-        upload_settings = dict(board._load_upload_settings(), upload_root=tmp_path)
+        vm_folder = tmp_path / "vm-documents"
+        from configparser import ConfigParser
+        folder_config = ConfigParser()
+        folder_config["CONTRACT_EVALUATION"] = {"vm_upload_folder": str(vm_folder)}
+        with monkeypatch.context() as patch:
+            patch.setattr(board, "load_contract_ai_config", lambda: folder_config)
+            upload_settings = dict(board._load_upload_settings(), upload_root=tmp_path / "common")
+        assert upload_settings["vm_folder"] == vm_folder
         monkeypatch.setattr(board, "_load_upload_settings", lambda: upload_settings)
         monkeypatch.setattr(worker, "start_contract_evaluation_worker", lambda: False)
         config = worker.load_contract_ai_config()
@@ -197,6 +204,8 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         uploads = [stage(f"첨부{i:02d}.xlsx", data if i else b"protected upload")
                    for i, data in enumerate(originals)]
         assert all(r.status_code == 201 for r in uploads)
+        assert len(list(vm_folder.glob("*.xlsx"))) == len(uploads)
+        assert not (tmp_path / "common").exists()
         assert stage("묶음.zip", originals[0]).status_code == 400
         create = {"title": "모의 평가", "upload_ids": [r.json["upload_id"] for r in uploads],
                   "request_key": str(uuid4())}
