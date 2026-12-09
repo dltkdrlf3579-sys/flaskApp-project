@@ -45,7 +45,7 @@ def office_to_pdf(path, work, config, ext):
         shutil.copyfile(path, copy)
         path = copy
     export = ('pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}'
-              if ext == ".pptx" else "pdf:writer_pdf_Export")
+              if ext == ".pptx" else "pdf:calc_pdf_Export" if ext == ".xlsx" else "pdf:writer_pdf_Export")
     cmd = [binary, f"-env:UserInstallation={profile.as_uri()}", "--headless", "--nologo",
            "--nodefault", "--norestore", "--convert-to", export, "--outdir", str(work), str(path.resolve())]
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

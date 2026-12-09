@@ -41,7 +41,8 @@ def test_pdf_upload_with_legacy_spooled_stream(large, tmp_path):
             "allowed_extensions": ["pdf"], "max_upload_size_mb": 10})
         assert not errors
         info = board._store_upload(files[0], {"upload_root": tmp_path}, "objects", [])
-    digest, size = inspect_saved_attachment(info)
+    digest, size, kind = inspect_saved_attachment(info)
+    assert kind == "pdf"
     assert digest == hashlib.sha256(content).hexdigest()
     assert size == len(content)
 
@@ -356,7 +357,7 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         def unavailable_to_reader(path, extension):
             if extension == "pptx":
                 raise PermissionError("test service account")
-            read_saved_file(path, extension)
+            return read_saved_file(path, extension)
         with monkeypatch.context() as patch:
             patch.setattr(assessment_documents, "_validate_file_contents", unavailable_to_reader)
             worker._execute_claim(worker._claim_next_job())

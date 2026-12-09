@@ -178,13 +178,13 @@ class HybridDocumentTextExtractor:
         )
 
     def iter_units(self, file_path: Path, file_name: str, mime_type: str = "",
-                   description: str = "", *, artifact_dir: Path | None = None):
+                   description: str = "", *, artifact_dir: Path | None = None, source_format: str | None = None):
         """Read one immutable submission. Every yielded location belongs to this file."""
         from .evidence_extraction import EvidenceReader
 
         with tempfile.TemporaryDirectory(prefix="ehs-evidence-") as temp:
             reader = EvidenceReader(self, Path(temp), artifact_dir)
-            yield from reader.read(Path(file_path), file_name)
+            yield from reader.read(Path(file_path), file_name, source_format)
 
     def extract(
         self,

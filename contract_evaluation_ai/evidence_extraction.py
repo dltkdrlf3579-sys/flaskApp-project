@@ -25,7 +25,7 @@ from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
-EVIDENCE_VERSION = "ehs-units-3-chat-vision"
+EVIDENCE_VERSION = "ehs-units-4-sheet-pages"
 
 
 @dataclass
@@ -113,14 +113,14 @@ class EvidenceReader:
                     getattr(client, "temperature", None)]
         self.cache_tag = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
 
-    def read(self, path, name):
+    def read(self, path, name, source_format=None):
         # Keep at most a pool-sized window of prepared work and preserve source order.
         # A failed document iterator can still have valid earlier units in the window.
         pending = deque()
         error = None
         with ThreadPoolExecutor(max_workers=self.parallelism) as pool:
             try:
-                for unit in self._source_units(path, name):
+                for unit in self._source_units(path, name, source_format):
                     if isinstance(unit, ImageRequest):
                         pending.append(pool.submit(self._decode_image, unit))
                     else:
@@ -141,9 +141,17 @@ class EvidenceReader:
         else:
             yield unit
 
-    def _source_units(self, path, name):
+    def _source_units(self, path, name, source_format):
         self.source_name = name
-        ext = Path(name).suffix.lower()
+        ext = "." + source_format if source_format else Path(name).suffix.lower()
+        if ext == ".xlsx-native":
+            yield from self._excel_pages(path, {}, native=True)
+            return
+        if ext == ".pdf-native":
+            from .windows_render import pdf_to_pngs
+            for i, page in enumerate(pdf_to_pngs(path, self.temp_dir, self.config), 1):
+                yield from self._image(page, f"page-{i}-visual", f"{i}쪽")
+            return
         if ext.lstrip(".") not in ALLOWED_EXTENSIONS:
             raise ValueError(f"계약평가에서 지원하지 않는 파일 형식입니다: {ext}")
         if ext == ".pdf":
@@ -155,7 +163,14 @@ class EvidenceReader:
                 if expanded > limit * 1024 * 1024:
                     raise ValueError(f"압축 해제한 Office 문서 크기가 {limit} MiB를 초과합니다.")
             if ext == ".xlsx":
-                yield from self._excel(path)
+                sections = {}
+                try:
+                    yield from self._excel(path, sections)
+                except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
+                    yield _unit("xl-cells", "통합문서", "cells", status="partial",
+                                warning=f"셀·그림 직접 추출 실패 ({type(exc).__name__})")
+                if self.persistent and self.extractor.analysis_client.mode != "mock":
+                    yield from self._excel_pages(path, sections)
             else:
                 yield from self._office(path, ext)
         else:
@@ -281,7 +296,7 @@ class EvidenceReader:
             yield _unit(request.key, request.location, "image", status="partial", warning=failure,
                     preview=request.preview)
 
-    def _pdf(self, path, *, slides=False, slide_numbers=None, read_page_images=False):
+    def _pdf(self, path, *, slides=False, slide_numbers=None, read_page_images=False, sheet_sections=None):
         import pypdfium2 as pdfium
         from .pdf_render import PDFIUM_LOCK, open_pdf, render_page_image
 
@@ -289,6 +304,13 @@ class EvidenceReader:
             with PDFIUM_LOCK:
                 document.init_forms()
                 total = len(document)
+                sheet_starts = {}
+                if sheet_sections is not None:
+                    for mark in document.get_toc():
+                        dest = mark.get_dest()
+                        if dest and (not sheet_sections or mark.get_title() in sheet_sections):
+                            sheet_starts[dest.get_index()] = mark.get_title()
+            sheet = None
             if total == 0:
                 raise ValueError("PDF에 판독할 페이지가 없습니다.")
             if slides and slide_numbers is not None and len(slide_numbers) != total:
@@ -299,6 +321,10 @@ class EvidenceReader:
                 number = slide_numbers[index] if slides and slide_numbers else index + 1
                 key = f"page-{number}"
                 location = f"슬라이드 {number}" if slides else f"{number}쪽"
+                if sheet_sections is not None:
+                    sheet = sheet_starts.get(index, sheet)
+                    location = f"{sheet or '통합문서'} · 인쇄 {number}쪽"
+                    key = f"xl-print-{number}"
                 try:
                     with PDFIUM_LOCK, closing(document[index]) as page:
                         try:
@@ -319,9 +345,20 @@ class EvidenceReader:
                         if self.persistent:
                             preview = f"{key}.png"
                             _atomic_write(self.output / preview, raster.read_bytes())
-                    yield from self._text(f"{key}-body", location, "text", native, preview=preview)
+                    reference = False
+                    if sheet_sections is not None:
+                        names = [sheet] if sheet else sheet_sections
+                        reference = (any("(참조)" in n or any(role for _, role in sheet_sections.get(n, []))
+                                         for n in names) or "작성예시" in native.replace(" ", "")
+                                     or "참고예시" in native.replace(" ", ""))
+                    for unit in self._text(f"{key}-body", location, "text", native, preview=preview):
+                        unit["reference_only"] = reference
+                        yield unit
                     if visual:
-                        yield from self._image(self.output / preview if preview else raster, f"{key}-visual", location)
+                        for unit in self._image(self.output / preview if preview else raster, f"{key}-visual", location):
+                            if isinstance(unit, ImageRequest):
+                                unit.reference_only = reference
+                            yield unit
                     if image:
                         raster.unlink(missing_ok=True)
                 except Exception as exc:
@@ -341,7 +378,8 @@ class EvidenceReader:
                 yield _unit("office-layout", "문서 전체", "render", status="partial",
                             warning=f"페이지 변환 실패. 원본 텍스트·그림만 확인합니다. {exc}")
             if converted:
-                yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order)
+                yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order,
+                                     read_page_images=self.persistent)
             if ext == ".pptx":
                 for index, part in enumerate(slide_paths, 1):
                     yield from self._office_part(archive, part, f"slide-{index}", f"슬라이드 {index}",
@@ -372,12 +410,29 @@ class EvidenceReader:
         finally:
             local.unlink(missing_ok=True)
 
-    def _excel(self, path):
+    def _excel_pages(self, path, sections, *, native=False):
+        from .office_evidence import office_to_pdf
+        from .windows_render import excel_to_pdf
+
+        if native:
+            converted = excel_to_pdf(path, self.temp_dir, self.config)
+        else:
+            try:
+                converted = office_to_pdf(path, self.temp_dir, self.config, ".xlsx")
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as first:
+                try:
+                    converted = excel_to_pdf(path, self.temp_dir, self.config)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as second:
+                    yield _unit("xl-print", "통합문서", "render", status="partial",
+                                warning=f"시트 인쇄 변환 실패. {first} / {second}")
+                    return
+        yield from self._pdf(converted, read_page_images=True, sheet_sections=sections)
+
+    def _excel(self, path, sections):
         from openpyxl import load_workbook
         from openpyxl.utils.cell import coordinate_to_tuple
         from .office_evidence import workbook_rows
 
-        sections = {}
         with path.open("rb") as f, path.open("rb") as cf, (
             closing(load_workbook(f, read_only=True, data_only=False, keep_links=False))
         ) as book, closing(load_workbook(cf, read_only=True, data_only=True, keep_links=False)) as cached:

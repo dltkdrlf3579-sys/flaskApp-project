@@ -155,15 +155,103 @@ def test_workbook_rows_and_duplicate_image_locations(tmp_path, reader):
     units = list(reader.iter_units(path, "sample.xlsx", artifact_dir=store))
     assert any(u["location"] == "Survey!A4:A4" and "작성양식" in u["text"] for u in units)
     assert any(u["location"] == "Survey!A2:A2" and u["reference_only"] for u in units)
-    assert all(not u.get("reference_only") for u in units if "actual" in u["text"])
+    assert all(not u.get("reference_only") for u in units if u["kind"] == "cells" and "actual" in u["text"])
     assert any(u["location"] == "Survey!C5:C5" and u["status"] == "partial" for u in units)
-    images = [u for u in units if u["kind"] == "image"]
+    images = [u for u in units if u["unit_key"].startswith("xl-image-")]
     assert [u["location"] for u in images] == ["Survey!D9", "Survey!D19"]
     assert [u["status"] for u in images] == ["partial", "ok"]
     assert all((store / u["preview"]).is_file() for u in images)
     again = list(reader.iter_units(path, "sample.xlsx", artifact_dir=store))
     assert all(u["status"] == "ok" for u in again if u["kind"] == "image")
+    assert sum(call in {"Survey!D9", "Survey!D19"} for call in reader.analysis_client.calls) == 2
+    assert all(u.get("reference_only") for u in units if u["unit_key"].startswith("xl-print-"))
+
+
+def test_worker_recognizes_cells_only_workbook_named_pdf(tmp_path, reader):
+    from pathlib import Path
+    from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
+
+    binary = os.getenv("EHS_TEST_SOFFICE") or shutil.which("soffice")
+    if not binary:
+        pytest.skip("requires LibreOffice")
+    reader.config.set("CONTRACT_TEXT_EXTRACTOR", "office_converter_path", binary)
+    path = tmp_path / "evidence.pdf"
+    book = Workbook()
+    book.active["B3"] = "first evidence"
+    book.create_sheet("Second")["A1"] = "second evidence"
+    book.save(path)
+    doc = prepare_document(reader, dict(id=1, file_name=path.name, file_path=str(path)),
+                           "test", {}, lambda n: None)
+    records = list(evidence_records([doc]))
+    images = [u for u in records if u["kind"] == "image"]
+    assert len(images) == 2 and len(reader.analysis_client.calls) == 2
+    assert all(u["file_name"] == path.name for u in images)
+    for u in images:
+        with Image.open(Path(doc["extracted_text_path"]).parent / "previews" / u["preview"]) as png:
+            assert png.format == "PNG"
+    assert any(u["location"] == "Sheet!B3:B3" for u in records)
+
+
+@pytest.mark.parametrize("prefix", [b"PK\x03\x04", b"unknown storage representation"])
+def test_excel_application_gets_original_path_when_zip_reader_cannot_open(tmp_path, reader, monkeypatch, prefix):
+    from contract_evaluation_ai import windows_render
+    from contract_evaluation_ai.assessment_documents import prepare_document
+
+    source = tmp_path / "upload.xlsx"
+    source.write_bytes(prefix)
+    def export(path, work, config):
+        assert path == source
+        pdf = work / "excel-export.pdf"
+        make_pdf(pdf, ["first sheet", "second sheet"])
+        return pdf
+    monkeypatch.setattr(windows_render, "excel_to_pdf", export)
+    doc = prepare_document(reader, dict(id=2, file_name=source.name, file_path=str(source)), "test", {}, lambda n: None)
+    assert doc["counts"] == {"ok": 4}
+    assert sorted(reader.analysis_client.calls) == ["통합문서 · 인쇄 1쪽", "통합문서 · 인쇄 2쪽"]
+
+
+@pytest.mark.skipif(os.getenv("EHS_TEST_MS_EXCEL") != "1", reason="requires installed Microsoft Excel")
+def test_excel_application_exports_original_workbook_after_zip_error(tmp_path, reader, monkeypatch):
+    from zipfile import BadZipFile
+    from contract_evaluation_ai import assessment_documents
+
+    book = Workbook()
+    book.active["A1"] = "Page from Excel"
+    book.create_sheet("Second")["B1"] = "Second printed sheet"
+    path = tmp_path / "첨부 원본.xlsx"
+    book.save(path)
+    def reject_zip(path):
+        raise BadZipFile("simulated Python reader failure")
+    monkeypatch.setattr(assessment_documents, "ZipFile", reject_zip)
+    doc = assessment_documents.prepare_document(
+        reader, dict(id=10, file_name=path.name, file_path=str(path)), "test", {}, lambda n: None)
+    records = list(assessment_documents.evidence_records([doc]))
     assert len(reader.analysis_client.calls) == 2
+    assert any("Page from Excel" in row["text"] for row in records)
+    assert any("Second printed sheet" in row["text"] for row in records)
+    assert len([row for row in records if row["kind"] == "image" and row["preview"]]) == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PDF runtime")
+def test_windows_pdf_renderer_exports_png_pages(tmp_path, reader, monkeypatch):
+    import json
+    from pathlib import Path
+    import pypdfium2
+    from contract_evaluation_ai.assessment_documents import prepare_document
+
+    source = tmp_path / "한글 문서.pdf"
+    make_pdf(source, ["page one", "page two"])
+    def denied(*args, **kwargs):
+        raise pypdfium2.PdfiumError("format error", err_code=3)
+    monkeypatch.setattr(pypdfium2, "PdfDocument", denied)
+    doc = prepare_document(reader, dict(id=3, file_name=source.name, file_path=str(source)), "test", {}, lambda n: None)
+    manifest = Path(doc["extracted_text_path"])
+    units = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines()]
+    assert [u["location"] for u in units] == ["1쪽", "2쪽"]
+    assert sorted(reader.analysis_client.calls) == ["1쪽", "2쪽"]
+    for unit in units:
+        with Image.open(manifest.parent / "previews" / unit["preview"]) as image:
+            assert image.format == "PNG" and image.convert("L").getextrema()[0] < 200
 
 
 @pytest.mark.parametrize("ext", ["jpg", "jpeg", "png"])

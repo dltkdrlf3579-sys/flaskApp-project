@@ -16,6 +16,10 @@ class PdfReaderUnavailable(Exception):
 class PdfOpenError(Exception):
     """PDF open failure suitable for the per-attachment status."""
 
+    def __init__(self, message, *, allow_native=False):
+        super().__init__(message)
+        self.allow_native = allow_native
+
 
 def _error_code(pdfium, exc):
     code = getattr(exc, "err_code", None)
@@ -47,7 +51,8 @@ def _open_saved_pdf(pdfium, path, resources):
     except pdfium.PdfiumError as exc:
         marker = "있음" if header else "없음"
         raise PdfOpenError(f"{detail} / 저장본 스트림 열기 실패 (PDFium {_error_code(pdfium, exc)}): {exc} "
-                           f"/ 읽은 파일 크기 {size}바이트, 처음 1024바이트에 PDF 헤더 {marker}") from exc
+                           f"/ 읽은 파일 크기 {size}바이트, 처음 1024바이트에 PDF 헤더 {marker}",
+                           allow_native=_error_code(pdfium, exc) in (2, 3)) from exc
 
 
 @contextmanager

@@ -731,7 +731,8 @@ def contract_evaluation_attachment_download(evaluation_id: str, attachment_id: i
     if not file_path.is_file():
         abort(404)
     inline_type = mimetypes.guess_type(attachment["file_name"])[0]
-    inline = job_id is not None and attachment["file_sha256"] and inline_type in {"application/pdf", "image/jpeg", "image/png"}
+    inline = (job_id is not None and attachment["file_sha256"] and inline_type == attachment["mime_type"]
+              and inline_type in {"application/pdf", "image/jpeg", "image/png"})
     response = send_file(
         file_path, as_attachment=not inline, download_name=attachment["file_name"],
         mimetype=inline_type if inline else "application/octet-stream",

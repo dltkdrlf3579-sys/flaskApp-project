@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import json
 import logging
+import mimetypes
 from pathlib import Path
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
@@ -12,7 +13,7 @@ from xml.etree import ElementTree
 
 from PIL import Image
 
-from .settings import PROJECT_ROOT
+from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
 
 
 def stream_sha256(stream):
@@ -33,7 +34,43 @@ class SavedAttachmentUnreadable(Exception):
     pass
 
 
-def _validate_file_contents(source: Path, extension: str) -> None:
+def _validate_file_contents(source: Path, extension: str) -> str:
+    if extension not in ALLOWED_EXTENSIONS:
+        raise SavedAttachmentUnreadable(f"지원하지 않는 첨부 확장자: {extension}")
+    with source.open("rb") as stream:
+        head = stream.read(1024)
+    if head.startswith(b"PK\x03\x04"):
+        try:
+            package = ZipFile(source)
+        except BadZipFile:
+            if extension == "xlsx":
+                return "xlsx-native"
+            raise
+        with package:
+            entry = package.getinfo("[Content_Types].xml")
+            if entry.file_size > 4 * 1024 * 1024:
+                raise ValueError("Office 문서 형식 정보를 확인할 수 없습니다.")
+            try:
+                root = ElementTree.fromstring(package.read(entry))
+            except BadZipFile:
+                if extension == "xlsx":
+                    return "xlsx-native"
+                raise
+            parts = {node.get("PartName"): node.get("ContentType") for node in root}
+            names = set(package.namelist())
+            matches = [kind for kind, (part, suffix) in OFFICE_DOCUMENTS.items()
+                       if part in names and parts.get("/" + part) ==
+                       "application/vnd.openxmlformats-officedocument." + suffix]
+            if len(matches) == 1:
+                return matches[0]
+            raise SavedAttachmentUnreadable("저장본에서 지원되는 Word·Excel·PowerPoint 본문을 식별하지 못했습니다.")
+    if head.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+        with Image.open(source) as image:
+            detected = {"PNG": "png", "JPEG": "jpeg"}[image.format]
+            image.verify()
+            return detected
+    if b"%PDF-" in head:
+        extension = "pdf"
     if extension == "pdf":
         from .pdf_render import PDFIUM_LOCK, PdfOpenError, open_pdf
         try:
@@ -42,25 +79,10 @@ def _validate_file_contents(source: Path, extension: str) -> None:
                     raise ValueError("페이지가 없는 PDF입니다.")
         except PdfOpenError as exc:
             raise SavedAttachmentUnreadable(str(exc)) from exc
-    elif extension in OFFICE_DOCUMENTS:
-        path, suffix = OFFICE_DOCUMENTS[extension]
-        with ZipFile(source) as package:
-            entry = package.getinfo("[Content_Types].xml")
-            if entry.file_size > 4 * 1024 * 1024:
-                raise ValueError("Office 문서 형식 정보를 확인할 수 없습니다.")
-            root = ElementTree.fromstring(package.read(entry))
-            if path not in package.namelist() or not any(
-                node.get("PartName") == "/" + path
-                and node.get("ContentType") == "application/vnd.openxmlformats-officedocument." + suffix
-                for node in root
-            ):
-                raise ValueError("확장자와 Office 문서의 실제 형식이 다릅니다.")
-    else:
-        with Image.open(source) as image:
-            expected = "PNG" if extension == "png" else "JPEG"
-            if image.format != expected:
-                raise ValueError("확장자와 이미지 형식이 다릅니다.")
-            image.verify()
+        return "pdf"
+    if extension == "xlsx":
+        return "xlsx-native"
+    raise SavedAttachmentUnreadable(f"워커가 읽은 저장본에서 지원 문서 형식을 식별할 수 없습니다 (첨부 확장자 .{extension}).")
 
 
 def inspect_saved_attachment(info):
@@ -68,11 +90,11 @@ def inspect_saved_attachment(info):
     name = info["file_name"]
     stage = "저장본 형식 확인"
     try:
-        _validate_file_contents(path, Path(name).suffix[1:].lower())
+        detected = _validate_file_contents(path, Path(name).suffix[1:].lower())
         stage = "저장본 체크섬 확인"
         with path.open("rb") as stream:
             digest = stream_sha256(stream)
-            return digest, stream.tell()
+            return digest, stream.tell(), detected
     except (ValueError, OSError, KeyError, RuntimeError, BadZipFile, ElementTree.ParseError,
             Image.DecompressionBombError) as exc:
         logging.warning("계약평가 %s 실패 (%s)", stage, path.name, exc_info=True)
@@ -89,12 +111,19 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
     path = (PROJECT_ROOT / str(attachment["file_path"])).resolve()
     if not path.is_file():
         raise FileNotFoundError("첨부 원본이 없습니다. 파일 복구 또는 교체가 필요합니다.")
-    digest, size = inspect_saved_attachment(attachment)
+    try:
+        digest, size, detected = inspect_saved_attachment(attachment)
+    except SavedAttachmentUnreadable as exc:
+        from .pdf_render import PdfOpenError
+        if not isinstance(exc.__cause__, PdfOpenError) or not exc.__cause__.allow_native:
+            raise
+        with path.open("rb") as stream:
+            digest, size = stream_sha256(stream), stream.tell()
+        detected = "pdf-native"
     if attachment.get("file_sha256") and digest != attachment["file_sha256"]:
         raise ValueError("등록한 원본과 파일 내용이 다릅니다. 원본 복구 또는 파일 교체가 필요합니다.")
-    pdf_pages = Path(attachment["file_name"]).suffix.lower() == ".pdf"
     cache_identity = [evaluation_id, attachment["id"], attachment["file_name"], digest,
-                      "ehs-pdf-pages-v2" if pdf_pages else "ehs-units-v1", extraction_settings]
+                      "ehs-content-pages-v3", detected, extraction_settings]
     fingerprint = hashlib.sha256(json.dumps(cache_identity, sort_keys=True).encode()).hexdigest()
     output = extractor.config.get("CONTRACT_EVALUATION", "render_output_folder", fallback="").strip()
     root = PROJECT_ROOT / output if output else path.parent / "extracted"
@@ -134,7 +163,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
             try:
                 for index, unit in enumerate(extractor.iter_units(
                     path, attachment["file_name"], attachment.get("mime_type") or "",
-                    attachment.get("description") or "", artifact_dir=preview_dir
+                    attachment.get("description") or "", artifact_dir=preview_dir, source_format=detected
                 ), 1):
                     save(stream, unit)
                     if index % 25 == 0:
@@ -156,6 +185,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
             tmp.replace(marker)
     return dict(attachment_id=int(attachment["id"]), file_id=str(attachment["id"]),
                 file_name=attachment["file_name"], file_path=str(path), file_sha256=digest, file_size=size,
+                mime_type=mimetypes.guess_type("file." + detected.split("-")[0])[0] or "application/octet-stream",
                 extracted_text_path=str(manifest), extracted_char_count=summary["chars"],
                 counts=summary["counts"], warnings=summary["warnings"], reused=reused)
 
