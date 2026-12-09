@@ -90,12 +90,11 @@ def runtime_settings(config):
     # Whitelist model identity and limits. Credentials and URLs stay in config.
     options = {
         "CONTRACT_TEXT_EXTRACTOR": (
-            "mode", "llm_model_finalize", "max_excel_rows_per_sheet",
+            "max_excel_rows_per_sheet",
             "max_excel_columns", "max_cell_chars", "max_api_calls_per_file",
-            "max_output_chars", "mock_max_chars", "need_to_image_pre_processing", "need_to_rag_search",
+            "max_output_chars", "mock_max_chars",
             "unit_chars", "image_tile_side", "office_expanded_mib", "office_converter_path",
-            "office_convert_seconds", "doc_type",
-            "image_parallelism", "max_api_calls_per_run", "max_attempts", "calls_per_minute",
+            "office_convert_seconds", "image_parallelism", "max_api_calls_per_run",
         ),
         "CONTRACT_LLM": ("mode", "model_name", "temperature", "max_input_bytes", "max_attempts"),
     }
@@ -105,9 +104,9 @@ def runtime_settings(config):
             key: config.get(section, key, fallback="mock" if key == "mode" else "").strip()
             for key in keys
         }
-        url_key = "url" if section == "CONTRACT_TEXT_EXTRACTOR" else "base_url"
-        endpoint = config.get(section, url_key, fallback="").strip()
-        result[section]["endpoint_fingerprint"] = sha256(endpoint.encode("utf-8")).hexdigest()
+    endpoint = config.get("CONTRACT_LLM", "base_url", fallback="").strip()
+    result["CONTRACT_LLM"]["endpoint_fingerprint"] = sha256(endpoint.encode("utf-8")).hexdigest()
+    result["CONTRACT_TEXT_EXTRACTOR"].update(result["CONTRACT_LLM"])
     result["CONTRACT_TEXT_EXTRACTOR"]["reader_version"] = EVIDENCE_VERSION
     return result
 

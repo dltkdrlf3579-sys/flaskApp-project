@@ -29,8 +29,7 @@ def notification_loop(worker_mode="embedded"):
 
 def deliver_next_notification(config):
     # A machine switched back to mock mode might still have real runs in its outbox.
-    if not all(config.get(section, "mode", fallback="mock").strip().lower() == "internal"
-               for section in ("CONTRACT_LLM", "CONTRACT_TEXT_EXTRACTOR")):
+    if config.get("CONTRACT_LLM", "mode", fallback="mock").strip().lower() != "internal":
         return False
 
     token = uuid4().hex

@@ -15,7 +15,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
 from xml.etree import ElementTree
 
-import requests
 
 from .settings import nonnegative_float, positive_int
 
@@ -146,116 +145,6 @@ class MockDocumentAnalysisClient:
             "dimensions": dimensions,
             "context": context,
         }
-
-
-class InternalDocumentAnalysisClient:
-    mode = "internal"
-
-    def __init__(self, config, session: requests.Session | None = None) -> None:
-        section = "CONTRACT_TEXT_EXTRACTOR"
-        self.url = _required(config, section, "url")
-        self.dep_ticket = _required(config, section, "x_dep_ticket")
-        self.bearer_token = _required(config, section, "bearer_token")
-        self.file_field_name = config.get(section, "file_field_name", fallback="file").strip() or "file"
-        self.doc_type = _required(config, section, "doc_type")
-        self.model_name = _required(config, section, "llm_model_finalize")
-        self.rag_field_name = config.get(
-            section,
-            "rag_search_field_name",
-            fallback="need_to_rag_search",
-        ).strip() or "need_to_rag_search"
-        self.image_preprocessing_field_name = config.get(
-            section,
-            "image_preprocessing_field_name",
-            fallback="need_to_image_pre_processing",
-        ).strip() or "need_to_image_pre_processing"
-        self.need_to_rag_search = config.getboolean(section, "need_to_rag_search", fallback=False)
-        self.need_to_image_pre_processing = config.getboolean(
-            section,
-            "need_to_image_pre_processing",
-            fallback=True,
-        )
-        self.verify_ssl = config.getboolean(section, "verify_ssl", fallback=True)
-        self.connect_timeout = max(
-            1.0,
-            config.getfloat(section, "connect_timeout_seconds", fallback=10.0),
-        )
-        self.read_timeout = max(
-            1.0,
-            config.getfloat(section, "read_timeout_seconds", fallback=600.0),
-        )
-        self.retry_wait_seconds = positive_int(config, section, "retry_wait_seconds", 30)
-        self.max_attempts = positive_int(config, section, "max_attempts", 3)
-        from .api_capacity import SharedApiCapacity
-
-        self.capacity = SharedApiCapacity.from_config(config, section, self.url)
-        self.session = session
-        self.thread_local = threading.local()
-
-    def analyze(
-        self,
-        file_path: Path,
-        file_name: str,
-        mime_type: str,
-        context: dict[str, Any],
-    ) -> Any:
-        data = {
-            "doc_type": self.doc_type,
-            "llm_model_finalize": self.model_name,
-            self.rag_field_name: _boolean_text(self.need_to_rag_search),
-            self.image_preprocessing_field_name: _boolean_text(
-                self.need_to_image_pre_processing
-            ),
-        }
-        headers = {
-            "x-dep-ticket": self.dep_ticket,
-            "Authorization": f"Bearer {self.bearer_token}",
-        }
-        last_error: Exception | None = None
-
-        for attempt in range(1, self.max_attempts + 1):
-            try:
-                with file_path.open("rb") as stream, self.capacity.acquire(
-                    before_request=context.get("_before_attempt")
-                ):
-                    if self.session is None and not hasattr(self.thread_local, "session"):
-                        self.thread_local.session = requests.Session()
-                    session = self.session if self.session is not None else self.thread_local.session
-                    response = session.post(
-                        self.url,
-                        headers=headers,
-                        data=data,
-                        files={
-                            self.file_field_name: (
-                                file_name,
-                                stream,
-                                mime_type or "application/octet-stream",
-                            )
-                        },
-                        timeout=(self.connect_timeout, self.read_timeout),
-                        verify=self.verify_ssl,
-                    )
-                if response.status_code >= 400:
-                    body = response.text[:2000]
-                    raise requests.HTTPError(
-                        f"문서분석 API HTTP {response.status_code}: {body}",
-                        response=response,
-                    )
-                try:
-                    return response.json()
-                except ValueError:
-                    return {"text": response.text}
-            except requests.RequestException as exc:
-                last_error = exc
-                status_code = exc.response.status_code if exc.response is not None else None
-                retryable = status_code in {408, 409, 425, 429} or (
-                    status_code is not None and status_code >= 500
-                ) or status_code is None
-                if attempt >= self.max_attempts or not retryable:
-                    raise RuntimeError(f"문서분석 API 호출 실패: {exc}") from exc
-                time.sleep(self.retry_wait_seconds)
-
-        raise RuntimeError("문서분석 API 호출 재시도 한도를 초과했습니다.") from last_error
 
 
 class HybridDocumentTextExtractor:
@@ -700,13 +589,10 @@ class HybridDocumentTextExtractor:
 
 
 def create_document_text_extractor(config) -> HybridDocumentTextExtractor:
-    mode = config.get("CONTRACT_TEXT_EXTRACTOR", "mode", fallback="mock").strip().lower()
-    if mode == "mock":
-        analysis_client = MockDocumentAnalysisClient(config)
-    elif mode == "internal":
-        analysis_client = InternalDocumentAnalysisClient(config)
-    else:
-        raise ValueError(f"지원하지 않는 텍스트 추출 모드입니다: {mode}")
+    from .clients import create_llm_client
+
+    client = create_llm_client(config)
+    analysis_client = MockDocumentAnalysisClient(config) if client.mode == "mock" else client
     return HybridDocumentTextExtractor(config, analysis_client)
 
 
@@ -858,17 +744,6 @@ def _cell_text(value: Any, max_chars: int) -> str:
 
 def _escape_table_value(value: Any) -> str:
     return str(value or "").replace("\r", " ").replace("\n", " ").replace("|", "¦")
-
-
-def _required(config, section: str, option: str) -> str:
-    value = config.get(section, option, fallback="").strip()
-    if not value:
-        raise ValueError(f"config.ini의 [{section}] {option} 값이 비어 있습니다.")
-    return value
-
-
-def _boolean_text(value: bool) -> str:
-    return "true" if value else "false"
 
 
 def _safe_name(value: str) -> str:

@@ -25,7 +25,7 @@ from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
-EVIDENCE_VERSION = "ehs-units-2"
+EVIDENCE_VERSION = "ehs-units-3-chat-vision"
 PDFIUM_LOCK = threading.Lock()
 
 
@@ -109,8 +109,9 @@ class EvidenceReader:
         self.parallelism = positive_int(self.config, SECTION, "image_parallelism", 4)
         self.digest_locks = [threading.Lock() for _ in range(128)]
         self.source_name = ""
-        settings = dict(self.config[SECTION]) if self.config.has_section(SECTION) else {}
-        identity = [EVIDENCE_VERSION, getattr(extractor.analysis_client, "mode", ""), settings]
+        client = extractor.analysis_client
+        identity = [EVIDENCE_VERSION, client.mode, getattr(client, "url", ""), getattr(client, "model", ""),
+                    getattr(client, "temperature", None)]
         self.cache_tag = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
 
     def read(self, path, name):

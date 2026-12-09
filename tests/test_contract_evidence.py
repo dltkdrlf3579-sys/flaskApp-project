@@ -186,9 +186,46 @@ def test_image_pool_and_total_budget_across_two_documents(tmp_path, reader):
     assert "예산" in second[0]["warning"]
 
 
+@pytest.mark.parametrize("unreadable,status", [(False, "ok"), (True, "partial")])
+def test_use_grading_model_to_read_one_image(tmp_path, monkeypatch, unreadable, status):
+    import base64
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from contract_evaluation_ai.clients import create_text_extractor
+
+    cfg = ConfigParser()
+    cfg["CONTRACT_LLM"] = dict(mode="internal", base_url="http://localhost/v1", model_name="vision",
+                               x_dep_ticket="ticket", user_id="tester", user_type="test",
+                               send_system_name="ehs", openai_proxy="")
+    extractor = create_text_extractor(cfg)
+    extractor.analysis_client.capacity = SimpleNamespace(acquire=nullcontext)
+    png = tmp_path / "page.png"
+    Image.new("RGB", (16, 16)).save(png)
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        assert kwargs["headers"]["x-dep-ticket"] == "ticket"
+        request = kwargs["json"]
+        assert request["model"] == "vision"
+        text, image = request["messages"][1]["content"]
+        assert text["type"] == "text" and image["type"] == "image_url"
+        prefix, data = image["image_url"]["url"].split(",", 1)
+        assert prefix == "data:image/png;base64"
+        assert base64.b64decode(data, validate=True).startswith(bytes.fromhex("89504e470d0a1a0a"))
+        return SimpleNamespace(status_code=200, json=lambda: {"choices": [{"finish_reason": "stop",
+            "message": {"content": json.dumps({"text": "original evidence", "unreadable": unreadable})}}]})
+
+    monkeypatch.setattr("requests.post", post)
+    unit, = extractor.iter_units(png, png.name)
+    assert unit["text"] == "original evidence" and unit["status"] == status
+    assert calls == ["http://localhost/v1/chat/completions"]
+
+
 def test_failed_http_attempt_consumes_persisted_budget(tmp_path, reader, monkeypatch):
     from contract_evaluation_ai.api_capacity import SharedApiCapacity
-    from contract_evaluation_ai.document_extraction import InternalDocumentAnalysisClient
+    from contract_evaluation_ai.clients import InternalContractLlmClient
     from requests import Response
 
     class Capacity:
@@ -210,10 +247,12 @@ def test_failed_http_attempt_consumes_persisted_budget(tmp_path, reader, monkeyp
 
     monkeypatch.setattr(SharedApiCapacity, "from_config", lambda *args: Capacity())
     cfg = reader.config
-    cfg["CONTRACT_TEXT_EXTRACTOR"].update(dict(url="http://test.invalid", x_dep_ticket="mock",
-        bearer_token="mock", doc_type="test", llm_model_finalize="test", max_api_calls_per_run="1"))
+    cfg["CONTRACT_TEXT_EXTRACTOR"]["max_api_calls_per_run"] = "1"
+    cfg["CONTRACT_LLM"] = dict(base_url="http://test.invalid", model_name="test", x_dep_ticket="mock",
+                               send_system_name="test", user_id="test", user_type="test")
     session = Unavailable()
-    reader.analysis_client = InternalDocumentAnalysisClient(cfg, session=session)
+    monkeypatch.setattr("requests.post", session.post)
+    reader.analysis_client = InternalContractLlmClient(cfg)
     reader.analysis_client.retry_wait_seconds = 0
     limits = []
     def reserve(limit):

@@ -26,8 +26,8 @@ python -m pytest -q tests
 | 구역 | 필요한 설정 |
 |---|---|
 | `CONTRACT_EVALUATION_AI` | `enabled=true`, `worker_enabled=true`. 로컬 포털과 함께 실행할 때는 `worker_mode=embedded`. |
-| `CONTRACT_TEXT_EXTRACTOR` | `mode=internal`, `url`, `x_dep_ticket`, `bearer_token`, `doc_type`, `llm_model_finalize`. 이미지 한 장과 분석 옵션을 multipart POST로 보낸다. |
-| `CONTRACT_LLM` | `mode=internal`, `base_url`, `model_name`, `x_dep_ticket`, `send_system_name`, `user_id`, `user_type`. 사내 게이트웨이가 별도 Bearer 키를 요구하면 `api_key`에 입력한다. 기존 연결 방식은 `base_url`을 프록시로도 사용한다. 직접 접속하는 환경은 `openai_proxy=`로 두고, 별도 프록시가 있으면 해당 주소를 지정한다. |
+| `CONTRACT_TEXT_EXTRACTOR` | 문서 변환과 파일별 이미지 호출 한도 설정. 이 구역에는 접속정보를 입력할 필요가 없다. |
+| `CONTRACT_LLM` | `mode=internal`, `base_url`, `model_name`, `x_dep_ticket`, `send_system_name`, `user_id`, `user_type`. 사내 게이트웨이가 별도 Bearer 키를 요구하면 `api_key`에 입력한다. 이미지 판독과 채점 모두 같은 모델을 사용하며 해당 모델은 이미지 입력을 지원해야 한다. 기존 연결 방식은 `base_url`을 프록시로도 사용한다. 직접 접속하는 환경은 `openai_proxy=`로 두고, 별도 프록시가 있으면 해당 주소를 지정한다. |
 
 LLM은 포털에 포함된 requests로 Chat Completions 엔드포인트에 요청한다. 응답의 `choices[0].message.content`에 프롬프트에서 지정한 JSON이 있어야 한다. Word·PowerPoint 페이지 렌더링은 LibreOffice의 비대화형 변환기를 사용하며 `office_converter_path`로 경로를 지정할 수 있다. 변환기를 사용할 수 없으면 추출한 본문과 그림을 보존하고 페이지 배치를 부분 판독으로 표시한다.
 
@@ -37,7 +37,7 @@ LLM은 포털에 포함된 requests로 Chat Completions 엔드포인트에 요�
 
 ### 어느 단계에서 AI를 호출하는가
 
-등록 → 파일명 후보 분류(LLM) → 페이지·셀·삽입 그림 판독(Python 및 이미지 API) → 본문별 후보 확인(LLM) → 활성 항목의 원문 인용·위치 대조(LLM 및 Python) → 기준이 갖춰진 항목만 점수 검토.
+등록 → 파일명 후보 분류(LLM) → 페이지·셀·삽입 그림 판독(Python 및 생성형 AI 이미지 판독) → 본문별 후보 확인(LLM) → 활성 항목의 원문 인용·위치 대조(LLM 및 Python) → 기준이 갖춰진 항목만 점수 검토.
 
 `prompts/contract_evaluation/routing_prompt.md`에는 수검가이드와 체크시트 번호 대응이 들어 있다. 요청한 항목이 파일명 후보에 모두 있으면 해당 파일은 곧바로 원문 대조로 보낸다. 그 외의 파일은 본문을 크기 제한에 맞게 나누어 여러 항목으로 분류한다. 모호한 영역이나 응답 형식 오류가 있는 묶음은 모든 활성 항목에서 확인한다. 파일명만으로 점수를 부여하지 않는다.
 
@@ -263,6 +263,6 @@ LLM은 포털에 포함된 requests로 Chat Completions 엔드포인트에 요�
 | 같은 파일의 `scoring_items`, `_normalize_score` | 후보가 있는 항목만 순회하는 동작을 고친다. 허용 점수 검사에 회차·근거·원문 위치 검사를 추가한다. |
 | `contract_evaluation_ai/document_extraction.py`의 이미지 중복 처리, `contract_evaluation.py`의 상세 조회 | 성공한 이미지 판독만 재사용한다. 상세 조회는 지정한 회차를 열 수 있게 하고 원본·판독 단위·첨부 버전의 관계를 검증한다. |
 
-사내 이미지 API와 채점 API는 따로 시험한다. 이미지 API에는 이미지 한 장과 판독 지시를 보내고 원문 전사·표·시각적 관찰·불명확 영역을 받는다. 채점 API에는 한 조건과 근거 후보 ID·인용을 보내고 조건 판정·근거 ID·사유를 받는다. 각 호출을 포털의 요청 ID로 추적한다. 이 데이터 계약과 실제 사내 API의 필드명·인증 형식 차이는 어댑터에서 처리한다.
+사내 생성형 AI의 동일한 Chat Completions 주소에서 캡처 이미지 한 장과 텍스트 채점 요청을 각각 시험한다. 이미지 요청은 사용자 메시지에 image_url 데이터 URL을 포함한다.
 
 모델에 맞는 토크나이저가 제공되면 요청 직전에 입력량을 측정하고 출력 여유를 확보한다. 제공되지 않으면 한글·숫자·표가 많은 실측 표본으로 안전 여유를 정하고, 한도 초과 응답은 작은 묶음으로 재처리한다. 이미지는 바이트·픽셀·이미지 입력 비용을 따로 검사한다. 처리시간 산정 시 450장에 30분을 배정하면 이미지 판독만 따져도 평균 분당 15장 이상이 필요하다. 대기·변환·재시도·채점까지 같은 30분에 포함하려면 판독 단계에서 더 높은 처리량이 필요하다.
