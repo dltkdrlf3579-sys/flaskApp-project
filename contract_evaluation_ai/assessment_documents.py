@@ -10,12 +10,19 @@ from uuid import uuid4
 from .settings import PROJECT_ROOT
 
 
+def stream_sha256(stream):
+    digest = hashlib.sha256()
+    while chunk := stream.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def prepare_document(extractor, attachment, evaluation_id, extraction_settings, on_progress):
     path = (PROJECT_ROOT / str(attachment["file_path"])).resolve()
     if not path.is_file():
         raise FileNotFoundError("첨부 원본이 없습니다. 파일 복구 또는 교체가 필요합니다.")
     with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = stream_sha256(stream)
     if attachment.get("file_sha256") and digest != attachment["file_sha256"]:
         raise ValueError("등록한 원본과 파일 내용이 다릅니다. 원본 복구 또는 파일 교체가 필요합니다.")
     cache_identity = [evaluation_id, attachment["id"], attachment["file_name"], digest,

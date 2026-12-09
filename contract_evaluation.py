@@ -21,6 +21,7 @@ from flask import Blueprint, abort, jsonify, render_template, request, send_file
 from audit_logger import record_menu_view
 from db.rows import row_to_dict
 from db_connection import get_db_connection
+from contract_evaluation_ai.assessment_documents import stream_sha256
 from contract_evaluation_ai.manual import parse_active_manual_items
 from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path
 from contract_evaluation_ai import JobRevisionConflict, queue_contract_evaluation_job
@@ -94,60 +95,59 @@ def _upload_server_error(message, status=500):
     return jsonify(success=False, message=message, reference=reference), status
 
 
-class _PdfUploadReader:
-    """Provide PDFium's binary stream interface on older upload streams."""
-
-    def __init__(self, stream):
-        self.read = stream.read
-        self.tell = stream.tell
-        self._stream = stream
-
-    def seek(self, offset, whence=0):
-        self._stream.seek(offset, whence)
-        return self.tell()
-
-    def readinto(self, buffer):
-        view = memoryview(buffer).cast("B")
-        data = self.read(len(view))
-        view[:len(data)] = data
-        return len(data)
+class SavedAttachmentUnreadable(Exception):
+    pass
 
 
-def _validate_file_contents(file, extension: str) -> None:
+def _validate_file_contents(stream, extension: str) -> None:
+    if extension == "pdf":
+        try:
+            import pypdfium2
+        except (ImportError, OSError) as exc:
+            raise PdfReaderUnavailable() from exc
+        from contract_evaluation_ai.evidence_extraction import PDFIUM_LOCK
+        with PDFIUM_LOCK, closing(pypdfium2.PdfDocument(stream, autoclose=False)) as document:
+            if not len(document):
+                raise ValueError("페이지가 없는 PDF입니다.")
+    elif extension in OFFICE_DOCUMENTS:
+        path, suffix = OFFICE_DOCUMENTS[extension]
+        with ZipFile(stream) as package:
+            entry = package.getinfo("[Content_Types].xml")
+            if entry.file_size > 4 * 1024 * 1024:
+                raise ValueError("Office 문서 형식 정보를 확인할 수 없습니다.")
+            root = ElementTree.fromstring(package.read(entry))
+            if path not in package.namelist() or not any(
+                node.get("PartName") == "/" + path
+                and node.get("ContentType") == "application/vnd.openxmlformats-officedocument." + suffix
+                for node in root
+            ):
+                raise ValueError("확장자와 Office 문서의 실제 형식이 다릅니다.")
+    else:
+        with Image.open(stream) as image:
+            expected = "PNG" if extension == "png" else "JPEG"
+            if image.format != expected:
+                raise ValueError("확장자와 이미지 형식이 다릅니다.")
+            image.verify()
+
+
+def _inspect_saved_attachment(info):
+    path = PROJECT_ROOT / info["file_path"]
+    name = info["file_name"]
     try:
-        if extension == "pdf":
-            try:
-                import pypdfium2
-            except (ImportError, OSError) as exc:
-                raise PdfReaderUnavailable() from exc
-            from contract_evaluation_ai.evidence_extraction import PDFIUM_LOCK
-            stream = file.stream
-            if not callable(getattr(stream, "readinto", None)):
-                stream = _PdfUploadReader(stream)
-            with PDFIUM_LOCK, closing(pypdfium2.PdfDocument(stream, autoclose=False)) as document:
-                if not len(document):
-                    raise ValueError("페이지가 없는 PDF입니다.")
-        elif extension in OFFICE_DOCUMENTS:
-            path, suffix = OFFICE_DOCUMENTS[extension]
-            with ZipFile(file.stream) as package:
-                entry = package.getinfo("[Content_Types].xml")
-                if entry.file_size > 4 * 1024 * 1024:
-                    raise ValueError("Office 문서 형식 정보를 확인할 수 없습니다.")
-                root = ElementTree.fromstring(package.read(entry))
-                if path not in package.namelist() or not any(
-                    node.get("PartName") == "/" + path
-                    and node.get("ContentType") == "application/vnd.openxmlformats-officedocument." + suffix
-                    for node in root
-                ):
-                    raise ValueError("확장자와 Office 문서의 실제 형식이 다릅니다.")
+        with path.open("rb") as stream:
+            _validate_file_contents(stream, path.suffix[1:].lower())
+            stream.seek(0)
+            digest = stream_sha256(stream)
+            return digest, stream.tell()
+    except (ValueError, OSError, KeyError, RuntimeError, BadZipFile, ElementTree.ParseError,
+            Image.DecompressionBombError) as exc:
+        logging.info("계약평가 서버 저장본 판독 실패 (%s): %s", path.name, type(exc).__name__, exc_info=True)
+        if path.suffix.lower() == ".pdf" and getattr(exc, "err_code", None) == 4:
+            message = "PDF를 열려면 비밀번호가 필요합니다."
         else:
-            with Image.open(file.stream) as image:
-                expected = "PNG" if extension == "png" else "JPEG"
-                if image.format != expected:
-                    raise ValueError("확장자와 이미지 형식이 다릅니다.")
-                image.verify()
-    finally:
-        file.seek(0)
+            message = ("서버에 저장된 파일을 읽을 수 없습니다. 보안 처리 완료 후 다시 시도해 주세요. "
+                       "계속되면 포털 실행 계정의 파일 열람 권한과 실제 파일 형식을 확인해 주세요.")
+        raise SavedAttachmentUnreadable(f"{name}: {message}") from exc
 
 
 def _validate_contract_evaluation_files(
@@ -200,19 +200,6 @@ def _validate_contract_evaluation_files(
         if file_size == 0:
             errors.append(f"{original_filename}: 빈 파일은 등록할 수 없습니다.")
             continue
-        try:
-            _validate_file_contents(file, extension)
-        except (ValueError, OSError, KeyError, RuntimeError, BadZipFile, ElementTree.ParseError, Image.DecompressionBombError) as exc:
-            logging.info("계약평가 첨부 형식 확인 실패 (%s): %s", extension, type(exc).__name__)
-            pdf_code = getattr(exc, "err_code", None) if extension == "pdf" else None
-            if pdf_code == 4:
-                errors.append(f"{original_filename}: 파일을 열려면 PDF 비밀번호가 필요합니다.")
-            elif pdf_code == 3:
-                errors.append(f"{original_filename}: PDF 본문을 열 수 없습니다. 파일의 실제 형식 또는 손상 여부를 확인해 주세요.")
-            else:
-                errors.append(f"{original_filename}: 파일을 읽을 수 없습니다. 확장자, 손상 또는 암호 설정을 확인해 주세요.")
-            continue
-
         valid_files.append({
             "file": file,
             "safe_filename": safe_filename,
@@ -868,15 +855,13 @@ def _store_upload(file_info, directory: Path, paths: list[Path]):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{uuid4().hex}.{file_info['extension']}"
     paths.append(path)
-    digest = hashlib.sha256()
     with path.open("xb") as target:
         while chunk := file_info["file"].read(1024 * 1024):
             target.write(chunk)
-            digest.update(chunk)
     return {
         "file_name": file_info["safe_filename"], "file_path": _attachment_storage_path(path),
         "mime_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
-        "file_size": path.stat().st_size, "file_sha256": digest.hexdigest(),
+        "file_size": path.stat().st_size, "file_sha256": None,
     }
 
 
@@ -1094,12 +1079,13 @@ def contract_evaluation_create(evaluation_id: str | None = None):
         for file_info in direct:
             incoming.append(_store_upload(file_info, settings["upload_root"] / ATTACHMENT_BOARD_TYPE / evaluation_id, paths))
         for i, info in enumerate(incoming):
+            digest, size = _inspect_saved_attachment(info)
             annotation = str(descriptions[i] or "")[:1000] if i < len(descriptions) else ""
             conn.execute(
                 """INSERT INTO attachments (board_type,item_key,file_name,file_path,mime_type,file_size,description,uploaded_by,file_sha256)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 (ATTACHMENT_BOARD_TYPE, evaluation_id, info["file_name"], info["file_path"], info["mime_type"],
-                 info["file_size"], annotation, actor["id"], info["file_sha256"]),
+                 size, annotation, actor["id"], digest),
             )
         if not editing or request.form.get("regrade") == "1":
             try:
@@ -1111,6 +1097,12 @@ def contract_evaluation_create(evaluation_id: str | None = None):
             job_id = job["id"]
         committing = True
         conn.commit()
+    except (PdfReaderUnavailable, SavedAttachmentUnreadable) as exc:
+        conn.rollback()
+        _cleanup_saved_files(paths, None)
+        if isinstance(exc, PdfReaderUnavailable):
+            raise
+        return jsonify(success=False, message=str(exc)), 422
     except Exception:
         if not committing:
             _cleanup_saved_files(paths, None)

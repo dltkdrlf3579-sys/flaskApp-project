@@ -1,5 +1,6 @@
 """Contract EHS regression tests. Set EHS_TEST_POSTGRES=1 for the isolated DB scenario."""
 from io import BytesIO
+import hashlib
 import os
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ from db_connection import get_db_connection
 
 
 @pytest.mark.parametrize("large", [False, True], ids=["memory", "disk"])
-def test_pdf_upload_with_legacy_spooled_stream(large):
+def test_pdf_upload_with_legacy_spooled_stream(large, tmp_path):
     import tempfile
     from PIL import Image
     from werkzeug.datastructures import FileStorage
@@ -34,9 +35,13 @@ def test_pdf_upload_with_legacy_spooled_stream(large):
         stream.write(content)
         stream.seek(0)
         upload = FileStorage(stream, filename="evidence.pdf")
-        board._validate_file_contents(upload, "pdf")
-        assert stream.tell() == 0
-        assert stream.read() == content
+        files, errors = board._validate_contract_evaluation_files([upload], {
+            "allowed_extensions": ["pdf"], "max_upload_size_mb": 10})
+        assert not errors
+        info = board._store_upload(files[0], tmp_path, [])
+    digest, size = board._inspect_saved_attachment(info)
+    assert digest == hashlib.sha256(content).hexdigest()
+    assert size == len(content)
 
 
 def test_pdf_upload_reports_missing_reader_and_schema(tmp_path, monkeypatch, caplog):
@@ -57,12 +62,13 @@ def test_pdf_upload_reports_missing_reader_and_schema(tmp_path, monkeypatch, cap
     def upload(data):
         return client.post("/api/contract-evaluations/uploads", data={"file": (BytesIO(data), "evidence.pdf")})
 
+    path = tmp_path / "saved.pdf"
+    path.write_bytes(pdf.getvalue())
     with monkeypatch.context() as patch:
         patch.setitem(sys.modules, "pypdfium2", None)
-        response = upload(pdf.getvalue())
-        assert response.status_code == 503 and "pypdfium2" in response.json["message"]
-        assert response.json["reference"] in caplog.text
-    assert upload(b"invalid").status_code == 400
+        with pytest.raises(board.PdfReaderUnavailable):
+            board._inspect_saved_attachment(dict(file_path=str(path), file_name="evidence.pdf"))
+    assert upload(b"").status_code == 400
     connection = Mock()
     error = RuntimeError("private DB error")
     error.sqlstate = "42P01"
@@ -188,15 +194,25 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
             return client.get(endpoint + f"/ai-status?job_id={run_id}").get_json()
 
         originals = [_workbook(f"설치 예정 {i:02d}") for i in range(30)]
-        uploads = [stage(f"첨부{i:02d}.xlsx", data) for i, data in enumerate(originals)]
+        uploads = [stage(f"첨부{i:02d}.xlsx", data if i else b"protected upload")
+                   for i, data in enumerate(originals)]
         assert all(r.status_code == 201 for r in uploads)
         assert stage("묶음.zip", originals[0]).status_code == 400
-        assert stage("가짜.pdf", originals[0]).status_code == 400
         create = {"title": "모의 평가", "upload_ids": [r.json["upload_id"] for r in uploads],
                   "request_key": str(uuid4())}
         assert client.post(base, data=create).status_code == 400
         assert client.post(base, data=dict(create, business_number="999-99-99999")).status_code == 400
         create.update(business_number="012-34-56789", company_name="잘못 입력된 이름")
+        response = client.post(base, data=create)
+        assert response.status_code == 422 and "첨부00.xlsx" in response.json["message"]
+        direct = client.post(base, data={"title": "test", "business_number": "012-34-56789",
+                                         "files": (BytesIO(originals[0]), "invalid.pdf")})
+        assert direct.status_code == 422 and not list(tmp_path.rglob("*.pdf"))
+        with get_db_connection() as database:
+            saved = database.execute("SELECT file_path FROM contract_evaluation_pending_uploads WHERE id=%s",
+                                     (uploads[0].json["upload_id"],)).fetchone()
+        # Simulate the server exposing the readable document after upload.
+        (PROJECT_ROOT / saved["file_path"]).write_bytes(originals[0])
         config.set("CONTRACT_EVALUATION_AI", "worker_enabled", "false")
         assert client.post(base, data=create).status_code == 503
         with get_db_connection() as database:
