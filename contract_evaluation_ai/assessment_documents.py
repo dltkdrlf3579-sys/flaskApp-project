@@ -25,10 +25,13 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
         digest = stream_sha256(stream)
     if attachment.get("file_sha256") and digest != attachment["file_sha256"]:
         raise ValueError("등록한 원본과 파일 내용이 다릅니다. 원본 복구 또는 파일 교체가 필요합니다.")
+    pdf_pages = Path(attachment["file_name"]).suffix.lower() == ".pdf"
     cache_identity = [evaluation_id, attachment["id"], attachment["file_name"], digest,
-                      "ehs-units-v1", extraction_settings]
+                      "ehs-pdf-pages-v2" if pdf_pages else "ehs-units-v1", extraction_settings]
     fingerprint = hashlib.sha256(json.dumps(cache_identity, sort_keys=True).encode()).hexdigest()
-    directory = path.parent / "extracted" / fingerprint
+    output = extractor.config.get("CONTRACT_EVALUATION", "render_output_folder", fallback="").strip()
+    root = PROJECT_ROOT / output if output else path.parent / "extracted"
+    directory = root / fingerprint
     directory.mkdir(exist_ok=True, parents=True)
     marker = directory / "complete.json"
     summary = None

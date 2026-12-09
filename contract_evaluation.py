@@ -8,7 +8,6 @@ import math
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
-from contextlib import closing
 from typing import Any
 from uuid import UUID, uuid4
 from zipfile import BadZipFile, ZipFile
@@ -22,6 +21,7 @@ from audit_logger import record_menu_view
 from db.rows import row_to_dict
 from db_connection import get_db_connection
 from contract_evaluation_ai.assessment_documents import stream_sha256
+from contract_evaluation_ai.pdf_render import PDFIUM_LOCK, PdfReaderUnavailable, open_pdf
 from contract_evaluation_ai.manual import parse_active_manual_items
 from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path
 from contract_evaluation_ai import JobRevisionConflict, queue_contract_evaluation_job
@@ -82,10 +82,6 @@ def _load_upload_settings() -> dict[str, Any]:
     }
 
 
-class PdfReaderUnavailable(Exception):
-    pass
-
-
 @contract_evaluation_bp.errorhandler(PdfReaderUnavailable)
 def _pdf_reader_unavailable(exc):
     return _upload_server_error("PDF 판독 모듈(pypdfium2)을 불러올 수 없습니다. 포털 실행 환경의 설치 상태를 확인해 주세요.", 503)
@@ -101,19 +97,14 @@ class SavedAttachmentUnreadable(Exception):
     pass
 
 
-def _validate_file_contents(stream, extension: str) -> None:
+def _validate_file_contents(source: Path, extension: str) -> None:
     if extension == "pdf":
-        try:
-            import pypdfium2
-        except (ImportError, OSError) as exc:
-            raise PdfReaderUnavailable() from exc
-        from contract_evaluation_ai.evidence_extraction import PDFIUM_LOCK
-        with PDFIUM_LOCK, closing(pypdfium2.PdfDocument(stream, autoclose=False)) as document:
+        with open_pdf(source) as document, PDFIUM_LOCK:
             if not len(document):
                 raise ValueError("페이지가 없는 PDF입니다.")
     elif extension in OFFICE_DOCUMENTS:
         path, suffix = OFFICE_DOCUMENTS[extension]
-        with ZipFile(stream) as package:
+        with ZipFile(source) as package:
             entry = package.getinfo("[Content_Types].xml")
             if entry.file_size > 4 * 1024 * 1024:
                 raise ValueError("Office 문서 형식 정보를 확인할 수 없습니다.")
@@ -125,7 +116,7 @@ def _validate_file_contents(stream, extension: str) -> None:
             ):
                 raise ValueError("확장자와 Office 문서의 실제 형식이 다릅니다.")
     else:
-        with Image.open(stream) as image:
+        with Image.open(source) as image:
             expected = "PNG" if extension == "png" else "JPEG"
             if image.format != expected:
                 raise ValueError("확장자와 이미지 형식이 다릅니다.")
@@ -135,20 +126,20 @@ def _validate_file_contents(stream, extension: str) -> None:
 def _inspect_saved_attachment(info):
     path = PROJECT_ROOT / info["file_path"]
     name = info["file_name"]
+    stage = "저장본 형식 확인"
     try:
+        _validate_file_contents(path, path.suffix[1:].lower())
+        stage = "저장본 체크섬 확인"
         with path.open("rb") as stream:
-            _validate_file_contents(stream, path.suffix[1:].lower())
-            stream.seek(0)
             digest = stream_sha256(stream)
             return digest, stream.tell()
     except (ValueError, OSError, KeyError, RuntimeError, BadZipFile, ElementTree.ParseError,
             Image.DecompressionBombError) as exc:
-        logging.info("계약평가 서버 저장본 판독 실패 (%s): %s", path.name, type(exc).__name__, exc_info=True)
+        logging.warning("계약평가 %s 실패 (%s)", stage, path.name, exc_info=True)
         if path.suffix.lower() == ".pdf" and getattr(exc, "err_code", None) == 4:
             message = "PDF를 열려면 비밀번호가 필요합니다."
         else:
-            message = ("서버에 저장된 파일을 읽을 수 없습니다. 보안 처리 완료 후 다시 시도해 주세요. "
-                       "계속되면 포털 실행 계정의 파일 열람 권한과 실제 파일 형식을 확인해 주세요.")
+            message = f"{stage} 실패 ({type(exc).__name__}). 포털 실행 로그에서 상세 오류를 확인해 주세요."
         raise SavedAttachmentUnreadable(f"{name}: {message}") from exc
 
 

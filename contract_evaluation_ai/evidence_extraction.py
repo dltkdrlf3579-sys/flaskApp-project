@@ -20,13 +20,13 @@ from dataclasses import dataclass
 from PIL import Image, ImageOps
 
 from .document_extraction import _xlsx_media_locations
+from .pdf_render import PDFIUM_LOCK, open_pdf, render_page_image
 from .run_store import RunOwnershipLost
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
 EVIDENCE_VERSION = "ehs-units-3-chat-vision"
-PDFIUM_LOCK = threading.Lock()
 
 
 @dataclass
@@ -148,7 +148,7 @@ class EvidenceReader:
         if ext.lstrip(".") not in ALLOWED_EXTENSIONS:
             raise ValueError(f"계약평가에서 지원하지 않는 파일 형식입니다: {ext}")
         if ext == ".pdf":
-            yield from self._pdf(path)
+            yield from self._pdf(path, read_page_images=self.persistent)
         elif ext in {".docx", ".pptx", ".xlsx"}:
             with zipfile.ZipFile(path) as archive:
                 expanded = sum(entry.file_size for entry in archive.infolist())
@@ -282,14 +282,13 @@ class EvidenceReader:
             yield _unit(request.key, request.location, "image", status="partial", warning=failure,
                     preview=request.preview)
 
-    def _pdf(self, path, *, slides=False, slide_numbers=None):
+    def _pdf(self, path, *, slides=False, slide_numbers=None, read_page_images=False):
         import pypdfium2 as pdfium
 
-        with PDFIUM_LOCK:
-            document = pdfium.PdfDocument(path)
-            document.init_forms()
-            total = len(document)
-        try:
+        with open_pdf(path) as document:
+            with PDFIUM_LOCK:
+                document.init_forms()
+                total = len(document)
             if total == 0:
                 raise ValueError("PDF에 판독할 페이지가 없습니다.")
             if slides and slide_numbers is not None and len(slide_numbers) != total:
@@ -301,16 +300,17 @@ class EvidenceReader:
                 key = f"page-{number}"
                 location = f"슬라이드 {number}" if slides else f"{number}쪽"
                 try:
-                    with PDFIUM_LOCK, closing(document[index]) as page, closing(page.get_textpage()) as textpage:
-                        native = textpage.get_text_bounded().strip()
-                        visual = not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
+                    with PDFIUM_LOCK, closing(document[index]) as page:
+                        try:
+                            with closing(page.get_textpage()) as textpage:
+                                native = textpage.get_text_bounded().strip()
+                        except pdfium.PdfiumError:
+                            native = ""
+                        visual = read_page_images or not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
                         visual = visual or pdfium.raw.FPDFPage_GetAnnotCount(page.raw) > 0
                         image = None
                         if visual or self.persistent:
-                            width, height = page.get_size()
-                            scale = min(2.0, 3200 / max(width, height, 1))
-                            with closing(page.render(scale=scale, draw_annots=True)) as bitmap:
-                                image = bitmap.to_pil().copy()
+                            image = render_page_image(page)
                     preview = ""
                     if image:
                         raster = self.temp_dir / f"{key}.png"
@@ -321,15 +321,12 @@ class EvidenceReader:
                             _atomic_write(self.output / preview, raster.read_bytes())
                     yield from self._text(f"{key}-body", location, "text", native, preview=preview)
                     if visual:
-                        yield from self._image(raster, f"{key}-visual", location)
+                        yield from self._image(self.output / preview if preview else raster, f"{key}-visual", location)
                     if image:
                         raster.unlink(missing_ok=True)
                 except Exception as exc:
                     yield _unit(f"{key}-failure", location, "render", status="failed",
                                 warning=f"페이지 처리 실패 ({type(exc).__name__})")
-        finally:
-            with PDFIUM_LOCK:
-                document.close()
 
     def _office(self, path, ext):
         from .office_evidence import office_to_pdf, slide_order

@@ -74,6 +74,31 @@ def test_last_page_after_199_pages(tmp_path, reader):
     assert len(reader.analysis_client.calls) == 0
 
 
+def test_vm_pdf_cli_and_worker_render_same_pages(tmp_path, reader):
+    import subprocess
+    import sys
+    from pathlib import Path
+    from contract_evaluation_ai import pdf_render
+    from contract_evaluation_ai.assessment_documents import prepare_document
+
+    source = tmp_path / "안전보건 방침.pdf"
+    make_pdf(source, ["first page", "second page"])
+    output = tmp_path / "rendered"
+    reader.config["CONTRACT_EVALUATION"] = {"render_output_folder": str(output)}
+    attachment = {"id": 21, "file_path": str(source), "file_name": source.name}
+    doc = prepare_document(reader, attachment, "CE-test", {}, lambda n: None)
+    previews = Path(doc["extracted_text_path"]).parent / "previews"
+    assert previews.is_relative_to(output)
+    assert sorted(reader.analysis_client.calls) == ["1쪽", "2쪽"]
+    assert doc["counts"] == {"ok": 4}
+    probe = tmp_path / "probe"
+    subprocess.run([sys.executable, pdf_render.__file__, str(source), "--output", str(probe)], check=True)
+    run, = probe.iterdir()
+    for number in (1, 2):
+        filename = f"page-{number}.png"
+        assert (previews / filename).read_bytes() == (run / filename).read_bytes()
+
+
 def test_workbook_rows_and_duplicate_image_locations(tmp_path, reader):
     png = tmp_path / "sample.png"
     Image.new("RGB", (9, 11), "red").save(png)
