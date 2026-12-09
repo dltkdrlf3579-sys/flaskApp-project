@@ -79,10 +79,28 @@ def _load_upload_settings() -> dict[str, Any]:
     }
 
 
+class PdfReaderUnavailable(Exception):
+    pass
+
+
+@contract_evaluation_bp.errorhandler(PdfReaderUnavailable)
+def _pdf_reader_unavailable(exc):
+    return _upload_server_error("PDF 판독 모듈(pypdfium2)을 불러올 수 없습니다. 포털 실행 환경의 설치 상태를 확인해 주세요.", 503)
+
+
+def _upload_server_error(message, status=500):
+    reference = uuid4().hex[:12]
+    logging.exception("계약평가 업로드 오류 [%s] %s", reference, message)
+    return jsonify(success=False, message=message, reference=reference), status
+
+
 def _validate_file_contents(file, extension: str) -> None:
     try:
         if extension == "pdf":
-            import pypdfium2
+            try:
+                import pypdfium2
+            except (ImportError, OSError) as exc:
+                raise PdfReaderUnavailable() from exc
             from contract_evaluation_ai.evidence_extraction import PDFIUM_LOCK
             with PDFIUM_LOCK, closing(pypdfium2.PdfDocument(file.stream, autoclose=False)) as document:
                 if not len(document):
@@ -164,7 +182,13 @@ def _validate_contract_evaluation_files(
             _validate_file_contents(file, extension)
         except (ValueError, OSError, KeyError, RuntimeError, BadZipFile, ElementTree.ParseError, Image.DecompressionBombError) as exc:
             logging.info("계약평가 첨부 형식 확인 실패 (%s): %s", extension, type(exc).__name__)
-            errors.append(f"{original_filename}: 파일을 읽을 수 없습니다. 확장자, 손상 또는 암호 설정을 확인해 주세요.")
+            pdf_code = getattr(exc, "err_code", None) if extension == "pdf" else None
+            if pdf_code == 4:
+                errors.append(f"{original_filename}: 파일을 열려면 PDF 비밀번호가 필요합니다.")
+            elif pdf_code == 3:
+                errors.append(f"{original_filename}: PDF 본문을 열 수 없습니다. 파일의 실제 형식 또는 손상 여부를 확인해 주세요.")
+            else:
+                errors.append(f"{original_filename}: 파일을 읽을 수 없습니다. 확장자, 손상 또는 암호 설정을 확인해 주세요.")
             continue
 
         valid_files.append({
@@ -847,7 +871,10 @@ def contract_evaluation_stage_upload():
         return jsonify(success=False, message=(errors or ["첨부할 파일을 선택해 주세요."])[0]), 400
     paths = []
     committing = False
-    conn = get_db_connection()
+    try:
+        conn = get_db_connection()
+    except Exception:
+        return _upload_server_error("업로드 정보를 저장할 데이터베이스에 연결하지 못했습니다.", 503)
     try:
         stale = conn.execute(
             """DELETE FROM contract_evaluation_pending_uploads
@@ -858,7 +885,13 @@ def contract_evaluation_stage_upload():
             old_path = Path(old["file_path"])
             _cleanup_saved_files([PROJECT_ROOT / old_path], None)
         upload_id = str(uuid4())
-        info = _store_upload(files[0], settings["upload_root"] / ATTACHMENT_BOARD_TYPE / "objects", paths)
+        try:
+            info = _store_upload(files[0], settings["upload_root"] / ATTACHMENT_BOARD_TYPE / "objects", paths)
+        except OSError as exc:
+            _cleanup_saved_files(paths, None)
+            if isinstance(exc, PermissionError):
+                return _upload_server_error("첨부 저장 폴더에 쓰기 권한이 없습니다. 포털 실행 계정의 폴더 권한을 확인해 주세요.")
+            return _upload_server_error("첨부파일을 디스크에 저장하지 못했습니다. 저장 경로와 남은 공간을 확인해 주세요.")
         conn.execute(
             """INSERT INTO contract_evaluation_pending_uploads
                (id, owner_id, file_name, file_path, mime_type, file_size, file_sha256)
@@ -867,11 +900,15 @@ def contract_evaluation_stage_upload():
         )
         committing = True
         conn.commit()
-    except Exception:
+    except Exception as exc:
         if not committing:
             _cleanup_saved_files(paths, None)
-        logging.exception("계약평가 임시 업로드 실패")
-        return jsonify(success=False, message="업로드에 실패했습니다. 해당 파일을 다시 시도해 주세요."), 500
+        sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        if sqlstate in ("42P01", "42703"):
+            return _upload_server_error("임시 업로드 테이블 또는 열을 찾지 못했습니다. DB 스키마와 012번 마이그레이션 적용 여부를 확인해 주세요.")
+        if sqlstate == "42501":
+            return _upload_server_error("DB 계정에 임시 업로드 정보를 처리할 권한이 없습니다.")
+        return _upload_server_error("임시 업로드 정보를 처리하지 못했습니다. 서버 로그에서 오류 번호를 확인해 주세요.")
     finally:
         conn.close()
     return jsonify(success=True, upload_id=upload_id), 201

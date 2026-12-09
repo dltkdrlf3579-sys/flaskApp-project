@@ -14,6 +14,42 @@ from contract_evaluation_ai.settings import PROJECT_ROOT
 from db_connection import get_db_connection
 
 
+def test_pdf_upload_reports_missing_reader_and_schema(tmp_path, monkeypatch, caplog):
+    import sys
+    from unittest.mock import Mock
+    from PIL import Image
+
+    app = Flask(__name__)
+    app.secret_key = "local-test"
+    app.register_blueprint(board.contract_evaluation_bp)
+    client = app.test_client()
+    monkeypatch.setattr(board, "enforce_permission", lambda *a, **kw: None)
+    monkeypatch.setattr(board, "_load_upload_settings", lambda: {
+        "allowed_extensions": ["pdf"], "max_upload_size_mb": 1, "upload_root": tmp_path})
+    pdf = BytesIO()
+    Image.new("RGB", (10, 10), "white").save(pdf, format="PDF")
+
+    def upload(data):
+        return client.post("/api/contract-evaluations/uploads", data={"file": (BytesIO(data), "evidence.pdf")})
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "pypdfium2", None)
+        response = upload(pdf.getvalue())
+        assert response.status_code == 503 and "pypdfium2" in response.json["message"]
+        assert response.json["reference"] in caplog.text
+    assert upload(b"invalid").status_code == 400
+    connection = Mock()
+    error = RuntimeError("private DB error")
+    error.sqlstate = "42P01"
+    connection.execute.side_effect = error
+    monkeypatch.setattr(board, "get_db_connection", lambda: connection)
+    response = upload(pdf.getvalue())
+    assert response.status_code == 500 and "012" in response.json["message"]
+    assert "private DB error" not in response.get_data(as_text=True)
+    assert response.json["reference"] in caplog.text
+    connection.close.assert_called_once()
+
+
 def test_citations_must_belong_to_input_and_contain_quote():
     row = {"file_id": "1", "file_name": "sample.xlsx", "location": "시트!A2",
            "unit_key": "r2", "kind": "cells", "text": "혼합기 끼임 방호덮개 설치 예정"}

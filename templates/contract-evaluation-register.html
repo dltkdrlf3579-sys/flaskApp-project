@@ -427,6 +427,35 @@ function toggleContractEvaluationSection(contentId, button) {
         return `${(bytes / 1024).toFixed(2)} KB`;
     }
 
+    async function uploadAttachment(item) {
+        const name = item.file.name;
+        const data = new FormData();
+        data.set('file', item.file);
+        let response;
+        try {
+            response = await fetch(uploadUrl, {method:'POST', body:data, credentials:'same-origin'});
+        } catch (error) {
+            throw new Error(name + ' — 서버 응답을 받지 못했습니다. 포털 연결 상태를 확인해 주세요.');
+        }
+        const result = await response.json().catch(() => null);
+        if (response.ok && result?.success && result.upload_id) return result.upload_id;
+        const messages = {
+            401: '로그인 세션을 확인해 주세요.',
+            403: '접근이 거부됐습니다. 계약EHS평가 쓰기 권한을 확인해 주세요.',
+            404: '업로드 주소를 찾지 못했습니다. 실행 중인 포털의 배포 버전을 확인해 주세요.',
+            413: '서버가 요청 크기를 초과한 파일을 거부했습니다.',
+            502: '중계 서버가 포털에서 정상 응답을 받지 못했습니다.',
+            504: '중계 서버에서 업로드 응답 대기 시간이 초과됐습니다.'
+        };
+        const fallback = response.redirected ? '다른 페이지로 이동했습니다. 로그인 상태를 확인해 주세요.'
+            : messages[response.status] || '서버에서 업로드 오류 상세를 받지 못했습니다. 포털 서버 로그를 확인해 주세요.';
+        const serverMessage = typeof result?.message === 'string' ? result.message : result?.error;
+        const detail = response.status === 403 && serverMessage === '권한이 없습니다.' ? messages[403]
+            : (typeof serverMessage === 'string' && serverMessage) || fallback;
+        const reference = result?.reference ? ' · 오류 번호 ' + result.reference : '';
+        throw new Error((detail.startsWith(name) ? detail : name + ' — ' + detail) + ' (HTTP ' + response.status + reference + ')');
+    }
+
     function showErrors(messages) {
         const errorMessages = Array.isArray(messages) ? messages.filter(Boolean) : [messages];
         errorBox.replaceChildren();
@@ -721,12 +750,7 @@ function toggleContractEvaluationSection(contentId, button) {
             for (const [index, item] of additions.entries()) {
                 if (!item.uploadId) {
                     saveButton.textContent = '첨부 확인 ' + (index + 1) + '/' + additions.length;
-                    const fileData = new FormData();
-                    fileData.set('file', item.file);
-                    const uploaded = await fetch(uploadUrl, {method:'POST', body:fileData, credentials:'same-origin'});
-                    const result = await uploaded.json().catch(() => ({}));
-                    if (!uploaded.ok || !result.success) throw new Error(result.message || item.file.name + ' 업로드 실패');
-                    item.uploadId = result.upload_id;
+                    item.uploadId = await uploadAttachment(item);
                     saveDraft();
                 }
                 formData.append('upload_ids', item.uploadId);
