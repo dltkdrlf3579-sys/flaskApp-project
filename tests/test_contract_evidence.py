@@ -1,0 +1,262 @@
+"""Regression checks for source positions, incomplete coverage and image cache recovery."""
+
+from configparser import ConfigParser
+import os
+import shutil
+import threading
+import time
+from contextlib import contextmanager
+from zipfile import ZipFile
+
+import pytest
+from openpyxl import Workbook
+from openpyxl.drawing.image import Image as SheetImage
+from PIL import Image
+
+from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor, MockDocumentAnalysisClient
+
+
+def make_pdf(path, pages):
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>"]
+    page_refs = " ".join(f"{4 + n * 2} 0 R" for n in range(len(pages)))
+    objects.append(f"<< /Type /Pages /Kids [{page_refs}] /Count {len(pages)} >>".encode())
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    for n, text in enumerate(pages):
+        objects.append((f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] "
+                        f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + n*2} 0 R >>").encode())
+        command = f"BT /F1 16 Tf 20 100 Td ({text}) Tj ET".encode()
+        objects.append(f"<< /Length {len(command)} >>\nstream\n".encode() + command + b"\nendstream")
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{i} 0 obj\n".encode() + obj + b"\nendobj\n")
+    start = len(pdf)
+    pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010} 00000 n \n".encode())
+    pdf.extend(f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode())
+    path.write_bytes(pdf)
+
+
+class ReaderAPI:
+    mode = "test"
+
+    def __init__(self):
+        self.calls = []
+        self.fail_once = False
+
+    def analyze(self, path, name, mime, context):
+        self.calls.append(context["location"])
+        assert mime == "image/png"
+        with Image.open(path) as picture:
+            picture.verify()
+        if self.fail_once:
+            self.fail_once = False
+            raise TimeoutError("synthetic")
+        return {"result": {"markdown": "readable image text"}}
+
+
+@pytest.fixture
+def reader():
+    cfg = ConfigParser()
+    cfg.read_dict({"CONTRACT_EVALUATION_AI": {"mock_delay_seconds": "0"},
+                   "CONTRACT_TEXT_EXTRACTOR": {"unit_chars": "100"}})
+    return HybridDocumentTextExtractor(cfg, ReaderAPI())
+
+
+def test_last_page_after_199_pages(tmp_path, reader):
+    path = tmp_path / "opaque-id"
+    make_pdf(path, ["ordinary"] * 199 + ["LAST PAGE EVIDENCE"])
+    units = list(reader.iter_units(path, "evidence.PDF"))
+    assert len(units) == 200
+    assert units[-1]["location"] == "200쪽" and "LAST PAGE" in units[-1]["text"]
+    assert len(reader.analysis_client.calls) == 0
+
+
+def test_workbook_rows_and_duplicate_image_locations(tmp_path, reader):
+    png = tmp_path / "sample.png"
+    Image.new("RGB", (9, 11), "red").save(png)
+    book = Workbook()
+    sh = book.active
+    sh.title = "Survey"
+    sh["A1"] = "[작성예시]"
+    sh["A2"] = "example"
+    sh["A3"] = "[작성양식]"
+    sh["A4"] = "actual"
+    sh["C5"] = "=1+1"
+    sh.add_image(SheetImage(png), "D9")
+    sh.add_image(SheetImage(png), "D19")
+    path = tmp_path / "renamed-id"
+    book.save(path)
+    reader.analysis_client.fail_once = True
+    store = tmp_path / "output"
+    units = list(reader.iter_units(path, "sample.xlsx", artifact_dir=store))
+    assert any(u["location"] == "Survey!A4:A4" and "작성양식" in u["text"] for u in units)
+    assert any(u["location"] == "Survey!A2:A2" and u["reference_only"] for u in units)
+    assert all(not u.get("reference_only") for u in units if "actual" in u["text"])
+    assert any(u["location"] == "Survey!C5:C5" and u["status"] == "partial" for u in units)
+    images = [u for u in units if u["kind"] == "image"]
+    assert [u["location"] for u in images] == ["Survey!D9", "Survey!D19"]
+    assert [u["status"] for u in images] == ["partial", "ok"]
+    assert all((store / u["preview"]).is_file() for u in images)
+    again = list(reader.iter_units(path, "sample.xlsx", artifact_dir=store))
+    assert all(u["status"] == "ok" for u in again if u["kind"] == "image")
+    assert len(reader.analysis_client.calls) == 2
+
+
+@pytest.mark.parametrize("ext", ["jpg", "jpeg", "png"])
+def test_standalone_mock_image_does_not_invent_evidence(tmp_path, reader, ext):
+    reader.analysis_client = MockDocumentAnalysisClient(reader.config)
+    path = tmp_path / f"photo.{ext}"
+    Image.new("RGB", (12, 14)).save(path)
+    unit, = reader.iter_units(path, path.name, artifact_dir=tmp_path / "out")
+    assert unit["text"] == "" and unit["status"] == "partial"
+    assert unit["preview"].endswith(".png")
+
+
+def test_no_silent_office_success_on_missing_renderer(tmp_path, reader):
+    reader.config.set("CONTRACT_TEXT_EXTRACTOR", "office_converter_path", str(tmp_path / "missing"))
+    word = tmp_path / "document.docx"
+    with ZipFile(word, "w") as z:
+        z.writestr("word/document.xml", '<w:document xmlns:w="urn:test"><w:body><w:p><w:r>'
+                   '<w:t>WORD BODY</w:t></w:r></w:p></w:body></w:document>')
+    units = list(reader.iter_units(word, word.name))
+    assert any(u["kind"] == "render" and u["status"] == "partial" for u in units)
+    assert any("WORD BODY" in u["text"] and "쪽 미확정" in u["location"] for u in units)
+
+    from pptx import Presentation
+    from pptx.util import Inches
+    pptx = tmp_path / "slides.pptx"
+    pres = Presentation()
+    slide = pres.slides.add_slide(pres.slide_layouts[6])
+    slide.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(2)).text = "SLIDE ONE"
+    pres.save(pptx)
+    units = list(reader.iter_units(pptx, pptx.name))
+    assert any(u["kind"] == "render" and u["status"] == "partial" for u in units)
+    assert any("SLIDE ONE" in u["text"] and "슬라이드 1" in u["location"] for u in units)
+
+
+def test_reject_archive_and_corrupt_documents(tmp_path, reader):
+    source = tmp_path / "bad"
+    source.write_bytes(b"not a document")
+    with pytest.raises(ValueError):
+        list(reader.iter_units(source, "bad.zip"))
+    with pytest.raises(Exception):
+        list(reader.iter_units(source, "bad.pdf"))
+
+
+def test_image_pool_and_total_budget_across_two_documents(tmp_path, reader):
+    reader.config.set("CONTRACT_TEXT_EXTRACTOR", "image_parallelism", "2")
+    reader.config.set("CONTRACT_TEXT_EXTRACTOR", "max_api_calls_per_run", "3")
+    gate = threading.Barrier(2, timeout=3)
+    active = peak = entered = 0
+    lock = threading.Lock()
+    api = reader.analysis_client
+    analyze = api.analyze
+
+    def slow_read(*args):
+        nonlocal active, peak, entered
+        with lock:
+            active += 1
+            entered += 1
+            synchronize = entered <= 2
+            peak = max(peak, active)
+        try:
+            if synchronize:
+                gate.wait()
+            time.sleep(.01)
+            return analyze(*args)
+        finally:
+            with lock:
+                active -= 1
+    api.analyze = slow_read
+    wb = Workbook()
+    for n, color in enumerate(("red", "green", "blue", "white")):
+        img = tmp_path / f"{color}.png"
+        Image.new("RGB", (10, 11), color).save(img)
+        wb.active.add_image(SheetImage(img), f"A{n+1}")
+    path = tmp_path / "four.xlsx"
+    wb.save(path)
+    first = list(reader.iter_units(path, path.name))
+    second = list(reader.iter_units(img, img.name))
+    assert peak == 2
+    assert reader.run_image_calls == 3 == len(api.calls)
+    assert len([u for u in first if u["kind"] == "image" and u["status"] == "ok"]) == 3
+    assert "예산" in second[0]["warning"]
+
+
+def test_failed_http_attempt_consumes_persisted_budget(tmp_path, reader, monkeypatch):
+    from contract_evaluation_ai.api_capacity import SharedApiCapacity
+    from contract_evaluation_ai.document_extraction import InternalDocumentAnalysisClient
+    from requests import Response
+
+    class Capacity:
+        @contextmanager
+        def acquire(self, before_request=None):
+            if before_request:
+                before_request()
+            yield
+
+    class Unavailable:
+        calls = 0
+
+        def post(self, *args, **kwargs):
+            self.calls += 1
+            response = Response()
+            response.status_code = 503
+            response._content = b"unavailable"
+            return response
+
+    monkeypatch.setattr(SharedApiCapacity, "from_config", lambda *args: Capacity())
+    cfg = reader.config
+    cfg["CONTRACT_TEXT_EXTRACTOR"].update(dict(url="http://test.invalid", x_dep_ticket="mock",
+        bearer_token="mock", doc_type="test", llm_model_finalize="test", max_api_calls_per_run="1"))
+    session = Unavailable()
+    reader.analysis_client = InternalDocumentAnalysisClient(cfg, session=session)
+    reader.analysis_client.retry_wait_seconds = 0
+    limits = []
+    def reserve(limit):
+        limits.append(limit)
+        return True
+    reader.reserve_run_call = reserve
+    path = tmp_path / "photo.png"
+    Image.new("RGB", (8, 8)).save(path)
+    u, = reader.iter_units(path, path.name)
+    assert session.calls == 1 and limits == [1]
+    assert u["status"] == "partial" and "예산" in u["warning"]
+
+
+def test_headless_office_renders_real_pages_and_slides(tmp_path, reader):
+    binary = os.environ.get("EHS_TEST_SOFFICE") or shutil.which("soffice")
+    if not binary:
+        pytest.skip("point EHS_TEST_SOFFICE to a headless LibreOffice executable")
+    docx = pytest.importorskip("docx")
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    reader.config.set("CONTRACT_TEXT_EXTRACTOR", "office_converter_path", binary)
+    png = tmp_path / "stamp.png"
+    Image.new("RGB", (20, 20), "blue").save(png)
+    word = tmp_path / "word-input"
+    document = docx.Document()
+    document.add_paragraph("Page One")
+    document.add_page_break()
+    document.add_paragraph("Word Terminal Evidence")
+    document.add_picture(str(png))
+    document.save(word)
+    ppt = tmp_path / "ppt-input"
+    presentation = Presentation()
+    for label in ("Slide One", "Slide Terminal Evidence"):
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(2)).text = label
+    slide.shapes.add_picture(str(png), Inches(1), Inches(4))
+    presentation.save(ppt)
+    for file, name, label, location in ((word, "첨부01.docx", "Word Terminal Evidence", "2쪽"),
+                                         (ppt, "첨부02.pptx", "Slide Terminal Evidence", "슬라이드 2")):
+        out = tmp_path / (file.name + "-out")
+        units = list(reader.iter_units(file, name, artifact_dir=out))
+        assert all(u["status"] == "ok" for u in units), units
+        found, = [u for u in units if label in u["text"]]
+        assert found["location"] == location and (out / found["preview"]).is_file()
+        assert any(u["kind"] == "image" and u["location"] == location for u in units)

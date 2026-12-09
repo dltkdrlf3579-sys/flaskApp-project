@@ -1,0 +1,423 @@
+"""Stream source-located EHS evidence without submitting Office files to the image API."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import zipfile
+from contextlib import closing
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+
+from PIL import Image, ImageOps
+
+from .document_extraction import _xlsx_media_locations
+from .run_store import RunOwnershipLost
+from .settings import ALLOWED_EXTENSIONS, positive_int
+
+
+SECTION = "CONTRACT_TEXT_EXTRACTOR"
+EVIDENCE_VERSION = "ehs-units-2"
+PDFIUM_LOCK = threading.Lock()
+
+
+@dataclass
+class ImageRequest:
+    path: Path
+    digest: str
+    key: str
+    location: str
+    preview: str
+    reference_only: bool = False
+
+
+class ImageBudgetReached(RuntimeError):
+    pass
+
+
+def _unit(key, location, kind, text="", *, status="ok", warning="", preview=""):
+    return dict(unit_key=key, location=location, kind=kind, text=text,
+                status=status, warning=warning, preview=preview)
+
+
+def _atomic_write(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(data)
+        except BaseException:
+            handle.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _analysis_text(result):
+    """Accept document text, never mistake an API error or metadata for evidence."""
+    if isinstance(result, str):
+        return result.strip()
+    if not isinstance(result, dict) or result.get("error") or result.get("success") is False:
+        return ""
+    if str(result.get("status", "")).lower() in {"error", "failed", "mock", "failure"}:
+        return ""
+    for key in ("markdown", "text", "content", "answer", "data", "result", "output"):
+        text = _analysis_text(result.get(key))
+        if text:
+            return text
+    return ""
+
+
+def _quality_warning(result):
+    if not isinstance(result, dict):
+        return ""
+    status = str(result.get("status") or "").lower()
+    if result.get("truncated") or result.get("finish_reason") == "length":
+        return "이미지 판독문이 중간에 잘렸습니다."
+    if (status in {"partial", "unreadable", "review_required"} or
+            result.get("unreadable_regions") or result.get("needs_review") is True):
+        return "판독기가 읽을 수 없는 영역 또는 확인 필요 상태를 반환했습니다."
+    for field in ("data", "result", "output"):
+        nested = _quality_warning(result.get(field))
+        if nested:
+            return nested
+    return ""
+
+
+class EvidenceReader:
+    def __init__(self, extractor, temp_dir, artifact_dir):
+        self.extractor = extractor
+        self.config = extractor.config
+        self.temp_dir = temp_dir
+        self.output = Path(artifact_dir) if artifact_dir else temp_dir
+        self.output.mkdir(parents=True, exist_ok=True)
+        self.persistent = artifact_dir is not None
+        self.chunk_size = positive_int(self.config, SECTION, "unit_chars", 6000)
+        self.image_side = positive_int(self.config, SECTION, "image_tile_side", 2400)
+        self.calls = 0
+        self.max_run_calls = max(0, self.config.getint(SECTION, "max_api_calls_per_run", fallback=0))
+        self.parallelism = positive_int(self.config, SECTION, "image_parallelism", 4)
+        self.digest_locks = [threading.Lock() for _ in range(128)]
+        self.source_name = ""
+        settings = dict(self.config[SECTION]) if self.config.has_section(SECTION) else {}
+        identity = [EVIDENCE_VERSION, getattr(extractor.analysis_client, "mode", ""), settings]
+        self.cache_tag = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
+
+    def read(self, path, name):
+        # Keep at most a pool-sized window of prepared work and preserve source order.
+        # A failed document iterator can still have valid earlier units in the window.
+        pending = deque()
+        error = None
+        with ThreadPoolExecutor(max_workers=self.parallelism) as pool:
+            try:
+                for unit in self._source_units(path, name):
+                    if isinstance(unit, ImageRequest):
+                        pending.append(pool.submit(self._decode_image, unit))
+                    else:
+                        pending.append(unit)
+                    if len(pending) >= self.parallelism:
+                        yield from self._completed(pending.popleft())
+            except Exception as exc:
+                error = exc
+            while pending:
+                yield from self._completed(pending.popleft())
+        if error is not None:
+            raise error
+
+    @staticmethod
+    def _completed(unit):
+        if isinstance(unit, Future):
+            yield from unit.result()
+        else:
+            yield unit
+
+    def _source_units(self, path, name):
+        self.source_name = name
+        ext = Path(name).suffix.lower()
+        if ext.lstrip(".") not in ALLOWED_EXTENSIONS:
+            raise ValueError(f"계약평가에서 지원하지 않는 파일 형식입니다: {ext}")
+        if ext == ".pdf":
+            yield from self._pdf(path)
+        elif ext in {".docx", ".pptx", ".xlsx"}:
+            with zipfile.ZipFile(path) as archive:
+                expanded = sum(entry.file_size for entry in archive.infolist())
+                limit = positive_int(self.config, SECTION, "office_expanded_mib", 1024)
+                if expanded > limit * 1024 * 1024:
+                    raise ValueError(f"압축 해제한 Office 문서 크기가 {limit} MiB를 초과합니다.")
+            if ext == ".xlsx":
+                yield from self._excel(path)
+            else:
+                yield from self._office(path, ext)
+        else:
+            yield from self._image(path, "image", "원본 이미지")
+
+    def _text(self, key, location, kind, value, *, preview="", warning=""):
+        text = str(value or "").strip()
+        for start in range(0, len(text), self.chunk_size):
+            yield _unit(f"{key}-{start}", location, kind, text[start:start + self.chunk_size],
+                        status="partial" if warning else "ok", warning=warning, preview=preview)
+
+    def _image(self, path, key, location):
+        try:
+            with Image.open(path) as source:
+                if source.width * source.height > 75_000_000:
+                    raise ValueError("이미지 픽셀 수가 판독 한도를 초과합니다.")
+                picture = ImageOps.exif_transpose(source)
+                side = max(128, self.image_side)
+                # Adjacent pieces overlap to preserve characters on tile boundaries.
+                step = side - min(64, side // 8)
+                nx = max(1, math.ceil((picture.width - side) / step) + 1)
+                ny = max(1, math.ceil((picture.height - side) / step) + 1)
+                for y in range(ny):
+                    for x in range(nx):
+                        if nx == ny == 1:
+                            yield from self._read_image(picture, key, location)
+                        else:
+                            box = (x*step, y*step, min(x*step+side, picture.width), min(y*step+side, picture.height))
+                            with picture.crop(box) as crop:
+                                yield from self._read_image(crop, f"{key}-{x}-{y}", f"{location} · 영역 {box}")
+                picture.close()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            yield _unit(key, location, "image", status="failed", warning=f"이미지 판독 실패: {exc}")
+
+    def _read_image(self, picture, key, location):
+        with tempfile.NamedTemporaryFile(dir=self.temp_dir, suffix=".png", delete=False) as handle:
+            path = Path(handle.name)
+        try:
+            if picture.mode not in {"RGB", "RGBA", "L", "1", "P"}:
+                picture = picture.convert("RGB")
+            picture.save(path, format="PNG")
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            preview = f"{digest}.png"
+            if self.persistent and not (self.output / preview).exists():
+                _atomic_write(self.output / preview, raw)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        yield ImageRequest(path, digest, key, location, preview if self.persistent else "")
+
+    def _reserve_attempt(self):
+        with self.extractor.budget_lock:
+            self._check_budget()
+            if self.max_run_calls:
+                reserve = getattr(self.extractor, "reserve_run_call", None)
+                available = (reserve(self.max_run_calls) if reserve else
+                             self.extractor.run_image_calls < self.max_run_calls)
+                if not available:
+                    self.extractor.run_budget_exhausted = True
+                    raise ImageBudgetReached("회차 이미지 호출 예산을 소진해 미판독 상태입니다.")
+            self.calls += 1
+            self.extractor.run_image_calls += 1
+
+    def _check_budget(self):
+        if self.calls >= self.extractor.max_api_calls:
+            raise ImageBudgetReached("파일별 이미지 호출 한도에 도달해 미판독 상태입니다.")
+        if self.extractor.run_budget_exhausted or (
+            self.max_run_calls and self.extractor.run_image_calls >= self.max_run_calls
+        ):
+            raise ImageBudgetReached("회차 이미지 호출 예산을 소진해 미판독 상태입니다.")
+
+    def _decode_image(self, request):
+        lock = self.digest_locks[int(request.digest[:4], 16) % len(self.digest_locks)]
+        try:
+            with lock:
+                units = list(self._image_result(request))
+                if request.reference_only:
+                    for unit in units:
+                        unit["reference_only"] = True
+                return units
+        finally:
+            request.path.unlink(missing_ok=True)
+
+    def _image_result(self, request):
+        cache = self.output / f".ocr-{self.cache_tag}-{request.digest}.txt"
+        failure = ""
+        text = ""
+        if cache.is_file():
+            text = cache.read_text(encoding="utf-8")
+        if not text:
+            try:
+                context = {"source": "document_image", "file_name": self.source_name,
+                           "location": request.location}
+                if getattr(self.extractor.analysis_client, "mode", "") == "internal":
+                    with self.extractor.budget_lock:
+                        self._check_budget()
+                    context["_before_attempt"] = self._reserve_attempt
+                else:
+                    self._reserve_attempt()
+                result = self.extractor.analysis_client.analyze(
+                    request.path, f"{request.key}.png", "image/png", context,
+                )
+                text = _analysis_text(result)
+                failure = _quality_warning(result)
+                if getattr(self.extractor.analysis_client, "mode", "") == "mock":
+                    text = ""
+                    failure = "모의 판독입니다. 실제 이미지 내용은 사내 API 확인이 필요합니다."
+                elif not text and not failure:
+                    failure = "이미지 판독 응답에 유효한 원문이 없습니다."
+            except ImageBudgetReached as exc:
+                failure = str(exc)
+            except RunOwnershipLost:
+                raise
+            except Exception as exc:
+                failure = f"이미지 API 판독 실패 ({type(exc).__name__})"
+            if text and not failure:
+                _atomic_write(cache, text.encode("utf-8"))
+        if text:
+            yield from self._text(request.key, request.location, "image", text, preview=request.preview,
+                                  warning=failure)
+        else:
+            yield _unit(request.key, request.location, "image", status="partial", warning=failure,
+                    preview=request.preview)
+
+    def _pdf(self, path, *, slides=False, slide_numbers=None):
+        import pypdfium2 as pdfium
+
+        with PDFIUM_LOCK:
+            document = pdfium.PdfDocument(path)
+            document.init_forms()
+            total = len(document)
+        try:
+            if total == 0:
+                raise ValueError("PDF에 판독할 페이지가 없습니다.")
+            if slides and slide_numbers is not None and len(slide_numbers) != total:
+                yield _unit("slide-map", "슬라이드", "render", status="partial",
+                            warning="렌더링된 쪽수와 원본 슬라이드 수가 달라 쪽 위치를 대조해야 합니다.")
+                slides = False
+            for index in range(total):
+                number = slide_numbers[index] if slides and slide_numbers else index + 1
+                key = f"page-{number}"
+                location = f"슬라이드 {number}" if slides else f"{number}쪽"
+                try:
+                    with PDFIUM_LOCK, closing(document[index]) as page, closing(page.get_textpage()) as textpage:
+                        native = textpage.get_text_bounded().strip()
+                        visual = not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
+                        visual = visual or pdfium.raw.FPDFPage_GetAnnotCount(page.raw) > 0
+                        image = None
+                        if visual or self.persistent:
+                            width, height = page.get_size()
+                            scale = min(2.0, 3200 / max(width, height, 1))
+                            with closing(page.render(scale=scale, draw_annots=True)) as bitmap:
+                                image = bitmap.to_pil().copy()
+                    preview = ""
+                    if image:
+                        raster = self.temp_dir / f"{key}.png"
+                        image.save(raster, format="PNG")
+                        image.close()
+                        if self.persistent:
+                            preview = f"{key}.png"
+                            _atomic_write(self.output / preview, raster.read_bytes())
+                    yield from self._text(f"{key}-body", location, "text", native, preview=preview)
+                    if visual:
+                        yield from self._image(raster, f"{key}-visual", location)
+                    if image:
+                        raster.unlink(missing_ok=True)
+                except Exception as exc:
+                    yield _unit(f"{key}-failure", location, "render", status="failed",
+                                warning=f"페이지 처리 실패 ({type(exc).__name__})")
+        finally:
+            with PDFIUM_LOCK:
+                document.close()
+
+    def _office(self, path, ext):
+        from .office_evidence import office_to_pdf, slide_order
+
+        with zipfile.ZipFile(path) as archive:
+            slide_paths = slide_order(archive) if ext == ".pptx" else []
+            order = list(range(1, len(slide_paths) + 1))
+            try:
+                converted = office_to_pdf(path, self.temp_dir, self.config, ext)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                converted = None
+                yield _unit("office-layout", "문서 전체", "render", status="partial",
+                            warning=f"페이지 변환 실패. 원본 텍스트·그림만 확인합니다. {exc}")
+            if converted:
+                yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order)
+            if ext == ".pptx":
+                for index, part in enumerate(slide_paths, 1):
+                    yield from self._office_part(archive, part, f"slide-{index}", f"슬라이드 {index}",
+                                                 include_text=not converted)
+            elif not converted:
+                yield from self._office_part(archive, "word/document.xml", "word", "본문(쪽 미확정)", True)
+
+    def _office_part(self, archive, part, key, location, include_text):
+        from .office_evidence import part_evidence
+
+        for index, (kind, value) in enumerate(part_evidence(archive, part, include_text), 1):
+            unit_key = f"{key}-{kind}-{index}"
+            if kind == "text":
+                yield from self._text(unit_key, f"{location} · 문단 {index}", kind, value)
+            elif kind == "image":
+                yield from self._media(archive, value, unit_key, f"{location} · 그림 {index}")
+            else:
+                yield _unit(unit_key, location, kind, status="partial", warning=value)
+
+    def _media(self, archive, name, key, location):
+        local = self.temp_dir / f"{key}.image"
+        try:
+            with archive.open(name) as stream, local.open("wb") as target:
+                shutil.copyfileobj(stream, target)
+            yield from self._image(local, key, location)
+        except (KeyError, OSError, ValueError) as exc:
+            yield _unit(key, location, "image", status="failed", warning=f"삽입 이미지 확인 실패 ({type(exc).__name__})")
+        finally:
+            local.unlink(missing_ok=True)
+
+    def _excel(self, path):
+        from openpyxl import load_workbook
+        from openpyxl.utils.cell import coordinate_to_tuple
+        from .office_evidence import workbook_rows
+
+        sections = {}
+        with path.open("rb") as f, path.open("rb") as cf, (
+            closing(load_workbook(f, read_only=True, data_only=False, keep_links=False))
+        ) as book, closing(load_workbook(cf, read_only=True, data_only=True, keep_links=False)) as cached:
+            for i, sheet in enumerate(book, 1):
+                section_list = []
+                sections[sheet.title] = section_list
+                for key, location, value, warning in workbook_rows(sheet, cached[sheet.title],
+                                                                   self.extractor, section_list):
+                    if value:
+                        for unit in self._text(f"s{i}-{key}", location, "cells", value, warning=warning):
+                            unit["reference_only"] = "(참조)" in sheet.title or bool(section_list and section_list[-1][1])
+                            yield unit
+                    else:
+                        yield _unit(f"s{i}-{key}", location, "cells", status="partial" if warning else "ok",
+                                    warning=warning)
+        with zipfile.ZipFile(path) as archive:
+            unresolved = []
+            locations = _xlsx_media_locations(archive, unresolved)
+            for index, (loc, warning) in enumerate(unresolved):
+                yield _unit(f"xl-drawing-{index}", loc, "image", status="partial", warning=warning)
+            for i, name in enumerate(sorted(n for n in archive.namelist() if n.startswith("xl/media/")), 1):
+                refs = locations.get(name)
+                if not refs:
+                    yield _unit(f"xl-image-{i}-location", "시트 위치 미확정", "image", status="partial",
+                                warning=f"{Path(name).name}의 원본 위치를 확인할 수 없습니다.")
+                    continue
+                for j, ref in enumerate(refs, 1):
+                    anchor = ref.get("anchor_cell", "")
+                    location = f"{ref['sheet']}!{anchor}" if anchor else ref["sheet"]
+                    section_only = False
+                    if anchor:
+                        row, _ = coordinate_to_tuple(anchor)
+                        section_only = next((role for first, role in reversed(sections.get(ref["sheet"], []))
+                                             if first <= row), False)
+                    for unit in self._media(archive, name, f"xl-image-{i}-{j}", location):
+                        reference = "(참조)" in ref["sheet"] or section_only
+                        if isinstance(unit, ImageRequest):
+                            unit.reference_only = reference
+                        else:
+                            unit["reference_only"] = reference
+                        yield unit

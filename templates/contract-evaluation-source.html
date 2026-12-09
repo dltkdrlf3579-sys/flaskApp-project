@@ -1,0 +1,11 @@
+{% extends "popup-base.html" %}
+{% block title %}계약평가 원본 근거{% endblock %}
+{% block popup_title %}{{ source.file_name }} · {{ unit.location }}{% endblock %}
+{% block content %}
+<article style="padding:1.25rem">
+    <h2>{{ unit.location }}</h2>
+    <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ unit.text }}</pre>
+    {% if unit.warning %}<p>{{ unit.warning }}</p>{% endif %}
+    <a href="{{ original_url }}">근거 원본 파일 열기</a>
+</article>
+{% endblock %}

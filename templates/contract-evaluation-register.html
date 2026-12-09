@@ -1,0 +1,775 @@
+{% if is_popup %}
+{% extends "popup-base.html" %}
+{% else %}
+{% extends "base.html" %}
+{% endif %}
+
+{% block title %}{{ evaluation.contract_name if evaluation else '계약EHS평가 등록' }}{% endblock %}
+{% block popup_title %}{{ '계약EHS평가 상세' if evaluation else '계약EHS평가 등록' }}{% endblock %}
+
+{% block content %}
+{% from 'includes/attachment_section.html' import attachment_styles %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/board-form.css') }}">
+{{ attachment_styles() }}
+
+<style>
+.page-header {
+    margin-bottom: 20px;
+    padding-bottom: 15px;
+    border-bottom: 2px solid #2f5fd3;
+}
+
+.page-title {
+    margin: 0 0 8px;
+    color: #333;
+    font-size: 20px;
+    font-weight: 700;
+}
+
+.breadcrumb {
+    color: #6b7280;
+    font-size: 14px;
+}
+
+.breadcrumb a {
+    color: #2f5fd3;
+    text-decoration: none;
+}
+
+.breadcrumb .separator {
+    margin: 0 8px;
+}
+
+.required-mark {
+    margin-left: 3px;
+    color: #dc3545;
+}
+
+.form-error {
+    display: none;
+    margin-bottom: 20px;
+    padding: 14px 18px;
+    border: 1px solid #f3b7b7;
+    border-radius: 6px;
+    background: #fff2f2;
+    color: #b42318;
+    font-size: 14px;
+}
+
+.form-error ul {
+    margin: 8px 0 0;
+    padding-left: 20px;
+}
+
+.attachments-section .file-name-text {
+    overflow: hidden;
+    color: #2f5fd3;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.attachments-section .col-file {
+    min-width: 0;
+}
+
+.existing-attachments .table-header, .existing-attachments .table-row {
+    grid-template-columns: 54px minmax(180px,2fr) minmax(120px,1fr) 110px {% if can_edit %}166px{% endif %};
+}
+.existing-attachments { min-width: {{ '650' if can_edit else '500' }}px; }
+.attachment-scroll, .result-table-wrapper { overflow-x: auto; }
+.attachments-table .file-actions { gap: 6px; white-space: nowrap; }
+.file-actions .btn { border-color: currentColor; }
+.file-actions [hidden] { display: none !important; }
+.file-pending-deletion .existing-file a { color: #6b7280; text-decoration: line-through; }
+.existing-file { min-width: 0; overflow-wrap: anywhere; }
+.grading-note { margin: 0; padding: 12px 20px; color: #4b5563; }
+.grading-heading, .grading-actions { display: flex; align-items: center; gap: 12px; }
+.grading-heading .btn { border-color: currentColor; }
+.item-status small { display: block; color: #6b7280; white-space: nowrap; }
+.item-status.in-progress { color: #2f5fd3; font-weight: 600; }
+#grading-dialog { position: fixed; inset: 0; margin: auto; width: min(420px, 90vw); max-height: 85vh; overflow: auto; padding: 22px; border: 1px solid #d1d5db; border-radius: 8px; }
+#grading-dialog::backdrop { background: rgba(0,0,0,.35); }
+#grading-dialog fieldset { margin: 14px 0; padding: 0; border: 0; }
+#grading-dialog label { display: flex; align-items: baseline; gap: 8px; padding: 5px 0; }
+.grading-actions { justify-content: flex-end; }
+.result-table { width: 100%; min-width: 980px; table-layout: fixed; border-collapse: collapse; font-size: 14px; }
+.result-table .major, .result-table .middle { width: 10%; }
+.result-table .minor { width: 14%; }
+.result-table .number { width: 4%; }
+.result-table .assessment { width: 19%; }
+.result-table .points { width: 5%; }
+.result-table th, .result-table td { padding: 8px; border: 1px solid #e1e5e9; vertical-align: middle; text-align: center; overflow-wrap: anywhere; }
+.result-table thead th { background: #f8f9fa; white-space: nowrap; }
+.result-table tbody th { text-align: left; font-weight: 400; white-space: pre-line; }
+.result-table .sheet-category { white-space: pre-line; }
+.result-table .sheet-reason { text-align: left; }
+.sheet-reason small { display: block; color: #6b7280; }
+.sheet-reason ul { margin: 4px 0; padding-left: 18px; }
+
+.attachment-guide {
+    padding: 12px 20px;
+    border-bottom: 1px solid #e5e7eb;
+    background: #fff;
+    color: #6b7280;
+    font-size: 13px;
+}
+
+.save-section {
+    display: flex;
+    justify-content: center;
+    gap: 10px;
+}
+
+.save-section .cancel-action {
+    background: #e5e7eb;
+    color: #374151;
+}
+
+.save-section .cancel-action:hover {
+    background: #d1d5db;
+}
+
+.btn-save:disabled,
+.btn-add-file:disabled {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
+@media (max-width: 640px) {
+    .attachments-header-right {
+        align-items: flex-end;
+        flex-direction: column;
+        gap: 6px;
+    }
+}
+</style>
+
+{% if not is_popup %}
+<div class="page-header">
+    <h2 class="page-title">계약EHS평가 {{ '상세' if evaluation else '등록' }}</h2>
+    <div class="breadcrumb">
+        <a href="{{ url_for('contract_evaluation.contract_evaluation_page') }}">계약평가</a>
+        <span class="separator">&gt;</span>
+        <span>{{ '상세' if evaluation else '신규 등록' }}</span>
+    </div>
+</div>
+{% endif %}
+
+<div class="board-form-container">
+    <div id="form-error" class="form-error" role="alert" aria-live="assertive"></div>
+
+    <form id="contract-evaluation-form" enctype="multipart/form-data" novalidate>
+        <div class="section basic-info-section">
+            <div class="section-header">
+                <h3 class="section-title">기본정보</h3>
+                <button
+                    class="collapse-btn"
+                    type="button"
+                    onclick="toggleContractEvaluationSection('basic-info-content', this)"
+                    aria-label="기본정보 접기 또는 펼치기"
+                >
+                    <span class="collapse-icon">▲</span>
+                </button>
+            </div>
+            <div id="basic-info-content" class="section-content">
+                <div class="info-table">
+                    <div class="info-row">
+                        <div class="info-cell span-2"><label for="registered-date">등록일</label>
+                            <input id="registered-date" type="date" class="readonly-highlight" readonly value="{{ evaluation.created_at|date_only if evaluation else today_date }}"></div>
+                        <div class="info-cell span-2"><label for="registered-by">등록자</label>
+                            <input id="registered-by" class="readonly-highlight" readonly value="{{ (evaluation.evaluator_name or evaluation.evaluator_id) if evaluation else evaluator.name }}"></div>
+                        <div class="info-cell span-2"><label for="ehs-company-name">업체명<span class="required-mark">*</span></label>
+                            <div class="input-group">
+                                <input id="ehs-company-name" name="company_name" readonly value="{{ evaluation.company_name or '' }}" placeholder="업체 검색">
+                                {% if can_edit %}<button id="select-partner" type="button" class="btn btn-sm btn-primary" aria-label="업체 검색">검색</button>{% endif %}
+                            </div>
+                        </div>
+                        <div class="info-cell span-2"><label for="ehs-business-number">사업자번호</label>
+                            <input id="ehs-business-number" name="business_number" class="readonly-highlight" readonly value="{{ evaluation.business_number or '' }}"></div>
+                    </div>
+                    <div class="info-row">
+                        <div class="info-cell {{ 'span-4' if evaluation else 'span-8' }}"><label for="contract-name">제목<span class="required-mark">*</span></label>
+                            <input id="contract-name" name="title" maxlength="1000" placeholder="제목 입력" required {% if not can_edit %}readonly{% endif %} value="{{ evaluation.contract_name or '' }}"></div>
+                        {% if evaluation %}<div class="info-cell span-4"><label for="modified-date">수정일</label>
+                            <input id="modified-date" class="readonly-highlight" readonly value="{{ (evaluation.modified_at or evaluation.created_at)|date_only }}"></div>{% endif %}
+                    </div>
+                    <div class="info-row">
+                        <div class="info-cell span-8"><label for="description">상세설명</label>
+                            <textarea id="description" name="description" maxlength="10000" rows="4" {% if not can_edit %}readonly{% endif %}>{{ evaluation.description or '' }}</textarea></div>
+                    </div>
+                </div>
+                {% if evaluation.evaluation_number %}<p>기존 평가번호 · {{ evaluation.evaluation_number }}</p>{% endif %}
+                {% if evaluation.contract_start_date or evaluation.contract_end_date %}<p>기존 계약기간 · {{ evaluation.contract_start_date or '' }} ~ {{ evaluation.contract_end_date or '' }}</p>{% endif %}
+            </div>
+        </div>
+
+        <div class="section attachments-section">
+            <div class="section-header">
+                <div class="attachments-header-left">
+                    <h3 class="section-title">
+                        첨부파일<span class="required-mark">*</span>
+                    </h3>
+                </div>
+                <div class="attachments-header-right">
+                    {% if can_edit %}<button
+                        id="add-file-button"
+                        class="btn-add-file"
+                        type="button"
+                        onclick="document.getElementById('contract-file-input').click()"
+                    >추가</button>{% endif %}
+                    <span class="file-count">총 <span id="file-count">{{ attachments|length }}</span>개</span>
+                    <span class="file-size">총 <span id="file-size">{{ '%.2f'|format((attachments|selectattr('file_size')|sum(attribute='file_size')) / 1048576) }}</span> MB</span>
+                </div>
+            </div>
+            {% if can_edit %}<div class="attachment-guide">
+                PDF, DOCX, PPTX, XLSX, JPG, JPEG, PNG 파일을 여러 개 선택하거나 이곳에 끌어 놓으세요.
+                압축파일은 PC에서 압축을 푼 뒤 올려 주세요. 파일당 최대 {{ max_upload_size_mb }} MB입니다.
+            </div>{% endif %}
+            <div class="section-content attachment-scroll">
+                <input
+                    id="contract-file-input"
+                    type="file"
+                    multiple
+                    accept="{% for extension in allowed_extensions %}.{{ extension }}{% if not loop.last %},{% endif %}{% endfor %}"
+                    hidden
+                >
+                <div class="attachments-table {% if evaluation %}existing-attachments{% endif %}">
+                    <div class="table-header">
+                        <div class="col-no">No.</div>
+                        <div class="col-file">파일명</div>
+                        <div class="col-desc">설명</div>
+                        {% if evaluation %}<div>상태</div>{% endif %}
+                        {% if can_edit %}<div>{{ '관리' if evaluation else '삭제' }}</div>{% endif %}
+                    </div>
+                    <div class="table-body">
+                        {% for a in attachments %}
+                        <div class="table-row" data-existing-id="{{ a.id }}" data-size="{{ a.file_size or 0 }}">
+                            <div>{{ loop.index }}</div>
+                            <div class="existing-file"><span><a class="file-link" href="{{ a.download_url }}">{{ a.file_name }}</a>
+                                <small>({{ (a.file_size or 0)|filesizeformat(true) }})</small></span></div>
+                            <div>{{ a.description or '—' }}</div>
+                            <div><span class="assessment-status" title="{{ a.assessment_note or '' }}">{{ a.assessment_status }}</span><span class="replacement-status" aria-live="polite"></span></div>
+                            {% if can_edit %}<div class="file-actions">
+                                <button type="button" class="btn btn-sm btn-outline-primary replace-file" aria-label="{{ a.file_name }} 교체">교체</button>
+                                <input type="file" class="replacement-input" hidden accept="{{ '.' ~ allowed_extensions|join(',.') }}">
+                                <button type="button" class="btn btn-sm btn-outline-danger remove-file" aria-label="{{ a.file_name }} 삭제">삭제</button>
+                            </div>{% endif %}
+                        </div>
+                        {% endfor %}
+                        <div id="attachments-tbody">
+                        {% if not attachments %}<div id="no-data-row" class="table-row no-data">
+                            <div class="col-full">등록할 평가자료를 추가해 주세요.</div>
+                        </div>{% endif %}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        {% if evaluation %}{% include 'includes/contract_evaluation_results.html' %}{% endif %}
+        {% if can_edit %}
+        <p id="draft-message" role="status" hidden></p>
+        <div class="save-section">
+            <button id="cancel-button" class="btn-save cancel-action" type="button" {% if evaluation %}hidden{% endif %}>{{ '변경 취소' if evaluation else '작성 취소' }}</button>
+            <button id="save-button" class="btn-save" type="submit">{{ '수정완료' if evaluation else '등록 및 채점' }}</button>
+        </div>
+        {% endif %}
+    </form>
+    {% if evaluation and can_edit %}
+    <dialog id="grading-dialog" aria-labelledby="grading-dialog-title">
+        <h3 id="grading-dialog-title" class="section-title">선택한 항목을 {{ '재채점' if job else '채점' }}할까요?</h3>
+        <p>저장된 업체와 첨부파일을 기준으로 평가합니다.</p>
+        <fieldset><legend class="visually-hidden">채점할 항목</legend>
+        {% for item in grading_choices %}<label><input type="checkbox" value="{{ item.item_id }}" checked> {{ item.item_name }}</label>
+        {% else %}<p>채점 가능한 항목이 없습니다. 평가 기준 설정을 확인해 주세요.</p>{% endfor %}
+        </fieldset>
+        <p id="grading-error" role="alert"></p>
+        <div class="grading-actions"><button type="button" id="grading-cancel" class="btn btn-secondary btn-sm">취소</button>
+        <button type="button" id="grading-confirm" class="btn btn-primary btn-sm" {% if not grading_choices %}disabled{% endif %}>{{ '재채점 시작' if job else '채점 시작' }}</button></div>
+    </dialog>
+    {% endif %}
+    {% if evaluation %}<p id="grading-feedback" class="grading-note" role="status" hidden></p>
+    <script defer src="{{ url_for('static', filename='js/contract-evaluation-grading.js') }}"
+            data-panel-url="{{ url_for('contract_evaluation.contract_evaluation_detail_page', evaluation_id=evaluation.evaluation_id, panel='grading') }}"
+            data-run-url="{{ url_for('contract_evaluation.contract_evaluation_ai_job_create', evaluation_id=evaluation.evaluation_id) }}"
+            data-revision="{{ evaluation.revision }}" data-key="{{ grading_key }}"></script>{% endif %}
+</div>
+
+<script>
+function toggleContractEvaluationSection(contentId, button) {
+    const content = document.getElementById(contentId);
+    content.hidden = !content.hidden;
+    button.querySelector('.collapse-icon').textContent = content.hidden ? '▼' : '▲';
+}
+{% if can_edit %}
+(() => {
+    const form = document.getElementById('contract-evaluation-form');
+    const fileInput = document.getElementById('contract-file-input');
+    const tableBody = document.getElementById('attachments-tbody');
+    const errorBox = document.getElementById('form-error');
+    const saveButton = document.getElementById('save-button');
+    const cancelButton = document.getElementById('cancel-button');
+    const addFileButton = document.getElementById('add-file-button');
+    const maxFileSizeBytes = {{ max_upload_size_mb }} * 1024 * 1024;
+    const allowedExtensions = new Set({{ allowed_extensions | tojson }});
+    const selectedFiles = [];
+    const isPopup = {{ 'true' if is_popup else 'false' }};
+    let nextFileId = 1;
+    const existingCount = {{ attachments|length }};
+    const uploadUrl = {{ url_for('contract_evaluation.contract_evaluation_stage_upload')|tojson }};
+    const saveUrl = {{ url_for('contract_evaluation.contract_evaluation_create', evaluation_id=evaluation.evaluation_id)|tojson if evaluation else url_for('contract_evaluation.contract_evaluation_create')|tojson }};
+    const replacements = new Map();
+    const deletedFiles = new Set();
+    const saveLabel = saveButton.textContent;
+    const draftMessage = document.getElementById('draft-message');
+    const namespace = 'contract-ehs-draft/';
+    const ownerPrefix = namespace + {{ draft_scope|tojson }} + '/';
+    const recordPrefix = ownerPrefix + {{ (evaluation.evaluation_id or 'new')|tojson }} + '/';
+    const draftKey = recordPrefix + {{ (evaluation.edit_revision or 0)|tojson }};
+    let requestKey = {{ save_request_key|tojson }};
+    let restored = false;
+
+    function metadata(item) {
+        return {name:item.file.name, size:item.file.size, uploadId:item.uploadId || null, description:item.description};
+    }
+    function saveDraft() {
+        if (!restored) return;
+        {% if evaluation %}cancelButton.hidden = !hasChanges();{% endif %}
+        const draft = {
+            requestKey, title:form.elements.title.value, description:form.elements.description.value,
+            companyName:form.elements.company_name.value, businessNumber:form.elements.business_number.value,
+            selected:selectedFiles.map(metadata),
+            replacements:Array.from(replacements, ([id,item]) => [id,metadata(item)]),
+            removed:Array.from(deletedFiles)
+        };
+        try { sessionStorage.setItem(draftKey,JSON.stringify(draft)); } catch (_) {}
+    }
+    function clearDraft() {
+        restored = false;
+        try { sessionStorage.removeItem(draftKey); } catch (_) {}
+    }
+    function needsFile(item) { return !item.uploadId && !(item.file instanceof File); }
+    function revive(meta) {
+        return {id:nextFileId++, file:{name:meta.name,size:meta.size}, description:meta.description || '',
+                uploadId:meta.uploadId || null};
+    }
+    function updateFileRow(row) {
+        const id = row.dataset.existingId;
+        const item = replacements.get(id);
+        const deleted = deletedFiles.has(id);
+        const message = row.querySelector('.replacement-status');
+        const button = row.querySelector('.remove-file');
+        const pending = deleted || Boolean(item);
+        row.classList.toggle('file-pending-deletion', deleted);
+        row.querySelector('.replace-file').hidden = deleted;
+        row.querySelector('.assessment-status').hidden = pending;
+        button.classList.toggle('btn-outline-danger', !pending);
+        button.classList.toggle('btn-outline-secondary', pending);
+        button.textContent = item ? '교체 취소' : deleted ? '삭제 취소' : '삭제';
+        button.setAttribute('aria-label', row.querySelector('.file-link').textContent + ' ' + button.textContent);
+        message.textContent = item ? item.file.name + (needsFile(item) ? ' · 다시 선택 필요' : ' · 교체 예정') : (deleted ? '삭제 예정' : '');
+        updateFileSummary();
+    }
+    function restoreDraft() {
+        try {
+            for (const key of Object.keys(sessionStorage)) {
+                if (key.startsWith(namespace) && !key.startsWith(ownerPrefix) ||
+                    key.startsWith(recordPrefix) && key !== draftKey) sessionStorage.removeItem(key);
+            }
+            const raw = sessionStorage.getItem(draftKey);
+            if (!raw) return;
+            const draft = JSON.parse(raw);
+            form.elements.title.value = draft.title;
+            if (typeof draft.businessNumber === 'string') {
+                form.elements.company_name.value = draft.companyName || '';
+                form.elements.business_number.value = draft.businessNumber;
+            }
+            form.elements.description.value = draft.description;
+            requestKey = draft.requestKey;
+            selectedFiles.push(...draft.selected.map(revive));
+            const savedReplacements = new Map(draft.replacements);
+            document.querySelectorAll('[data-existing-id]').forEach(row => {
+                const id = row.dataset.existingId;
+                if (savedReplacements.has(id)) replacements.set(id,revive(savedReplacements.get(id)));
+                else if (draft.removed.includes(id)) deletedFiles.add(id);
+                updateFileRow(row);
+            });
+            renderFiles();
+            draftMessage.hidden = false;
+            const missing = [...selectedFiles,...replacements.values()].filter(needsFile).length;
+            draftMessage.textContent = missing
+                ? '작성 내용을 복원했습니다. 전송되지 않은 파일 ' + missing + '개를 다시 선택해 주세요.'
+                : '작성 내용을 복원했습니다. 업로드가 끝난 첨부는 다시 전송하지 않습니다.';
+        } catch (_) {
+            clearDraft();
+        } finally { restored = true; }
+    }
+
+    function discardUploads(ids) {
+        if (!ids.length) return Promise.resolve();
+        const data = new FormData();
+        for (const id of ids) data.append('upload_ids',id);
+        return fetch({{ url_for('contract_evaluation.contract_evaluation_discard_uploads')|tojson }},
+            {method:'POST',body:data,credentials:'same-origin',keepalive:true}).catch(() => {});
+    }
+
+
+    function fileExtension(fileName) {
+        const dotIndex = fileName.lastIndexOf('.');
+        return dotIndex >= 0 ? fileName.slice(dotIndex + 1).toLowerCase() : '';
+    }
+
+    function formatFileSize(bytes) {
+        if (bytes >= 1024 * 1024) {
+            return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+        }
+        return `${(bytes / 1024).toFixed(2)} KB`;
+    }
+
+    function showErrors(messages) {
+        const errorMessages = Array.isArray(messages) ? messages.filter(Boolean) : [messages];
+        errorBox.replaceChildren();
+        const title = document.createElement('strong');
+        title.textContent = errorMessages[0] || '입력 내용을 확인해 주세요.';
+        errorBox.appendChild(title);
+
+        if (errorMessages.length > 1) {
+            const list = document.createElement('ul');
+            errorMessages.forEach(message => {
+                const item = document.createElement('li');
+                item.textContent = message;
+                list.appendChild(item);
+            });
+            errorBox.appendChild(list);
+        }
+
+        errorBox.style.display = 'block';
+        errorBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    function clearErrors() {
+        errorBox.style.display = 'none';
+        errorBox.replaceChildren();
+    }
+
+    function updateFileSummary() {
+        let totalBytes = selectedFiles.reduce((sum, item) => sum + item.file.size, 0);
+        let count = selectedFiles.length;
+        for (const row of form.querySelectorAll('[data-existing-id]')) {
+            const replacement = replacements.get(row.dataset.existingId);
+            if (deletedFiles.has(row.dataset.existingId)) continue;
+            count++;
+            totalBytes += replacement ? replacement.file.size : Number(row.dataset.size);
+        }
+        document.getElementById('file-count').textContent = count;
+        document.getElementById('file-size').textContent = (totalBytes / (1024 * 1024)).toFixed(2);
+    }
+
+    function renderFiles() {
+        tableBody.replaceChildren();
+
+        if (selectedFiles.length === 0) {
+            const emptyRow = document.createElement('div');
+            emptyRow.id = 'no-data-row';
+            emptyRow.className = 'table-row no-data';
+            const emptyCell = document.createElement('div');
+            emptyCell.className = 'col-full';
+            emptyCell.textContent = '등록할 평가자료를 추가해 주세요.';
+            emptyRow.appendChild(emptyCell);
+            if (!existingCount) tableBody.appendChild(emptyRow);
+            updateFileSummary();
+            return;
+        }
+
+        selectedFiles.forEach((item, index) => {
+            const row = document.createElement('div');
+            row.className = 'table-row';
+            row.dataset.fileId = String(item.id);
+
+            const numberCell = document.createElement('div');
+            numberCell.className = 'col-no';
+            numberCell.textContent = String(existingCount + index + 1);
+
+            const fileCell = document.createElement('div');
+            fileCell.className = 'col-file';
+            const icon = document.createElement('span');
+            icon.className = 'file-icon';
+            icon.textContent = '📄';
+            const fileName = document.createElement('span');
+            fileName.className = 'file-name-text';
+            fileName.title = item.file.name;
+            fileName.textContent = item.file.name;
+            const fileSize = document.createElement('span');
+            fileSize.className = 'file-size';
+            fileSize.textContent = `(${formatFileSize(item.file.size)})`;
+            fileCell.append(icon, fileName, fileSize);
+            if (needsFile(item)) {
+                const label = document.createElement('label');
+                label.textContent = '다시 선택 ';
+                const picker = document.createElement('input');
+                picker.type = 'file';
+                picker.accept = fileInput.accept;
+                picker.addEventListener('change', () => {
+                    const file = picker.files[0];
+                    if (!file) return;
+                    const error = checkFile(file);
+                    if (error) { showErrors(error); return; }
+                    item.file = file;
+                    renderFiles();
+                    saveDraft();
+                });
+                label.append(picker);
+                fileCell.append(label);
+            }
+
+            const descriptionCell = document.createElement('div');
+            descriptionCell.className = 'col-desc';
+            const descriptionInput = document.createElement('input');
+            descriptionInput.className = 'attachment-desc';
+            descriptionInput.type = 'text';
+            descriptionInput.maxLength = 1000;
+            descriptionInput.placeholder = '파일 설명을 입력하세요 (선택)';
+            descriptionInput.value = item.description;
+            descriptionInput.addEventListener('input', event => {
+                item.description = event.target.value;
+            });
+            descriptionCell.appendChild(descriptionInput);
+
+            const actionCell = document.createElement('div');
+            actionCell.className = 'file-actions';
+            const removeButton = document.createElement('button');
+            removeButton.className = 'btn btn-sm btn-outline-danger';
+            removeButton.type = 'button';
+            removeButton.setAttribute('aria-label', `${item.file.name} 삭제`);
+            removeButton.textContent = '삭제';
+            removeButton.addEventListener('click', () => {
+                const targetIndex = selectedFiles.findIndex(fileItem => fileItem.id === item.id);
+                if (targetIndex >= 0) {
+                    selectedFiles.splice(targetIndex, 1);
+                    if (item.uploadId) discardUploads([item.uploadId]);
+                    renderFiles();
+                    saveDraft();
+                }
+            });
+            actionCell.appendChild(removeButton);
+
+            row.append(numberCell, fileCell, descriptionCell);
+            {% if evaluation %}const statusCell = document.createElement('div');
+            statusCell.textContent = '추가 예정';
+            row.append(statusCell);{% endif %}
+            row.append(actionCell);
+            tableBody.appendChild(row);
+        });
+
+        updateFileSummary();
+    }
+
+    function checkFile(file) {
+        const extension = fileExtension(file.name);
+        if (['zip', 'rar', '7z', 'tar', 'gz', 'alz', 'egg'].includes(extension)) {
+            return file.name + ' — 압축을 푼 뒤 안에 있는 증빙파일을 선택해 주세요.';
+        }
+        if (!allowedExtensions.has(extension)) return file.name + ' — 지원하지 않는 형식입니다.';
+        if (!file.size) return file.name + ' — 빈 파일입니다.';
+        if (file.size > maxFileSizeBytes) return file.name + ' — 허용된 파일 크기를 초과했습니다.';
+        return '';
+    }
+
+    function addFiles(files) {
+        const messages = [];
+        clearErrors();
+        for (const file of files) {
+            const error = checkFile(file);
+            if (error) messages.push(error);
+            else selectedFiles.push({id: nextFileId++, file, description: ''});
+        }
+        renderFiles();
+        saveDraft();
+        if (messages.length) showErrors(messages);
+    }
+
+    fileInput.addEventListener('change', () => {
+        addFiles(fileInput.files);
+        fileInput.value = '';
+    });
+    const dropZone = form.querySelector('.attachments-section');
+    dropZone.addEventListener('dragover', event => event.preventDefault());
+    dropZone.addEventListener('drop', event => {
+        event.preventDefault();
+        if (!saveButton.disabled) addFiles(event.dataTransfer.files);
+    });
+    form.querySelectorAll('.replace-file').forEach(button => button.addEventListener('click', () => {
+        button.closest('.file-actions').querySelector('.replacement-input').click();
+    }));
+    document.querySelectorAll('.replacement-input').forEach(input => {
+        input.addEventListener('change', () => {
+            const row = input.closest('[data-existing-id]');
+            const file = input.files[0];
+            const error = file && checkFile(file);
+            if (!file) return;
+            if (error) {
+                showErrors(error);
+                input.value = '';
+                return;
+            }
+            const prior = replacements.get(row.dataset.existingId);
+            if (prior?.uploadId) discardUploads([prior.uploadId]);
+            replacements.set(row.dataset.existingId, {file, description: ''});
+            updateFileRow(row);
+            saveDraft();
+        });
+    });
+    form.querySelectorAll('.remove-file').forEach(button => button.addEventListener('click', () => {
+        const row = button.closest('[data-existing-id]');
+        const id = row.dataset.existingId;
+        const prior = replacements.get(id);
+        if (prior) {
+            if (prior.uploadId) discardUploads([prior.uploadId]);
+            replacements.delete(id);
+            row.querySelector('.replacement-input').value = '';
+        } else if (deletedFiles.has(id)) {
+            deletedFiles.delete(id);
+        } else {
+            deletedFiles.add(id);
+        }
+        updateFileRow(row);
+        saveDraft();
+    }));
+    document.getElementById('select-partner').addEventListener('click', () => {
+        const popup = window.open('/search-popup?type=company&callback=selectEhsPartner',
+            'contractEhsPartner', 'width=1000,height=600,scrollbars=yes,resizable=yes');
+        if (popup) popup.focus();
+        else showErrors('협력사 검색 창을 열 수 없습니다. 팝업 허용 후 다시 시도해 주세요.');
+    });
+    window.selectEhsPartner = partner => {
+        if (saveButton.disabled) return;
+        if (!partner || !partner.company_name || !partner.business_number) return;
+        form.elements.company_name.value = partner.company_name;
+        form.elements.business_number.value = partner.business_number;
+        clearErrors();
+        saveDraft();
+    };
+    restoreDraft();
+    {% if evaluation %}
+    function hasChanges() {
+        return ['title','description','business_number'].some(name =>
+            form.elements[name].value !== form.elements[name].defaultValue) ||
+            selectedFiles.length > 0 || replacements.size > 0 || deletedFiles.size > 0;
+    }
+    cancelButton.hidden = !hasChanges();
+    {% endif %}
+    form.addEventListener('input',saveDraft);
+    form.addEventListener('change',saveDraft);
+
+    cancelButton.addEventListener('click', () => {
+        const ids = [...selectedFiles,...replacements.values()].map(item => item.uploadId).filter(Boolean);
+        clearDraft();
+        discardUploads(ids);
+        {% if evaluation %}
+        location.reload();
+        {% else %}
+        if (isPopup) {
+            window.close();
+            return;
+        }
+        window.location.href = {{ url_for('contract_evaluation.contract_evaluation_page') | tojson }};
+        {% endif %}
+    });
+
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (saveButton.disabled) return;
+        clearErrors();
+        if (!form.reportValidity()) {
+            return;
+        }
+        if (!form.elements.business_number.value) {
+            showErrors('협력사 검색에서 평가 대상 업체를 선택해 주세요.');
+            document.getElementById('select-partner').focus();
+            return;
+        }
+
+        const removeIds = [...deletedFiles, ...replacements.keys()];
+        const additions = [...selectedFiles, ...replacements.values()];
+        if (additions.some(needsFile)) {
+            showErrors('다시 선택이 필요한 파일을 확인하거나 파일 변경을 취소해 주세요.');
+            return;
+        }
+        if (existingCount - removeIds.length + additions.length < 1) {
+            showErrors('평가할 첨부파일을 1개 이상 추가해 주세요.');
+            return;
+        }
+        const formData = new FormData();
+        formData.set('title', form.elements.title.value);
+        formData.set('business_number', form.elements.business_number.value);
+        formData.set('description', form.elements.description.value);
+        formData.set('request_key', requestKey);
+        saveDraft();
+        {% if evaluation %}formData.set('edit_revision', {{ evaluation.edit_revision }});{% endif %}
+        removeIds.forEach(id => formData.append('remove_attachment_ids', id));
+        formData.set('file_descriptions', JSON.stringify(additions.map(item => item.description)));
+
+        saveButton.disabled = true;
+        if (cancelButton) cancelButton.disabled = true;
+        addFileButton.disabled = true;
+        saveButton.textContent = '등록 중...';
+
+        const interactive = Array.from(form.querySelectorAll('input,textarea,button')).filter(el => !el.disabled);
+        interactive.forEach(el => { el.disabled = true; });
+        try {
+            for (const [index, item] of additions.entries()) {
+                if (!item.uploadId) {
+                    saveButton.textContent = '첨부 확인 ' + (index + 1) + '/' + additions.length;
+                    const fileData = new FormData();
+                    fileData.set('file', item.file);
+                    const uploaded = await fetch(uploadUrl, {method:'POST', body:fileData, credentials:'same-origin'});
+                    const result = await uploaded.json().catch(() => ({}));
+                    if (!uploaded.ok || !result.success) throw new Error(result.message || item.file.name + ' 업로드 실패');
+                    item.uploadId = result.upload_id;
+                    saveDraft();
+                }
+                formData.append('upload_ids', item.uploadId);
+            }
+            saveButton.textContent = {{ ('변경 저장 중…' if evaluation else '채점 접수 중…')|tojson }};
+            const response = await fetch(
+                saveUrl,
+                {
+                    method: 'POST',
+                    body: formData,
+                    credentials: 'same-origin',
+                }
+            );
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok || !payload.success) {
+                if (payload.missing_upload_id) {
+                    const missing = additions.find(item => item.uploadId === payload.missing_upload_id);
+                    if (missing) missing.uploadId = null;
+                    document.querySelectorAll('[data-existing-id]').forEach(updateFileRow);
+                    renderFiles();
+                    saveDraft();
+                }
+                showErrors(payload.errors || payload.message || '계약평가 등록에 실패했습니다.');
+                return;
+            }
+
+            clearDraft();
+            if (window.opener && !window.opener.closed) window.opener.location.reload();
+            const next = new URL(payload.redirect_url, location.origin);
+            if (isPopup) next.searchParams.set('popup','1');
+            location.assign(next);
+        } catch (error) {
+            console.error('Contract evaluation registration failed:', error);
+            showErrors(error.message || '서버에 연결하지 못했습니다. 다시 시도해 주세요.');
+        } finally {
+            saveButton.disabled = false;
+            if (cancelButton) cancelButton.disabled = false;
+            addFileButton.disabled = false;
+            interactive.forEach(el => { el.disabled = false; });
+            saveButton.textContent = saveLabel;
+        }
+    });
+})();
+{% endif %}
+</script>
+{% endblock %}

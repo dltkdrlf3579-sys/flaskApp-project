@@ -55,7 +55,9 @@ from boards.safety_instruction import safety_instruction_bp
 from partner_access import partner_access_bp
 from ai_assistant import ai_assistant_bp
 from ai_training_materials import ai_training_materials_bp
+from contract_evaluation import contract_evaluation_bp
 from navigator import navigator_bp
+from contract_evaluation_ai import start_contract_evaluation_worker
 from controllers.boards.accident_controller import (
     AccidentController,
     build_accident_config,
@@ -124,6 +126,7 @@ app.register_blueprint(subcontract_report_bp)
 app.register_blueprint(partner_access_bp)
 app.register_blueprint(ai_assistant_bp)
 app.register_blueprint(ai_training_materials_bp)
+app.register_blueprint(contract_evaluation_bp)
 app.register_blueprint(navigator_bp)
 register_permission_routes(app)
 
@@ -844,6 +847,7 @@ def boot_sync_once():
         #    idempotent하므로 안전하게 1회 실행한다.
         try:
             init_db()
+            start_contract_evaluation_worker()
         except Exception as _e:
             try:
                 current_app.logger.error(f"[BOOT] init_db failed: {_e}")
@@ -9614,6 +9618,7 @@ def page_view(url):
         'partner-access': 'partner_access.partner_access_page',
         'ai-assistant': 'ai_assistant.ai_assistant_page',
         'ai-training-materials': 'ai_training_materials.materials_page',
+        'contract-evaluation': 'contract_evaluation.contract_evaluation_page',
         # 구 라우트 호환: /change-request -> /partner-change-request
         'change-request': 'partner_change_request_route',
     }
@@ -10627,6 +10632,7 @@ if __name__ == "__main__":
     # 데이터베이스 초기화 및 동기화 (서버 시작 시 한 번만 실행)
     print("데이터베이스 초기화 중...", flush=True)
     init_db()
+    start_contract_evaluation_worker()
     
     # 일일 동기화 체크 (24시간 경과 시만 동기화)
     from database_config import maybe_daily_sync

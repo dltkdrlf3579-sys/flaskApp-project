@@ -8,6 +8,7 @@ MENU_CONFIG = [
             {"title": "협력사 실시간 출입정보", "url": "partner-access"},
             {"title": "AI 조회 도우미", "url": "ai-assistant", "hidden_in_topbar": True},
             {"title": "AI 학습자료 업로드", "url": "ai-training-materials"},
+            {"title": "계약EHS평가", "url": "contract-evaluation"},
         ],
     },
     {

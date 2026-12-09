@@ -1,0 +1,263 @@
+"""Contract EHS regression tests. Set EHS_TEST_POSTGRES=1 for the isolated DB scenario."""
+from io import BytesIO
+import os
+from uuid import uuid4
+
+import pytest
+from flask import Flask
+from openpyxl import Workbook
+
+import contract_evaluation as board
+from contract_evaluation_ai import worker
+from contract_evaluation_ai.evidence import _assess_links, _pack, _validated_facts, evaluate_item
+from contract_evaluation_ai.settings import PROJECT_ROOT
+from db_connection import get_db_connection
+
+
+def test_citations_must_belong_to_input_and_contain_quote():
+    row = {"file_id": "1", "file_name": "sample.xlsx", "location": "시트!A2",
+           "unit_key": "r2", "kind": "cells", "text": "혼합기 끼임 방호덮개 설치 예정"}
+    fact = {"source": "0", "quote": "방호덮개 설치 예정", "role": "measure", "work": "혼합기"}
+    assert list(_validated_facts({"facts": [fact]}, [row]))[0]["location"] == "시트!A2"
+    for changes in ({"source": "1"}, {"quote": "설치 완료"}, {"work": "다른 작업"}):
+        with pytest.raises(ValueError):
+            list(_validated_facts({"facts": [dict(fact, **changes)]}, [row]))
+
+
+def test_bounded_units_keep_tail_and_work_scope():
+    original = "가나다" * 3000 + "마지막 근거"
+    batches = list(_pack([{"text": original}], 512))
+    assert len(batches) > 1
+    assert "".join(r["text"] for batch in batches for r in batch) == original
+    facts = [dict(role=k, work="설비A", risk="끼임", measure="덮개")
+             for k in ("representative", "hazard", "measure", "inspection")]
+    facts.append(dict(role="photo", work="설비B", risk="끼임", measure="덮개"))
+    assert "완료사진 확인 필요" in _assess_links(facts)[0]
+
+
+def test_internal_evidence_comparison_keeps_examples_and_other_work_separate():
+    import json
+
+    class FixtureClient:
+        mode = "internal"
+
+        def read_facts(self, instruction, payload):
+            facts = []
+            for row in json.loads(payload):
+                role, work, risk, measure = row["text"].split(" / ")
+                facts.append(dict(source=row["source"], role=role, work=work, risk=risk,
+                                  measure=measure, quote=row["text"]))
+            return {"facts": facts}
+
+    rows = []
+    for i, (role, work, ref) in enumerate([
+        ("representative", "A설비", False), ("hazard", "A설비", False),
+        ("measure", "A설비", False), ("inspection", "A설비", False),
+        ("photo", "B설비", False), ("photo", "A설비", True),
+    ]):
+        rows.append(dict(file_id=str(i), file_name=f"첨부{i}", unit_key=f"unit-{i}",
+                         location="2쪽", kind="image" if role == "photo" else "cells",
+                         preview="preview.png", reference_only=ref,
+                         text=" / ".join([role, work, "끼임", "덮개"])))
+    item = dict(item_id="EHS-09", item_name="위험성평가", manual_text="대표 작업을 대조한다.",
+                evidence_only=True, max_score=None)
+    result = evaluate_item(item, rows, FixtureClient(), {"classification_prompt": "근거를 추출한다."}, 4096, False)
+    assert result["score"] is None and result["status"] == "review_required"
+    assert any("완료사진 확인 필요" in note for note in result["missing_requirements"])
+    assert result["evidence"][-1]["role"] == "reference"
+
+
+def _workbook(marker):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "점검기록"
+    sheet.append(["작업명", "위험요인", "감소대책"])
+    sheet.append(["혼합기", "끼임 위험", marker])
+    output = BytesIO()
+    book.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.skipif(os.environ.get("EHS_TEST_POSTGRES") != "1", reason="explicit local PostgreSQL test")
+def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
+    schema = "ehs_test_" + uuid4().hex
+    control = get_db_connection()
+    control.execute(f'CREATE SCHEMA "{schema}"')
+    control.commit()
+    try:
+        monkeypatch.setenv("PGOPTIONS", "-c search_path=" + schema)
+        with get_db_connection() as database:
+            assert database.execute("SELECT current_schema() AS s").fetchone()["s"] == schema
+            for prefix in ("004", "006", "007", "012", "013", "014", "015"):
+                script, = (PROJECT_ROOT / "migrations").glob(prefix + "_*.sql")
+                database.execute(script.read_text(encoding="utf-8"))
+            database.execute("CREATE TABLE partners_cache (business_number TEXT PRIMARY KEY, company_name TEXT, is_deleted INTEGER)")
+            database.execute("""INSERT INTO partners_cache VALUES
+                ('012-34-56789','동명업체',0),('222-22-22222','동명업체',0),('999-99-99999','삭제업체',1)""")
+        app = Flask(__name__, template_folder=str(PROJECT_ROOT / "templates"))
+        app.jinja_env.filters["date_only"] = lambda d: str(d)[:10] if d else ""
+        app.config.update(TESTING=True, SECRET_KEY="local-test-only")
+        app.register_blueprint(board.contract_evaluation_bp)
+        client = app.test_client()
+        monkeypatch.setattr(board, "enforce_permission", lambda *a, **k: None)
+        monkeypatch.setattr(board, "get_user_permission_level", lambda *a: 3)
+        upload_settings = dict(board._load_upload_settings(), upload_root=tmp_path)
+        monkeypatch.setattr(board, "_load_upload_settings", lambda: upload_settings)
+        monkeypatch.setattr(worker, "start_contract_evaluation_worker", lambda: False)
+        config = worker.load_contract_ai_config()
+        for section in ("CONTRACT_TEXT_EXTRACTOR", "CONTRACT_LLM"):
+            config.set(section, "mode", "mock")
+        config.set("CONTRACT_EVALUATION_AI", "enabled", "true")
+        monkeypatch.setattr(worker, "load_contract_ai_config", lambda: config)
+        from contract_evaluation_ai import pipeline
+        monkeypatch.setattr(pipeline, "load_contract_ai_config", lambda: config)
+        with client.session_transaction() as session:
+            session["user_id"] = "ehs_test"
+        base = "/api/contract-evaluations"
+
+        def stage(name, data):
+            return client.post(base + "/uploads", data={"file": (BytesIO(data), name)})
+
+        def run(payload, status):
+            response = client.post(endpoint + "/ai-jobs", json=payload)
+            assert response.status_code == status, response.get_data(as_text=True)
+            return response.json["job"]["id"]
+
+        def state(run_id):
+            return client.get(endpoint + f"/ai-status?job_id={run_id}").get_json()
+
+        originals = [_workbook(f"설치 예정 {i:02d}") for i in range(30)]
+        uploads = [stage(f"첨부{i:02d}.xlsx", data) for i, data in enumerate(originals)]
+        assert all(r.status_code == 201 for r in uploads)
+        assert stage("묶음.zip", originals[0]).status_code == 400
+        assert stage("가짜.pdf", originals[0]).status_code == 400
+        create = {"title": "모의 평가", "upload_ids": [r.json["upload_id"] for r in uploads],
+                  "request_key": str(uuid4())}
+        assert client.post(base, data=create).status_code == 400
+        assert client.post(base, data=dict(create, business_number="999-99-99999")).status_code == 400
+        create.update(business_number="012-34-56789", company_name="잘못 입력된 이름")
+        config.set("CONTRACT_EVALUATION_AI", "worker_enabled", "false")
+        assert client.post(base, data=create).status_code == 503
+        with get_db_connection() as database:
+            for table in ("contract_evaluations", "contract_evaluation_jobs", "attachments"):
+                assert database.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"] == 0
+            assert database.execute("SELECT COUNT(*) AS n FROM contract_evaluation_pending_uploads").fetchone()["n"] == 30
+        config.set("CONTRACT_EVALUATION_AI", "worker_enabled", "true")
+        post = client.post(base, data=create)
+        assert post.status_code == 201, post.get_data(as_text=True)
+        evaluation = post.json["evaluation_id"]
+        endpoint = base + "/" + evaluation
+        first = post.json["job_id"]
+        assert first and post.json["redirect_url"].endswith("/" + evaluation)
+        replay = client.post(base, data=create)
+        assert replay.status_code == 200 and replay.json == post.json
+        launch = {"expected_revision": 1, "request_key": str(uuid4())}
+        assert run(launch, 200) == first
+        before = state(first)
+        fixed_na = {"EHS-12", "EHS-22", "EHS-24", "EHS-25"}
+        fixed_rows = [r for r in before["item_results"] if r["status"] == "not_applicable"]
+        assert {r["item_id"] for r in fixed_rows} == fixed_na
+        assert all(r["score"] is None and not r["evidence"] for r in fixed_rows)
+        assert sum(r["status"] == "grading" for r in before["item_results"]) == 21
+        assert before["job"]["company_name"] == "동명업체"
+        assert before["job"]["business_number"] == "012-34-56789"
+        old_ids = [r["id"] for r in before["inputs"]][-2:]
+        replacements = [stage(f"보완{i}.xlsx", _workbook(f"설치 완료 {i}")) for i in range(2)]
+        edit = {"title": "보완", "edit_revision": 1, "business_number": "222-22-22222", "remove_attachment_ids": old_ids,
+                "upload_ids": [r.json["upload_id"] for r in replacements]}
+        assert client.post(endpoint + "/edit", data=dict(edit, regrade="1")).status_code == 409
+        assert client.post(endpoint + "/edit", data=edit).status_code == 200
+        assert client.post(endpoint + "/edit", data=edit).status_code == 409
+        worker._execute_claim(worker._claim_next_job())
+        one = state(first)
+        assert client.post(base, data=create).json["job_id"] == first
+        assert one["job"]["status"] == "review_required", one["job"]
+        first_risk = next(row for row in one["item_results"] if row["item_id"] == "EHS-09")
+        assert first_risk["score"] is None
+        first_evidence = first_risk["evidence"]
+        assert any("설치 예정 29" in e["evidence_summary"] for e in first_evidence)
+        assert not any("설치 완료" in e["evidence_summary"] for e in first_evidence)
+        assert run(launch, 200) == first
+        assert all(a["assessment_status"] == "미평가" for a in one["attachments"])
+        updated = {"title": "보완 완료", "edit_revision": 2, "request_key": str(uuid4()), "regrade": "1"}
+        saved = client.post(endpoint + "/edit", data=updated)
+        assert saved.status_code == 200
+        second = saved.json["job_id"]
+        assert second != first and client.post(endpoint + "/edit", data=updated).json["job_id"] == second
+        assert all(a["assessment_status"] == "평가 대기" for a in state(second)["attachments"])
+        worker._execute_claim(worker._claim_next_job())
+        two = state(second)
+        assert two["job"]["business_number"] == "222-22-22222"
+        assert one["job"]["business_number"] == "012-34-56789"
+        from openpyxl import load_workbook
+        for query, count in (("2222222222", 2), ("0123456789", 1)):
+            exported = client.get(base + "/export", query_string={"partner": query})
+            assert exported.status_code == 200
+            wb = load_workbook(BytesIO(exported.data), read_only=True)
+            assert wb.active.max_row == count
+            wb.close()
+        assert two["job"]["status"] == "review_required", two["job"]
+        assert sum(d["classification_result"]["reused"] for d in two["documents"]) == 28
+        assert {a["id"] for a in two["inputs"]}.isdisjoint(old_ids)
+        assert len(two["inputs"]) == 30
+        cited = next(row["evidence"] for row in two["item_results"] if row["item_id"] == "EHS-09")
+        assert any("설치 완료 1" in e["evidence_summary"] for e in cited)
+        assert not any("설치 예정 29" in e["evidence_summary"] for e in cited)
+        first_file = client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={first}")
+        assert first_file.data == originals[-1]
+        first_file.close()
+        assert client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={second}").status_code == 404
+        html = client.get(f"/contract-evaluation/{evaluation}?job_id={first}&popup=1")
+        page = html.get_data(as_text=True)
+        assert html.status_code == 200 and "설치 완료 1" in page and "설치 예정 29" not in page
+        assert page.count('class="sheet-score">NA</td>') == 4
+        assert all(f'value="{item_id}" checked' not in page for item_id in fixed_na)
+        assert 'id="attempt-select"' not in page and page.count('class="attachments-table ') == 1
+        panel = client.get(f"/contract-evaluation/{evaluation}?panel=grading").json
+        assert all(f["status"] == "평가 완료" for f in panel["files"])
+        # Add a test item without duplicating the following active catalogue entries.
+        from contract_evaluation_ai.settings import project_path
+        manual = project_path(config, "manual_path", "prompts/contract_evaluation/evaluation_manual.md").read_text(encoding="utf-8")
+        extra = manual[manual.index("### [EHS-09]"):manual.index("### [EHS-10]")].replace("[EHS-09]", "[TEST-02]", 1)
+        manual_path = tmp_path / "two-items.md"
+        manual_path.write_text(manual + "\n" + extra, encoding="utf-8")
+        config.set("CONTRACT_EVALUATION_AI", "manual_path", str(manual_path))
+        monkeypatch.setattr(board, "load_contract_ai_config", lambda: config)
+        assert client.post(endpoint + "/edit", data={"title":"변경", "business_number":"012-34-56789",
+                            "edit_revision":3, "remove_attachment_ids":[two["inputs"][-1]["id"]]}).status_code == 200
+        partial = {"request_key":str(uuid4()), "expected_revision":3, "item_ids":["TEST-02"]}
+        for invalid in ([], ["MISSING"], ["TEST-02", "TEST-02"], "TEST-02", ["EHS-25"], ["EHS-09", "EHS-12"]):
+            assert client.post(endpoint + "/ai-jobs", json=dict(partial, item_ids=invalid)).status_code == 400
+        third = run(partial, 202)
+        assert run(partial, 200) == third
+        for key in (partial["request_key"], str(uuid4())):
+            assert client.post(endpoint + "/ai-jobs", json=dict(partial, request_key=key, item_ids=["EHS-09"])).status_code == 409
+        pending_items = {row["item_id"]:row for row in state(third)["item_results"]}
+        assert pending_items["TEST-02"]["status"] == "grading"
+        assert all(pending_items[k]["status"] == "not_applicable" and pending_items[k]["score"] is None for k in fixed_na)
+        assert pending_items["EHS-09"]["evidence"] == cited
+        observed = []
+        original_evaluate = pipeline.evaluate_item
+        def observe(item, *args, **kwargs):
+            observed.append(item["item_id"])
+            return original_evaluate(item, *args, **kwargs)
+        monkeypatch.setattr(pipeline, "evaluate_item", observe)
+        worker._execute_claim(worker._claim_next_job())
+        assert observed == ["TEST-02"]
+        partial_page = client.get(f"/contract-evaluation/{evaluation}?panel=grading").json["html"]
+        assert f"/jobs/{second}/attachments/" in partial_page and "이전 자료 기준" in partial_page
+        assert state(third)["job"]["retained"]["EHS-09"]["job_id"] == second
+        with get_db_connection() as database:
+            database.execute("UPDATE contract_evaluation_item_results SET score=14.625,status='scored' "
+                             "WHERE job_id=%s AND item_id='EHS-09'", (third,))
+        scored_panel = client.get(f"/contract-evaluation/{evaluation}?panel=grading").json["html"]
+        assert 'class="sheet-allocation">15</td><td class="sheet-score">14.625</td>' in scored_panel
+        monkeypatch.setattr(board, "get_user_permission_level", lambda *a: 0)
+        reader = client.get(f"/contract-evaluation/{evaluation}?popup=1").get_data(as_text=True)
+        assert 'id="save-button"' not in reader and 'id="add-file-button"' not in reader
+        with get_db_connection() as database:
+            assert database.execute("SELECT COUNT(*) AS n FROM contract_evaluation_notification_outbox WHERE status='mock'").fetchone()["n"] == 3
+    finally:
+        control.execute(f'DROP SCHEMA "{schema}" CASCADE')
+        control.commit()
+        control.close()

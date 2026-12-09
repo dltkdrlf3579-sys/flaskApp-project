@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from uuid import uuid4
+
+from db.rows import row_to_dict
+from db_connection import get_db_connection
+
+from .pipeline import run_contract_evaluation_job
+from .run_notifications import notification_loop
+from .run_store import RunOwnershipLost, create_run, finish_run, run_claim
+from .settings import load_contract_ai_config, positive_int
+
+
+_worker_lock = threading.Lock()
+_worker_thread: threading.Thread | None = None
+_notification_thread: threading.Thread | None = None
+
+
+def queue_contract_evaluation_job(evaluation_id, requested_by, request_key=None, expected_revision=None, *, connection=None, item_ids=None):
+    config = load_contract_ai_config()
+    job, created = create_run(evaluation_id, requested_by, config, request_key, expected_revision, connection=connection, item_ids=item_ids)
+    start_contract_evaluation_worker()
+    return job, created
+
+
+def start_contract_evaluation_worker() -> bool:
+    global _worker_thread, _notification_thread
+    config = load_contract_ai_config()
+    if config.get("CONTRACT_EVALUATION_AI", "worker_mode", fallback="embedded").strip().lower() != "embedded":
+        return False
+    if not all(config.getboolean("CONTRACT_EVALUATION_AI", key, fallback=False)
+               for key in ("enabled", "worker_enabled")):
+        return False
+    with _worker_lock:
+        if _notification_thread is None or not _notification_thread.is_alive():
+            _notification_thread = threading.Thread(
+                target=notification_loop, name="contract-evaluation-notifications", daemon=True,
+            )
+            _notification_thread.start()
+        if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_thread = threading.Thread(
+                target=_worker_loop, name="contract-evaluation-ai", daemon=True,
+            )
+            _worker_thread.start()
+    return True
+
+
+def _worker_loop(worker_mode="embedded"):
+    next_recovery = 0.0
+    while True:
+        try:
+            config = load_contract_ai_config()
+            if config.get("CONTRACT_EVALUATION_AI", "worker_mode", fallback="embedded").strip().lower() != worker_mode:
+                return
+            if not all(config.getboolean("CONTRACT_EVALUATION_AI", key, fallback=False)
+                       for key in ("enabled", "worker_enabled")):
+                return
+            if time.monotonic() >= next_recovery:
+                _recover_stale_jobs(config)
+                next_recovery = time.monotonic() + 30
+            job = _claim_next_job()
+            if job:
+                _execute_claim(job)
+            else:
+                time.sleep(positive_int(config, "CONTRACT_EVALUATION_AI", "poll_seconds", 2))
+        except Exception:
+            logging.exception("계약평가 워커 처리 오류")
+            time.sleep(5)
+
+
+def run_external_worker():
+    """Foreground service entry point. No Flask application or browser session required."""
+    config = load_contract_ai_config()
+    section = "CONTRACT_EVALUATION_AI"
+    if config.get(section, "worker_mode", fallback="embedded").strip().lower() != "external":
+        raise SystemExit("Set CONTRACT_EVALUATION_AI.worker_mode=external to run the standalone worker.")
+    if not all(config.getboolean(section, key, fallback=False) for key in ("enabled", "worker_enabled")):
+        raise SystemExit("Enable CONTRACT_EVALUATION_AI.enabled and worker_enabled before starting the worker.")
+    def publish_heartbeat():
+        with get_db_connection() as conn:
+            conn.execute(
+                """INSERT INTO contract_evaluation_worker_heartbeat(worker_kind, last_seen_at)
+                   VALUES ('external', CURRENT_TIMESTAMP) ON CONFLICT (worker_kind) DO UPDATE
+                   SET last_seen_at = CURRENT_TIMESTAMP"""
+            )
+
+    stop = threading.Event()
+    def service_heartbeat():
+        while not stop.wait(15):
+            try:
+                publish_heartbeat()
+            except Exception:
+                logging.exception("계약평가 서비스 워커 생존 신호 저장 실패")
+
+    publish_heartbeat()
+    threading.Thread(target=service_heartbeat, name="contract-service-heartbeat", daemon=True).start()
+    threading.Thread(target=notification_loop, args=("external",),
+                     name="contract-evaluation-notifications", daemon=True).start()
+    try:
+        _worker_loop("external")
+    finally:
+        stop.set()
+
+
+def _claim_next_job():
+    claim_id = uuid4().hex
+    with get_db_connection() as conn:
+        job = conn.execute(
+            """UPDATE contract_evaluation_jobs SET status = 'running', stage = 'extracting',
+                      worker_id = %s, heartbeat_at = CURRENT_TIMESTAMP,
+                      started_at = COALESCE(started_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP
+               WHERE id = (
+                   SELECT id FROM contract_evaluation_jobs WHERE status = 'queued'
+                   ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1
+               ) RETURNING *""",
+            (claim_id,),
+        ).fetchone()
+        return row_to_dict(job) if job else None
+
+
+def _execute_claim(job):
+    job_id = job["id"]
+    evaluation_id = job["evaluation_id"]
+    claim_id = job["worker_id"]
+    stop = threading.Event()
+    heartbeat = threading.Thread(
+        target=_renew_claim, args=(job_id, claim_id, stop), daemon=True,
+        name=f"contract-heartbeat-{job_id}",
+    )
+    heartbeat.start()
+    try:
+        with run_claim(job_id, claim_id):
+            try:
+                run_contract_evaluation_job(job_id, evaluation_id)
+            except RunOwnershipLost:
+                logging.info("계약평가 실행 소유권 변경: %s", job_id)
+            except Exception as exc:
+                logging.exception("계약평가 회차 실패: %s", job_id)
+                finish_run(job_id, evaluation_id, "failed", error=str(exc))
+    finally:
+        stop.set()
+
+
+def _renew_claim(job_id, claim_id, stop):
+    while not stop.wait(15):
+        try:
+            with get_db_connection() as conn:
+                changed = conn.execute(
+                    """UPDATE contract_evaluation_jobs SET heartbeat_at = CURRENT_TIMESTAMP
+                       WHERE id = %s AND status = 'running' AND worker_id = %s""",
+                    (job_id, claim_id),
+                ).rowcount
+                if not changed:
+                    return
+        except Exception:
+            logging.exception("계약평가 워커 생존 신호 저장 실패: %s", job_id)
+
+
+def _recover_stale_jobs(config):
+    stale_minutes = positive_int(config, "CONTRACT_EVALUATION_AI", "stale_job_minutes", 30)
+    with get_db_connection() as conn:
+        cursor = conn.execute(
+            """UPDATE contract_evaluation_jobs SET status = 'queued', stage = 'queued',
+                      worker_id = NULL, heartbeat_at = NULL, updated_at = CURRENT_TIMESTAMP,
+                      progress_message = '작업을 다시 대기열에 등록했습니다.'
+               WHERE status = 'running'
+                 AND COALESCE(heartbeat_at, updated_at) < CURRENT_TIMESTAMP - %s * INTERVAL '1 minute'""",
+            (stale_minutes,),
+        )
+        if cursor.rowcount:
+            logging.info("중단된 계약평가 회차 %d개를 대기열에 등록했습니다.", cursor.rowcount)

@@ -1,0 +1,98 @@
+{# Contract EHS Rev2.5 · 평가표 A:H, rows 9–33. #}
+{% set sheet_rows = [
+    [1,[["Ⅰ.안전보건\n관리체제",8],[1,1],["안전보건경영시스템",1],["안전보건경영시스템",1]],"안전보건경영시스템 보유여부",false,5],
+    [2,[[2,1],["일반원칙",1],["안전보건 경영 방침",1]],"안전보건 방침 적정여부",false,1],
+    [3,[[3,1],["계획수립",1],["안전보건경영 이행계획",1]],"이행계획 적정 여부",false,1],
+    [4,[[4,5],["역할 및 책임",5],["경영책임자",1]],"경영책임자의 안전보건 의무 이행 여부\n(중대재해처벌법)",false,3],
+    [5,[["안전보건조직",4]],"안전보건 조직도 구성",false,1],
+    [6,[],"안전보건관리책임자",false,1],
+    [7,[],"관리감독자",false,1],
+    [8,[],"안전/보건관리자 (관리담당자 포함)",false,1],
+    [9,[["Ⅱ.실행수준",9],[5,1],["위험성평가",1],["위험성평가 실행",1]],"위험성평가 수행 수준 검증결과",false,15],
+    [10,[[6,3],["이행확인",3],["현장 점검 실행",2]],"안전보건관리책임자 현장점검일지",false,1],
+    [11,[],"관리감독자 현장점검일지",false,3],
+    [12,[["안전 점검 및 모니터링",1]],"SOP Full Process 평가",true,30],
+    [13,[[7,3],["교육 및 기록",3],["신규 입사자 안전보건교육",1]],"교육 및 기록관리",false,3],
+    [14,[["정기안전보건 교육",1]],"교육 및 기록관리",false,1],
+    [15,[["특별안전보건 교육",1]],"교육 및 기록관리",false,3],
+    [16,[[8,2],["안전작업허가",2],["적격 수급인 선정\n(업무 재위탁,재하도)",2]],"적격수급 협력사 선정",false,3],
+    [17,[],"안전보건협의체/합동점검",false,1],
+    [18,[["Ⅲ.운영관리",4],[9,2],["위험물질 및 설비",2],["건강검진",2]],"일반건강검진",false,1],
+    [19,[],"특수건강검진",false,1],
+    [20,[[10,1],["비상대책",1],["비상대응 시나리오 및 훈련",1]],"비상시 대피 및 피해 최소화 대책",false,3],
+    [21,[[11,1],["신호 및 연락체계",1],["비상연락망",1]],"비상연락망 보유",false,1],
+    [22,[["Ⅳ.재해발생수준",1],[12,2],["산업재해 현황",2],["DS부문 관리장소내 사건사고(ITS)",1]],"* (최근1년/최대 30점) 사고발생 시기에 따라 차등 감점",true,20],
+    [23,[["가/감점",3],["공단발급_산업재해율 확인서\n(DS 부문내 작업 이력 없는 협력사가\n입찰에 참여하는 계약의 경우 해당 입찰협력사 전체 적용)",1]],"* (최근 3년/최대 10점) 산업재해율 현황",false,"감점"],
+    [24,[[13,2],["수칙위반(기본지키기 등)",1],["수칙위반(기본지키기 등)",1]],"* (최근 1년간/최대10점)",true,"감점"],
+    [25,[["환경안전 포상",1],["환경안전 포상",1]],"* (최근 1년간/최대10점)",true,"가점"]
+] %}
+{% set active = job and job.status in ['queued', 'running'] %}
+<section class="section" id="grading-panel" data-active="{{ '1' if active else '0' }}">
+    <div class="section-header">
+        <div class="grading-heading"><h3 class="section-title">AI 채점 결과</h3>
+        {% if can_edit %}<button type="button" id="regrade-button" class="btn btn-sm btn-outline-primary" {% if active %}disabled{% endif %}>{{ '재채점' if job else '채점' }}</button>{% endif %}</div>
+        <span>{{ job.status_label if job else '미평가' }}{% if job and job.execution_mode in ['mock','mixed'] %} · 모의 실행{% endif %}</span>
+    </div>
+    {% if job and job.input_revision and job.input_revision != evaluation.revision %}
+    <p class="grading-note">업체 또는 첨부가 변경되었습니다. 현재 자료로 재채점하면 결과가 갱신됩니다.</p>
+    {% endif %}
+    {% if active %}
+    <div class="section-content" role="status">
+        {{ job.progress_message or '평가 진행 중' }}{% if job.progress_total %} ({{ job.progress_current }}/{{ job.progress_total }}){% endif %}
+        · 창을 닫아도 채점은 계속됩니다.
+    </div>
+    {% elif job and job.error_message %}<p class="grading-note">{{ job.error_message }}</p>{% endif %}
+    {% macro score(item) -%}
+        {%- if item and item.score is not none -%}{{ ('%.6f'|format(item.score)).rstrip('0').rstrip('.') }}
+        {%- elif item and item.status == 'not_applicable' -%}NA{%- endif -%}
+    {%- endmacro %}
+    {% macro reason(item) %}
+        {% if item %}
+            {% set origin = (job.retained or {}).get(item.item_id) %}
+            {% set source_job = origin.job_id if origin else job.id %}
+            {% set state = {'grading': ('재평가 중' if job.attempt > 1 else '평가 중'), 'grading_failed': '채점 실패', 'review_required': '검토 필요', 'not_applicable': '해당 없음'}.get(item.status) %}
+            {% if state %}<strong class="item-status{{ ' in-progress' if item.status == 'grading' else '' }}">{{ state }}</strong>{% endif %}
+            {% if origin and origin.revision != evaluation.revision %}<small>이전 자료 기준</small>{% endif %}
+            {% if item.reason %}<div>{{ item.reason }}</div>{% endif %}
+            {% if item.item_id == 'EHS-09' and item.satisfied_requirements %}<details><summary>위험성평가 세부 판정</summary><ul>{% for judgement in item.satisfied_requirements %}<li>{{ judgement }}</li>{% endfor %}</ul></details>{% endif %}
+            {% if item.missing_requirements %}<ul>{% for missing in item.missing_requirements %}<li>{{ missing }}</li>{% endfor %}</ul>{% endif %}
+            {% if item.evidence %}<details><summary>근거 {{ item.evidence|length }}건</summary><ul>
+                {% for ev in item.evidence %}<li>{% if ev is mapping %}
+                    <strong>{{ ev.condition or ev.work or '' }}</strong>
+                    {{ [ev.work, ev.risk, ev.measure, ev.status]|select|join(' · ') }} {{ ev.evidence_summary or ev.summary or '' }}
+                    {% for source in evidence_inputs.get(source_job, []) if source.id|string == ev.file_id|string %}
+                        {% if ev.unit_key %}<a target="_blank" rel="noopener" href="{{ url_for('contract_evaluation.contract_evaluation_unit', evaluation_id=evaluation.evaluation_id, job_id=source_job, attachment_id=source.id, unit_key=ev.unit_key) }}">{{ source.file_name }} {{ ev.location or '' }}</a>
+                        {% else %}<a href="{{ source.download_url }}">{{ source.file_name }} {{ ev.location or '' }}</a>{% endif %}
+                    {% endfor %}
+                {% else %}{{ ev }}{% endif %}</li>{% endfor %}
+            </ul></details>{% endif %}
+        {% endif %}
+    {% endmacro %}
+
+    {% set results = {} %}
+    {% for item in item_results %}{% set _ = results.update({item.item_id: item}) %}{% endfor %}
+    <div class="result-table-wrapper">
+        <table class="result-table" aria-label="계약EHS평가 Self-Check Sheet">
+            <colgroup><col class="major"><col class="number"><col class="middle"><col class="minor"><col class="number"><col class="assessment"><col class="points"><col class="points"><col></colgroup>
+            <thead><tr>
+                {% for label in ['대분류','NO','중분류','소분류','NO','평가','배점','점수','판정 사유'] %}
+                <th scope="col">{{ label }}</th>{% endfor %}
+            </tr></thead>
+            <tbody id="item-result-body">
+                {% for number, categories, assessment, na, allocation in sheet_rows %}
+                {% set item_id = 'EHS-%02d'|format(number) %}
+                {% set item = results.pop(item_id, none) %}
+                <tr data-item-id="{{ item_id }}">
+                    {% for label, span in categories %}<td rowspan="{{ span }}" class="sheet-category">{{ label }}</td>{% endfor %}
+                    <td>{{ number }}</td><th scope="row">{{ assessment }}</th>
+                    <td class="sheet-allocation">{% if na or not job %}{{ allocation }}{% elif item and item.max_score is not none %}{{ allocation if allocation is string else '%g'|format(item.max_score) }}{% endif %}</td><td class="sheet-score">{{ 'NA' if na else score(item) }}</td>
+                    <td class="sheet-reason">{{ '제출 증빙 평가 대상 외' if na else reason(item) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if results %}<details class="grading-note"><summary>체크시트 외 채점 결과</summary>
+        {% for item in results.values() %}<div><strong>{{ item.item_name }}</strong> {{ score(item) }} {{ reason(item) }}</div>{% endfor %}
+    </details>{% endif %}
+</section>

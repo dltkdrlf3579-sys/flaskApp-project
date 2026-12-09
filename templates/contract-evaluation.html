@@ -1,0 +1,459 @@
+{% extends "base.html" %}
+{% block title %}계약평가{% endblock %}
+
+{% from 'includes/table_controls.html' import render_table_controls %}
+{% from 'includes/search_controls.html' import render_search_buttons %}
+
+{% block content %}
+<style>
+.page-header {
+    background: #fff;
+    margin-bottom: 20px;
+    padding-bottom: 10px;
+    border-bottom: 2px solid #2f5fd3;
+}
+
+.page-title {
+    color: #333;
+    font-size: 20px;
+    font-weight: 700;
+    margin: 0;
+}
+
+.search-section {
+    background: #f8f9fa;
+    padding: 20px;
+    margin-bottom: 20px;
+    border-radius: 4px;
+    border: 1px solid #e5e7eb;
+}
+
+.search-form {
+    width: 100%;
+}
+
+.search-fields {
+    display: grid;
+    grid-template-columns: max-content repeat(2, minmax(0, 292px));
+    align-items: center;
+    gap: 16px 32px;
+}
+
+.search-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+
+.search-group label {
+    width: 80px;
+    flex-shrink: 0;
+    color: #333;
+    font-size: 14px;
+    font-weight: 600;
+    text-align: left;
+    white-space: nowrap;
+}
+
+.search-group input {
+    box-sizing: border-box;
+    height: 40px;
+    padding: 0 12px;
+    border: 1px solid #d1d5db;
+    border-radius: 4px;
+    background: #fff;
+    font-size: 14px;
+}
+
+.search-group input[type="text"] {
+    width: 200px;
+    min-width: 0;
+}
+
+.search-group input[type="date"] {
+    width: 128px;
+    padding: 0 6px;
+}
+
+.search-group input:focus {
+    outline: none;
+    border-color: #2f5fd3;
+    box-shadow: 0 0 0 2px rgba(47, 95, 211, 0.1);
+}
+
+.date-range-inputs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.date-range-separator {
+    color: #666;
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.search-buttons-section {
+    margin-bottom: 20px;
+}
+
+.table-section {
+    overflow: hidden;
+    border-radius: 4px;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+}
+
+.table-wrapper {
+    overflow-x: auto;
+}
+
+.data-table {
+    width: 100%;
+    min-width: 1000px;
+    border-collapse: collapse;
+}
+
+.data-table th {
+    padding: 12px 16px;
+    border-bottom: 2px solid #e5e7eb;
+    background: #f1f5f9;
+    color: #374151;
+    font-weight: 600;
+    text-align: left;
+    white-space: nowrap;
+}
+
+.data-table td {
+    padding: 12px 16px;
+    border-bottom: 1px solid #f1f5f9;
+    color: #4b5563;
+    white-space: nowrap;
+}
+
+.data-table tbody tr:hover {
+    background: #f9fafb;
+}
+
+.data-table .contract-name-cell {
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.contract-title-link {
+    color: #2f5fd3;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.contract-title-link:hover,
+.contract-title-link:focus-visible {
+    text-decoration: underline;
+}
+
+.data-table .checkbox-column {
+    width: 30px;
+    padding: 4px;
+    text-align: center;
+}
+
+.status-badge {
+    display: inline-flex;
+    min-width: 86px;
+    align-items: center;
+    justify-content: center;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+.status-completed {
+    background: #e8f7ef;
+    color: #168452;
+}
+
+.status-extracting,
+.status-classifying,
+.status-scoring,
+.status-queued {
+    background: #eaf1ff;
+    color: #2f5fd3;
+}
+
+.status-review_required {
+    background: #fff2df;
+    color: #c56a13;
+}
+
+.status-failed {
+    background: #fdecec;
+    color: #c0392b;
+}
+
+.status-draft,
+.status-registered {
+    background: #eef0f4;
+    color: #667085;
+}
+
+.no-data {
+    padding: 48px 16px !important;
+    color: #6b7280 !important;
+    text-align: center !important;
+}
+
+.pagination {
+    display: flex;
+    justify-content: center;
+    gap: 6px;
+    padding: 18px;
+}
+
+.page-btn {
+    min-width: 32px;
+    padding: 6px 9px;
+    border: 1px solid #d1d5db;
+    border-radius: 4px;
+    background: #fff;
+    color: #4b5563;
+    text-align: center;
+    text-decoration: none;
+}
+
+.page-btn:hover,
+.page-btn.active {
+    border-color: #2f5fd3;
+    background: #2f5fd3;
+    color: #fff;
+}
+
+@media (max-width: 1100px) {
+    .search-fields {
+        grid-template-columns: max-content minmax(0, 292px);
+    }
+}
+
+@media (max-width: 768px) {
+    .search-fields { grid-template-columns: minmax(0, 1fr); }
+    .search-group { flex-direction: column; align-items: flex-start; gap: 6px; }
+    .search-group input[type="text"] { width: 100%; }
+    .date-range-inputs { width: 100%; max-width: 280px; }
+    .date-range-inputs input { min-width: 0; flex: 1; }
+    .data-table { font-size: 13px; }
+    .data-table th, .data-table td { padding: 8px 12px; }
+}
+</style>
+
+<div class="page-header">
+    <h2 class="page-title">계약EHS평가</h2>
+</div>
+
+<div class="search-section">
+    <form method="GET" class="search-form">
+        <input type="hidden" name="per_page" value="{{ per_page }}">
+        <div class="search-fields">
+            <div class="search-group">
+                <label for="created-at-start">등록일</label>
+                <div class="date-range-inputs">
+                    <input id="created-at-start" type="date" name="created_at_start" aria-label="등록일 시작일"
+                           value="{{ request.args.get('created_at_start', '') }}">
+                    <span class="date-range-separator" aria-hidden="true">~</span>
+                    <input id="created-at-end" type="date" name="created_at_end" aria-label="등록일 종료일"
+                           value="{{ request.args.get('created_at_end', '') }}">
+                </div>
+            </div>
+            <div class="search-group">
+                <label for="company-name-search">업체명</label>
+                <input id="company-name-search" type="text" name="company_name" value="{{ request.args.get('company_name', '') }}"
+                       placeholder="업체명을 입력하세요">
+            </div>
+            <div class="search-group">
+                <label for="business-number-search">사업자번호</label>
+                <input id="business-number-search" type="text" name="business_number" value="{{ request.args.get('business_number', '') }}"
+                       placeholder="사업자번호를 입력하세요">
+            </div>
+            <div class="search-group">
+                <label for="contract-name-search">제목</label>
+                <input
+                    id="contract-name-search"
+                    type="text"
+                    name="contract_name"
+                    value="{{ request.args.get('contract_name', '') }}"
+                    placeholder="제목을 입력하세요"
+                >
+            </div>
+            <div class="search-group">
+                <label for="evaluator-search">등록자</label>
+                <input
+                    id="evaluator-search"
+                    type="text"
+                    name="evaluator"
+                    value="{{ request.args.get('evaluator', '') }}"
+                    placeholder="등록자를 입력하세요"
+                >
+            </div>
+        </div>
+    </form>
+</div>
+
+<div class="search-buttons-section">
+    {{ render_search_buttons(validate_fields=True) }}
+</div>
+
+<div class="table-section">
+    {{ render_table_controls(
+        total_count,
+        show_excel=True,
+        show_register=True,
+        show_delete=False,
+        register_callback='openContractEvaluationRegister()',
+        can_write=can_write
+    ) }}
+
+    <div class="table-wrapper">
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th class="checkbox-column"><input type="checkbox" id="select-all"></th>
+                    <th style="width: 60px;">No</th>
+                    <th>제목</th>
+                    <th>업체명</th>
+                    <th>사업자번호</th>
+                    <th style="width: 110px;">등록일</th>
+                    <th style="width: 110px;">수정일</th>
+                    <th style="width: 110px;">등록자</th>
+                    <th style="width: 100px;">첨부파일</th>
+                    <th style="width: 150px;">AI 채점상태</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in evaluations %}
+                <tr>
+                    <td class="checkbox-column">
+                        <input type="checkbox" class="row-checkbox" value="{{ item.id }}">
+                    </td>
+                    <td>{{ total_count - ((page - 1) * per_page) - loop.index0 }}</td>
+                    <td class="contract-name-cell">
+                        <a class="contract-title-link"
+                           href="{{ url_for('contract_evaluation.contract_evaluation_detail_page', evaluation_id=item.evaluation_id, popup=1) }}"
+                           target="contractEvaluationDetail_{{ item.evaluation_id }}"
+                           title="{{ item.contract_name or '제목 없음' }}"
+                           onclick="openContractEvaluationDetail(event, this)">{{ item.contract_name or '제목 없음' }}</a>
+                    </td>
+                    <td>{{ item.company_name or '미등록' }}</td>
+                    <td>{{ item.business_number or '—' }}</td>
+                    <td>{{ item.created_at|date_only if item.created_at else '-' }}</td>
+                    <td>{{ item.modified_at|date_only }}</td>
+                    <td>{{ item.evaluator_name or item.evaluator_id or '-' }}</td>
+                    <td>{{ item.attachment_count }}개</td>
+                    <td>
+                        <span class="status-badge status-{{ item.status }}">
+                            {{ item.status_label }}{% if item.unevaluated_changes %} · 변경분 미평가{% endif %}
+                        </span>
+                    </td>
+                </tr>
+                {% else %}
+                <tr>
+                    <td colspan="10" class="no-data">검색 결과가 없습니다.</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% if total_pages > 1 %}
+    {% set search_params = {} %}
+    {% for key, value in request.args.items() %}
+        {% if key != 'page' %}
+            {% set _ = search_params.update({key: value}) %}
+        {% endif %}
+    {% endfor %}
+    <div class="pagination">
+        {% if page > 1 %}
+        <a class="page-btn" href="{{ url_for('contract_evaluation.contract_evaluation_page', page=page-1, **search_params) }}">이전</a>
+        {% endif %}
+        {% for page_number in page_numbers %}
+        <a
+            class="page-btn {% if page_number == page %}active{% endif %}"
+            href="{{ url_for('contract_evaluation.contract_evaluation_page', page=page_number, **search_params) }}"
+        >{{ page_number }}</a>
+        {% endfor %}
+        {% if page < total_pages %}
+        <a class="page-btn" href="{{ url_for('contract_evaluation.contract_evaluation_page', page=page+1, **search_params) }}">다음</a>
+        {% endif %}
+    </div>
+    {% endif %}
+</div>
+
+<script>
+const startDate = document.getElementById('created-at-start');
+const endDate = document.getElementById('created-at-end');
+function updateDateLimits() {
+    startDate.max = endDate.value;
+    endDate.min = startDate.value;
+}
+startDate.addEventListener('input', updateDateLimits);
+endDate.addEventListener('input', updateDateLimits);
+updateDateLimits();
+
+document.getElementById('select-all').addEventListener('change', event => {
+    document.querySelectorAll('.row-checkbox').forEach(checkbox => {
+        checkbox.checked = event.target.checked;
+    });
+});
+
+function openContractEvaluationRegister() {
+    const width = 1400;
+    const height = 900;
+    const left = (screen.width - width) / 2;
+    const top = (screen.height - height) / 2;
+    const popupOptions = [
+        `width=${width}`,
+        `height=${height}`,
+        `left=${left}`,
+        `top=${top}`,
+        'scrollbars=yes',
+        'resizable=yes'
+    ].join(',');
+    const popupUrl = {{ url_for('contract_evaluation.contract_evaluation_register_page', popup=1) | tojson }};
+    const popup = window.open(popupUrl, 'contractEvaluationRegister', popupOptions);
+
+    if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        alert('팝업이 차단되었습니다. 브라우저의 팝업 차단을 해제해주세요.');
+        return;
+    }
+
+    popup.focus();
+}
+
+function openContractEvaluationDetail(event, link) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const width = 1400;
+    const height = 900;
+    const left = (screen.width - width) / 2;
+    const top = (screen.height - height) / 2;
+    const popupOptions = [
+        `width=${width}`,
+        `height=${height}`,
+        `left=${left}`,
+        `top=${top}`,
+        'scrollbars=yes',
+        'resizable=yes'
+    ].join(',');
+    const popup = window.open(link.href, link.target, popupOptions);
+    if (popup) {
+        event.preventDefault();
+        popup.focus();
+    }
+}
+
+function exportToExcel() {
+    const url = new URL("{{ url_for('contract_evaluation.contract_evaluation_export') }}", window.location.origin);
+    url.search = window.location.search;
+    window.location.href = url.toString();
+}
+</script>
+{% endblock %}

@@ -1,5 +1,5 @@
 {# 검색 컨트롤 공통 컴포넌트 #}
-{% macro render_search_buttons() %}
+{% macro render_search_buttons(validate_fields=False) %}
 <style>
 /* 검색 버튼 공통 스타일 */
 .search-buttons {
@@ -66,6 +66,9 @@ function resetForm() {
 
 // 검색 검증 및 제출
 function validateAndSubmitSearch() {
+    {% if validate_fields %}
+    if (!document.querySelector('.search-form').reportValidity()) return;
+    {% endif %}
     // 모든 검색 input 필드 확인
     const inputs = document.querySelectorAll('.search-form input[type="text"], .search-form input[type="date"], .search-form select');
     let hasValue = false;

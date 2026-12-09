@@ -17,10 +17,15 @@ static/logo-sample.png
 *.md
 !docs/refactor-audit/**/*.md
 !docs/refactor-audit/*.md
+!docs/contract-evaluation-registration-checklist.md
 !docs/ai-training-materials.md
 !docs/ai-assistant-internal-checklist.md
+!docs/contract-evaluation-ai-checklist.md
+!docs/contract-evaluation-extraction-checklist.md
+!docs/contract-ehs-assessment-design.md
 !legacy/AGENTS.md
 !scripts/operations/README.md
+/prompts/contract_evaluation/
 nul
 
 # IDE 및 에디터 설정 폴더 제외
@@ -89,3 +94,8 @@ deletelist/
 # Navigator query contract and regression coverage
 !docs/navigator-dashboard.md
 !tests/test_navigator.py
+!tests/test_contract_ehs.py
+!tests/test_contract_api_capacity.py
+!tests/test_contract_evidence.py
+!tests/test_contract_routing.py
+!tests/test_contract_applicability.py
