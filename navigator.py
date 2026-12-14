@@ -1,4 +1,4 @@
-"""Read-only Navigator: configured queries, scoped counts, no persisted snapshot."""
+"""Navigator: scoped live dashboard and daily PostgreSQL trends."""
 from collections import Counter
 import configparser
 from datetime import date, datetime, time, timezone, timedelta
@@ -12,7 +12,8 @@ import re
 import threading
 from time import monotonic
 
-from flask import Blueprint, current_app, jsonify, render_template, send_file, session
+from flask import Blueprint, current_app, jsonify, render_template, request, send_file, session
+from navigator_history import read_trend, save_daily
 from werkzeug.serving import is_running_from_reloader
 from permission_helpers import enforce_permission, get_user_permission_level
 
@@ -86,6 +87,8 @@ def load_settings(path=None):
             raise ValueError('Missing enabled work query')
         work_ids.add(work_id.casefold())
         works.append({'id': work_id, 'name': name, 'scope': scope,
+                      'category': config.get(section, 'category', fallback='').strip(),
+                      'dashboard_url': config.get(section, 'dashboard_url', fallback='').strip(),
                       'split_sites': config.getboolean(section, 'split_sites', fallback=False),
                       'enabled': enabled, 'query': query})
     if works and queries['workload']:
@@ -161,6 +164,7 @@ def read_exceptions(settings, level, user_id='', dept_id='', runner=None):
         return [], [], False
     rows, columns = (runner or query_rows)(sql, settings['source'])
     rows = scope_rows(normalize_rows(rows, columns, EXCEPTION_FIELDS), level, user_id, dept_id)
+    rows = [row for row in rows if text_value(row['status']) in ('미완료', '기한초과')]
     seen = set()
     for row in rows:
         identity = text_value(row['exception_id'])
@@ -275,13 +279,21 @@ def workload_rows(settings, level, user_id, dept_id, runner):
                    '_site_breakdown': None, '_contract': None}
 
 
-def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
+def matches_work(row, work):
+    if not work:
+        return True
+    code = text_value(row.get('work_id'))
+    return code == work['id'] if code else text_value(row['work_name']) == work['name']
+
+
+def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows, selected=None, metrics=None):
     statuses = settings['statuses']
     keys = [s['key'] for s in statuses]
     groups = {'work': {}, 'sites': {}, 'partners': {}}
     master_work = 'contract_evaluation'
     use_contract_roster = any(work['id'].casefold() == master_work for work in settings.get('works', []))
     roster = {}
+    works = {work['id']: work for work in settings.get('works', []) if work['enabled']}
     total = {key: 0 for key in keys}
     gate = {'completed': 0, 'incomplete': 0}
     seen = set()
@@ -299,6 +311,17 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
         partner_id, site, work_id, work_name = (text_value(row[k]) for k in (
             'partner_id', 'site', 'work_id', 'work_name'))
         sites = row['_site_breakdown']
+        partner_name = ' '.join(text_value(row['partner_name']).split())
+        partner_ids = [partner_id]
+        if use_contract_roster:
+            partner_ids = list(dict.fromkeys(filter(None, map(partner_number, partner_id.split(',')))))
+            if work_id.casefold() == master_work:
+                if ',' in partner_id:
+                    raise ValueError('Expected a single contract evaluation partner_id')
+                if partner_ids:
+                    roster.setdefault(partner_ids[0], partner_name)
+        if selected and work_id != selected['id']:
+            continue
         if row['_contract'] is not None:
             identity = (work_id, partner_id, row['_contract'])
         else:
@@ -319,15 +342,14 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
         gate['incomplete'] += gi
         for key in keys:
             total[key] += counts[key]
-        partner_name = ' '.join(text_value(row['partner_name']).split())
-        partner_ids = [partner_id]
-        if use_contract_roster:
-            partner_ids = list(dict.fromkeys(filter(None, map(partner_number, partner_id.split(',')))))
-            if work_id.casefold() == master_work:
-                if ',' in partner_id:
-                    raise ValueError('Expected a single contract evaluation partner_id')
-                if partner_ids:
-                    roster.setdefault(partner_ids[0], partner_name)
+        if metrics is not None:
+            owner = text_value(row['owner_login_id'])
+            dept = text_value(row['owner_dept_id'])
+            bucket = metrics.setdefault((work_id, owner, dept), {
+                'work': work_id, 'owner_login_id': owner, 'owner_dept_id': dept,
+                'numbers': set(), 'counts': Counter()})
+            bucket['numbers'].update(partner_ids)
+            bucket['counts'].update(counts)
         group_keys = [('work', work_id, work_name)]
         group_keys.extend(('partners', number, partner_name) for number in partner_ids)
         site_names = sites if sites is not None else ((site,) if site else ())
@@ -342,6 +364,9 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
             entry['tiers'].add(text_value(row['tier']))
             if group_name == 'work':
                 entry['scope'] = row['scope']
+                config = works.get(work_id, {})
+                entry['category'] = config.get('category') or '미분류'
+                entry['dashboard_url'] = config.get('dashboard_url', '')
             if group_name == 'partners':
                 # Company tasks appear once; site tasks retain their site in details.
                 detail_key = (work_id, site)
@@ -350,9 +375,9 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
                 detail['site'] = site
                 add_counts(detail, counts, gc, gi)
     if use_contract_roster:
-        groups['partners'] = {number: groups['partners'][number] for number in roster}
-        for number, name in roster.items():
-            groups['partners'][number]['name'] = name
+        groups['partners'] = {number: groups['partners'][number] for number in roster if number in groups['partners']}
+        for number, partner in groups['partners'].items():
+            partner['name'] = roster[number]
     for mapping in groups.values():
         for entry in mapping.values():
             entry['sites'] = sorted(entry['sites'])
@@ -366,6 +391,7 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
                                        | {'total': sum(detail['counts'].values())})
                     entry[field] = details
     erows, _, exceptions_linked = read_exceptions(settings, level, user_id, dept_id, runner)
+    erows = [row for row in erows if matches_work(row, selected)]
     exceptions = [{**{key: text_value(row[key]) for key in EXCEPTION_FIELDS
                       if key not in EXCEPTION_PRIVATE_COLUMNS},
                    'site': text_value(row.get('site'))} for row in erows]
@@ -377,7 +403,8 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows):
         'sites': sorted(groups['sites'].values(), key=dashboard_site_order),
         'partners': list(groups['partners'].values()), 'exceptions': exceptions,
         'exceptions_linked': exceptions_linked,
-        'site_work_linked': (any(w['enabled'] and (w['scope'] == 'site' or w.get('split_sites')) for w in settings.get('works', []))
+        'site_work_linked': (any(w['enabled'] and (not selected or w['id'] == selected['id']) and
+                                 (w['scope'] == 'site' or w.get('split_sites')) for w in settings.get('works', []))
                              if settings.get('works') else True),
         'categories': dict(Counter(e['category'] for e in exceptions)),
     }
@@ -392,7 +419,14 @@ def load_dashboard_snapshot():
             results[source, sql] = query_rows(sql, source)
         return results[source, sql]
 
-    full = build_dashboard(settings, 3, runner=collect)
+    metrics = {}
+    full = build_dashboard(settings, 3, runner=collect, metrics=metrics)
+    try:
+        save_daily(settings['source'], datetime.now(LOCAL_TIMEZONE),
+                   [{**row, 'numbers': sorted(row['numbers'])} for row in metrics.values()])
+    except Exception:
+        full['history_failed'] = True
+        logger.exception('Navigator daily snapshot write failed')
     return settings, results, full
 
 
@@ -468,17 +502,44 @@ def dashboard_data():
             return jsonify({'preparing': True}), 202, {'Cache-Control': 'no-store', 'Retry-After': '2'}
         settings, results, full = snapshot
         level = get_user_permission_level(MENU_CODE, 'read')
-        if level >= 3:
+        code = request.args.get('work')
+        selected = next((work for work in full['work'] if work['id'] == code), None)
+        if code and not selected:
+            return jsonify({'error': '조회할 업무를 찾을 수 없습니다.'}), 400
+        if level >= 3 and not selected:
             payload = full
         else:
             payload = build_dashboard(settings, level, session.get('user_id'), session.get('deptid'),
-                                      runner=lambda sql, source: results[source, sql])
-        response = jsonify({**payload, 'queried_at': full['queried_at'], 'refresh_failed': failed})
+                                      runner=lambda sql, source: results[source, sql], selected=selected)
+        public = {key: value for key, value in payload.items() if key not in ('partners', 'gate')}
+        response = jsonify({**public, 'queried_at': full['queried_at'], 'refresh_failed': failed,
+                            'history_failed': full.get('history_failed', False)})
         response.headers['Cache-Control'] = 'no-store'
         return response
     except Exception:
         logger.exception('Navigator dashboard query failed')
         return jsonify({'error': '현황을 불러오지 못했습니다. 조회 설정과 데이터 연결을 확인해 주세요.'}), 503
+
+
+@navigator_bp.get('/api/ax-ehs-navigator/trend')
+def trend_data():
+    denied = enforce_permission(MENU_CODE, 'view', response_type='json')
+    if denied is not None:
+        return denied
+    unit = request.args.get('unit', 'day')
+    if unit not in ('day', 'week', 'month', 'quarter', 'year'):
+        return jsonify({'error': '잘못된 기간입니다.'}), 400
+    snapshot, _ = current_app.extensions['navigator_snapshots'].read()
+    if not snapshot:
+        return jsonify({'error': '현황을 준비하고 있습니다.'}), 503
+    level = get_user_permission_level(MENU_CODE, 'read')
+    try:
+        points = read_trend(snapshot[0], unit, datetime.now(LOCAL_TIMEZONE).date(), request.args.get('work'),
+                            lambda rows: scope_rows(rows, level, session.get('user_id'), session.get('deptid')))
+        return jsonify(points), 200, {'Cache-Control': 'no-store'}
+    except Exception:
+        logger.exception('Navigator history query failed')
+        return jsonify({'error': '추이 자료를 조회할 수 없습니다.'}), 503
 
 
 @navigator_bp.get('/api/ax-ehs-navigator/exceptions/export')
@@ -487,9 +548,18 @@ def export_exceptions():
     if denied is not None:
         return denied
     try:
+        settings = load_settings()
         rows, columns, linked = read_exceptions(
-            load_settings(), get_user_permission_level(MENU_CODE, 'read'),
+            settings, get_user_permission_level(MENU_CODE, 'read'),
             session.get('user_id'), session.get('deptid'))
+        code = request.args.get('work')
+        if code:
+            work = next((item for item in settings.get('works', []) if item['enabled'] and item['id'] == code), None)
+            if not work and not settings.get('works'):
+                work = {'id': code, 'name': code}
+            if not work:
+                return jsonify({'error': '조회할 업무를 찾을 수 없습니다.'}), 400
+            rows = [row for row in rows if matches_work(row, work)]
         if not linked:
             return jsonify({'error': '비정상 진행 현황 조회가 아직 연계되지 않았습니다.'}), 404
         response = send_file(

@@ -8,7 +8,15 @@
   const count = value => `${fmt(value)}건`;
   const rate = (value, total) => total ? `${(value * 100 / total).toFixed(1)}%` : '—';
   let data;
-  let selectedPartner;
+  let selectedWork = '';
+  let requestId = 0;
+  let trendId = 0;
+  let points = [];
+  let focused = '';
+  const series = [
+    ['partners', '관리 대상 협력사', '#2743aa'], ['완료', '완료', '#198852'],
+    ['진행중', '진행중', '#548dff'], ['미완료', '미완료', '#e34b52'], ['기한초과', '기한초과', '#c98600']
+  ];
   let downloading = false;
   function el(tag, text, cls) {
     const node = document.createElement(tag);
@@ -50,9 +58,29 @@
     const wrapper = el('div', undefined, 'nv-bars');
     rows.forEach(row => {
       const line = el('div', undefined, 'nv-bar-row');
-      const name = el('span', row.name, 'nv-bar-name');
+      const label = el('div', undefined, 'nv-work-label');
+      const name = el('button', row.name, 'nv-bar-name');
+      name.setAttribute('aria-pressed', String(selectedWork === row.id));
+      name.addEventListener('click', () => {
+        $('nv-dialog').close();
+        loadDashboard(row.id);
+      });
+      label.append(name);
+      const linked = /^https?:\/\//i.test(row.dashboard_url);
+      const link = el(linked ? 'a' : 'button', '대시보드 ↗', 'nv-external');
+      if (linked) {
+        link.href = row.dashboard_url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.title = row.name + ' 업무 대시보드 열기';
+      } else {
+        link.disabled = true;
+        link.title = row.name + ' 대시보드 주소 미설정';
+      }
+      link.setAttribute('aria-label', link.title);
+      label.append(link);
       name.title = row.scope ? `${row.name} · ${row.scope === 'company' ? '업체 공통' : '사업장 단위'}` : row.name;
-      line.append(name, track(row.counts), el('span', fmt(row.total), 'nv-bar-total'));
+      line.append(label, track(row.counts), el('span', fmt(row.total), 'nv-bar-total'));
       wrapper.append(line);
     });
     if (!rows.length) empty(wrapper);
@@ -83,8 +111,12 @@
     const names = includeOtherSites ? siteOrder : mainSiteOrder;
     const rows = names.map(name => sitesByName.get(name) || {name, total: 0, counts: {}});
     if (includeOtherSites) rows.push(...data.sites.filter(row => !siteOrder.includes(row.name)));
+    const totals = Object.fromEntries(data.statuses.map(status => [status.key,
+      rows.reduce((sum, row) => sum + (row.counts[status.key] || 0), 0)]));
+    rows.push({name: '합계', total: rows.reduce((sum, row) => sum + row.total, 0), counts: totals});
     const result = table(['사업장', '대상', ...data.statuses.map(s => s.label)],
       rows.map(r => [r.name, fmt(r.total), ...data.statuses.map(s => fmt(r.counts[s.key] ?? 0))]));
+    result.classList.add('nv-totals');
     result.style.minWidth = `${(data.statuses.length + 2) * 62}px`;
     return result;
   }
@@ -111,40 +143,25 @@
     body.scrollTop = 0;
     body.scrollLeft = 0;
   }
-  function partnerDetails(partner) {
-    const nodes = [];
-    if (partner.company_work.length) {
-      nodes.push(el('h3', '업체 공통 업무', 'nv-detail-heading'),
-        table(['업무', '대상', ...data.statuses.map(s => s.label)], partner.company_work.map(r =>
-          [r.name, fmt(r.total), ...data.statuses.map(s => fmt(r.counts[s.key]))])));
-    }
-    if (partner.site_work.length) {
-      nodes.push(el('h3', '사업장별 업무', 'nv-detail-heading'),
-        table(['사업장', '업무', '대상', ...data.statuses.map(s => s.label)], partner.site_work.map(r =>
-          [r.site, r.name, fmt(r.total), ...data.statuses.map(s => fmt(r.counts[s.key]))])));
-    }
-    return nodes;
-  }
-  function showPartner(partner) {
-    selectedPartner = partner;
-    const target = $('nv-partner');
-    if (!partner) { empty(target, '조회 가능한 협력사가 없습니다.'); return; }
-    const heading = el('div', undefined, 'nv-partner-heading');
-    heading.append(el('strong', partner.name));
-    const stats = el('div', undefined, 'nv-partner-stats');
-    [['전체 업무', partner.total, null], ...data.statuses.map(s => [s.label, partner.counts[s.key], s.color])].forEach(([label, n, color]) => {
-      const box = el('div');
-      const value = el('strong', count(n));
-      if (color) value.style.color = color;
-      box.append(el('small', label), value); stats.append(box);
+  function groupTable() {
+    const groups = new Map(['정책', '평가', '사고예방', '작업안전'].map(name => [name, [0, 0, 0, 0]]));
+    data.work.forEach(work => {
+      if (!groups.has(work.category)) groups.set(work.category, [0, 0, 0, 0]);
+      const values = groups.get(work.category);
+      values[0] += work.counts['완료'] || 0;
+      values[1] += work.counts['진행중'] || 0;
+      values[2] += (work.counts['미완료'] || 0) + (work.counts['기한초과'] || 0);
+      values[3] += work.total;
     });
-    const foot = el('div', undefined, 'nv-partner-footer');
-    const detail = el('button', '상세 현황 보기 ›', 'nv-link');
-    detail.addEventListener('click', () => {
-      openDialog(`${partner.name} · 업무 현황`, partnerDetails(partner));
+    const sums = [0, 0, 0, 0];
+    const rows = Array.from(groups, ([name, values]) => {
+      values.forEach((value, index) => { sums[index] += value; });
+      return [name, ...values.map(fmt)];
     });
-    foot.append(el('span', `Gate 미완료 ${count(partner.gate_incomplete)}`, partner.gate_incomplete ? 'nv-danger' : ''), detail);
-    target.replaceChildren(heading, el('div', `사업자번호 ${partner.id}`, 'nv-partner-info'), stats, track(partner.counts, false), foot);
+    rows.push(['소계', ...sums.map(fmt)]);
+    const result = table(['구분', '완료', '진행중', '비정상', '소계'], rows);
+    result.classList.add('nv-totals');
+    return result;
   }
   function updateDownload() {
     const button = $('nv-download');
@@ -162,8 +179,7 @@
       {label: '관리 대상 협력사', value: `${fmt(summary.partners)}개사`, note: '현재 조회 범위 기준', color: '#2f5fd3'},
       {label: '전체 대상 업무', value: count(summary.total), note: '연계 업무 합계', color: '#2f5fd3'},
       ...data.statuses.map(s => ({label: s.label, value: count(summary.counts[s.key]),
-        note: rate(summary.counts[s.key], summary.total), color: s.color, key: s.key})),
-      {label: 'Gate 업무 미완료', value: count(data.gate.incomplete), note: '필수 업무 확인 필요', color: '#ef5350'}
+        note: rate(summary.counts[s.key], summary.total), color: s.color, key: s.key}))
     ];
     $('nv-kpis').replaceChildren(...cards.map(card => {
       const article = el('article', undefined, 'nv-card nv-kpi');
@@ -177,19 +193,16 @@
     const rowLimit = window.innerHeight < 800 ? 3 : 4;
     $('nv-work').replaceChildren(bars(data.work.slice(0, rowLimit)));
     if (data.site_work_linked || data.sites.length) $('nv-sites').replaceChildren(siteTable());
-    else empty($('nv-sites'), '사업장 단위 업무가 아직 연계되지 않았습니다.');
-    const gateTotal = data.gate.completed + data.gate.incomplete;
-    $('nv-gate-total').textContent = count(gateTotal);
-    $('nv-gate-completed').textContent = count(data.gate.completed);
-    $('nv-gate-incomplete').textContent = count(data.gate.incomplete);
-    const angle = gateTotal ? 360 * data.gate.completed / gateTotal : 0;
-    $('nv-donut').style.background = gateTotal ? `conic-gradient(#32a56a 0deg ${angle}deg, #ef5350 ${angle}deg 360deg)` : '#e9eef5';
-    $('nv-donut').setAttribute('aria-label', `Gate 전체 ${count(gateTotal)}, 완료 ${count(data.gate.completed)}, 미완료 ${count(data.gate.incomplete)}`);
+    else empty($('nv-sites'), '미연계 · 사업장별 집계 대상이 아닙니다.');
+    $('nv-groups').replaceChildren(groupTable());
+    $('nv-mark').hidden = !selectedWork;
+    $('nv-mark').textContent = selectedWork ? data.work[0]?.name || selectedWork : '';
+    $('nv-reset').disabled = !selectedWork;
     $('nv-exception-count').textContent = data.exceptions_linked ? `${count(data.exceptions.length)}` : '미연계';
     if (data.exceptions.length) $('nv-exceptions').replaceChildren(exceptionTable(data.exceptions.slice(0, rowLimit)));
     else empty($('nv-exceptions'), data.exceptions_linked ? '비정상 진행 항목이 없습니다.' : '아직 연계되지 않은 항목입니다.');
     updateDownload();
-    showPartner(selectedPartner || data.partners[0]);
+
     document.querySelector('[data-dialog="work"]').hidden = data.work.length <= rowLimit && data.statuses.length <= 3;
     document.querySelector('[data-dialog="sites"]').hidden = !data.site_work_linked && !data.sites.length;
   }
@@ -207,7 +220,7 @@
     updateDownload();
     $('nv-message').textContent = '';
     try {
-      const response = await fetch($('nv-download').dataset.export, {cache: 'no-store', credentials: 'same-origin'});
+      const response = await fetch(withWork($('nv-download').dataset.export, selectedWork), {cache: 'no-store', credentials: 'same-origin'});
       if (!response.ok) {
         const error = await response.json();
         throw new Error(error.error || '엑셀을 내려받지 못했습니다.');
@@ -228,38 +241,146 @@
       updateDownload();
     }
   });
-  $('nv-search').addEventListener('submit', event => {
-    event.preventDefault();
-    if (!data) return;
-    const query = $('nv-search-input').value.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
-    const number = query.replace(/[-\s]/g, '');
-    const matches = data.partners.filter(p => p.name.toLocaleLowerCase().includes(query) || p.id === number);
-    if (matches.length === 1) { showPartner(matches[0]); return; }
-    const nodes = matches.map(p => {
-      const button = el('button', `${p.name} · ${p.id} · 전체 ${count(p.total)}`, 'nv-result');
-      button.addEventListener('click', () => { showPartner(p); $('nv-dialog').close(); });
-      return button;
-    });
-    openDialog('협력사 검색', nodes.length ? nodes : [el('p', '검색 결과가 없습니다.', 'nv-empty')]);
-  });
+  function withWork(url, work) {
+    const target = new URL(url, location.href);
+    if (work) target.searchParams.set('work', work);
+    return target;
+  }
+  $('nv-reset').addEventListener('click', () => loadDashboard(''));
   window.addEventListener('resize', () => { if (data) render(); });
-  async function loadDashboard() {
+  async function loadDashboard(work = '') {
+    const current = ++requestId;
     try {
-      const response = await fetch(root.dataset.api, {cache: 'no-store', credentials: 'same-origin'});
+      const response = await fetch(withWork(root.dataset.api, work), {cache: 'no-store', credentials: 'same-origin'});
       const result = await response.json();
+      if (current !== requestId) return;
       if (response.status === 202 && result.preparing) {
         $('nv-message').textContent = '서버에서 첫 현황을 준비하고 있습니다. 준비되면 자동으로 표시됩니다.';
-        window.setTimeout(loadDashboard, 2000);
+        window.setTimeout(() => { if (current === requestId) loadDashboard(work); }, 2000);
         return;
       }
       if (!response.ok) throw new Error(result.error || '현황을 불러오지 못했습니다.');
+      selectedWork = work;
       data = result;
       render();
+      loadTrend();
       $('nv-message').textContent = '';
     } catch (error) {
+      if (current !== requestId) return;
       $('nv-message').textContent = error.message;
     }
     root.setAttribute('aria-busy', 'false');
   }
+  function drawTrend() {
+    const chart = $('nv-chart');
+    if (!points.length || !chart.clientWidth) return;
+    const plot = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    plot.setAttribute('role', 'img');
+    plot.setAttribute('aria-label', '기간별 협력사 수와 업무 건수');
+    function shape(tag, attrs, text) {
+      const node = document.createElementNS(plot.namespaceURI, tag);
+      Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, value));
+      if (text !== undefined) node.textContent = text;
+      plot.append(node);
+      return node;
+    }
+    const lines = series.filter(([key]) => !focused || key === focused);
+    const value = (point, key) => key === 'partners' ? point.partners : point.counts[key] || 0;
+    const maximum = Math.max(1, ...points.flatMap(point => lines.map(([key]) => value(point, key))));
+    const steps = Math.min(4, maximum);
+    const ceiling = Math.ceil(maximum / steps) * steps;
+    const digitsWidth = fmt(ceiling).length * 8;
+    const left = 18 + digitsWidth;
+    const right = Math.max(41, digitsWidth / 2 + 6);
+    const minSpan = focused ? (points.length - 1) * (digitsWidth + 8) : 0;
+    const width = Math.max(chart.clientWidth, left + minSpan + right);
+    plot.style.width = width + 'px';
+    chart.replaceChildren(plot);
+    chart.scrollLeft = width - chart.clientWidth;
+    const height = chart.clientHeight;
+    plot.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    const span = width - left - right;
+    const position = index => left + span * (points.length === 1 ? 0.5 : index / (points.length - 1));
+    const vertical = number => height - 27 - number / ceiling * (height - (focused ? 52 : 40));
+    for (let index = 0; index <= steps; index++) {
+      const number = index * ceiling / steps;
+      const ordinate = vertical(number);
+      shape('line', {x1: left, x2: width - 20, y1: ordinate, y2: ordinate, stroke: '#e3ebf6'});
+      shape('text', {x: left - 8, y: ordinate + 4, 'text-anchor': 'end'}, fmt(number));
+    }
+    for (const [key, , color] of lines) {
+      const coords = points.map((point, index) => [position(index), vertical(value(point, key))]);
+      shape('polyline', {points: coords.join(' '), stroke: color, fill: 'none', 'stroke-width': 2.3});
+      coords.forEach(([cx, cy], index) => {
+        shape('circle', {cx, cy, r: 3.5, fill: color, stroke: 'white'});
+        if (focused) {
+          shape('text', {x: cx, y: cy - 9, 'text-anchor': 'middle', class: 'nv-point-value'},
+            fmt(value(points[index], key)));
+        }
+      });
+    }
+    let previous = -100;
+    const last = position(points.length - 1);
+    const tooltip = el('div', '', 'nv-tooltip');
+    tooltip.hidden = true;
+    points.forEach((point, index) => {
+      const center = position(index);
+      if (center === last || (center - previous > 77 && last - center > 77)) {
+        shape('text', {x: center, y: height - 6, 'text-anchor': 'middle'}, point.date.slice(2).replaceAll('-', '.'));
+        previous = center;
+      }
+      const start = index ? (position(index - 1) + center) / 2 : 0;
+      const end = index === points.length - 1 ? width : (center + position(index + 1)) / 2;
+      const hot = shape('rect', {x: start, width: end - start, height, fill: 'transparent', tabindex: 0});
+      const label = [point.date, ...lines.map(([key, name]) =>
+        name + '  ' + fmt(value(point, key)) + (key === 'partners' ? '개사' : '건'))].join('\n');
+      hot.setAttribute('aria-label', label);
+      hot.onfocus = hot.onmouseenter = () => {
+        tooltip.textContent = label;
+        tooltip.hidden = false;
+        tooltip.style.left = Math.max(0, Math.min(center + 10, width - tooltip.offsetWidth)) + 'px';
+      };
+      hot.onblur = hot.onmouseleave = () => { tooltip.hidden = true; };
+    });
+    chart.append(tooltip);
+  }
+  async function loadTrend() {
+    const current = ++trendId;
+    const unit = $('nv-unit').value;
+    const url = withWork(root.dataset.trend, selectedWork);
+    url.searchParams.set('unit', unit);
+    const basis = {day: '일별', week: '금요일 기준', month: '월말 기준', quarter: '분기 말 기준', year: '연말 기준'};
+    $('nv-unit-note').textContent = data.history_failed ? '저장 실패 · 이전 자료 표시' : basis[unit] + ' · 최근 30개 기간';
+    points = [];
+    empty($('nv-chart'), '추이를 불러오는 중입니다.');
+    try {
+      const response = await fetch(url, {cache: 'no-store'});
+      const result = await response.json();
+      if (current !== trendId) return;
+      if (!response.ok) throw new Error(result.error);
+      points = result;
+      if (points.length) drawTrend();
+      else empty($('nv-chart'), '선택한 기간에 저장된 자료가 없습니다.');
+    } catch (error) {
+      if (current === trendId) empty($('nv-chart'), '추이 자료를 불러오지 못했습니다.');
+    }
+  }
+  for (const [key, name, color] of series) {
+    const button = el('button', name);
+    button.style.setProperty('--series', color);
+    button.title = '선택한 지표만 표시 · 다시 클릭하면 전체 표시';
+    button.setAttribute('aria-pressed', 'false');
+    button.onclick = () => {
+      focused = focused === key ? '' : key;
+      for (const other of $('nv-series').children) {
+        other.classList.toggle('nv-dim', Boolean(focused) && other !== button);
+        other.setAttribute('aria-pressed', String(Boolean(focused) && other === button));
+      }
+      drawTrend();
+    };
+    $('nv-series').append(button);
+  }
+  $('nv-unit').onchange = loadTrend;
+  new ResizeObserver(drawTrend).observe($('nv-chart'));
   loadDashboard();
 })();

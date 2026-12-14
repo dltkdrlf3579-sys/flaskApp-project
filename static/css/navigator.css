@@ -8,6 +8,35 @@ body:has(.navigator){background:#f4f8fc;color:#183054}
 .navigator .nv-partner-stats strong{font-size:17px}
 #nv-sites{overflow:auto}
 #nv-exceptions{overflow:auto}
+#nv-groups,#nv-work{overflow:auto}
+.navigator .nv-bottom{grid-template-columns:minmax(0,1fr) minmax(0,1.15fr)}
+.navigator .nv-table.nv-totals tbody tr:last-child,#nv-dialog .nv-totals tbody tr:last-child{background:#edf4ff;color:#214e9e;font-weight:700}
+#nv-groups .nv-table{min-width:315px}
+#nv-groups .nv-table :is(th,td){padding:6px 4px}
+#nv-groups .nv-table :is(th,td):first-child{width:24%}
+.nv-totals :is(th,td):not(:first-child){text-align:right}
+#nv-exceptions .nv-table{min-width:590px}
+#nv-mark{font-size:13px;color:#2453bd;background:#e6efff;border-radius:4px;padding:4px 9px}
+#nv-reset,#nv-unit{padding:4px 9px;border-radius:5px;border:1px solid #ccd9eb;background:white;font:inherit;color:#315899;margin-left:auto}
+#nv-reset:disabled{color:#91a1b4}
+#nv-reset + .nv-link{margin-left:6px}
+.nv-work-label{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+button.nv-bar-name{font:inherit;font-weight:600;text-align:left;background:none;border:0;padding:3px;color:#224779;cursor:pointer}
+button.nv-bar-name:hover,.nv-bar-name[aria-pressed=true]{color:#164fc3;background:#eaf1ff;border-radius:4px;text-decoration:underline}
+.nv-external{display:inline-block;white-space:nowrap;font-size:11px;line-height:1.5;padding:3px 6px;border:1px solid #b9cff7;border-radius:5px;text-decoration:none;color:#285bb4;background:#f3f7ff}
+a.nv-external:hover{background:#e2edff;color:#164fc3}
+.nv-external:disabled{color:#64748b;background:#f8fafc;border-color:#d9e1ec;cursor:not-allowed}
+#nv-series{display:flex;flex-wrap:wrap;gap:6px 13px}
+#nv-series button{border:0;background:none;padding:0;font-size:12px;color:#274465;cursor:pointer}
+#nv-series button:before{content:"";display:inline-block;width:9px;height:9px;margin-right:5px;border-radius:50%;background:var(--series)}
+#nv-series .nv-dim{opacity:.5}
+#nv-chart{flex:1;position:relative;min-height:140px;overflow-x:auto;overflow-y:hidden}
+#nv-chart svg{width:100%;height:100%;display:block;position:absolute;inset:0}
+#nv-chart text{font-size:11px;fill:#627896}
+#nv-chart .nv-point-value{font-size:12px;font-weight:700;fill:#183054;stroke:white;stroke-width:3px;paint-order:stroke}
+.nv-tooltip{position:absolute;top:5px;white-space:pre;pointer-events:none;font-size:12px;line-height:1.6;color:white;background:#183054ef;border-radius:6px;padding:6px 10px}
+@media(max-height:820px){.container .navigator{grid-template-rows:auto auto minmax(270px,1.1fr) minmax(260px,1fr);height:auto;min-height:calc(100dvh - 85px)}}
+@media(max-width:1050px){.navigator .nv-bottom{grid-template-columns:1fr}.navigator .nv-trend-panel{min-height:310px}}
 #nv-dialog-body:has(> .nv-exception-table){padding-top:0}
 .nv-table.nv-exception-table{border-collapse:separate;border-spacing:0}
 .nv-exception-table thead th{position:sticky;top:0;z-index:1}

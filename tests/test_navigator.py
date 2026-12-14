@@ -1,7 +1,7 @@
 """Navigator data contract and access tests; never import the production app."""
 import unittest
 import ast
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -11,6 +11,7 @@ from unittest.mock import patch, MagicMock
 
 from flask import Flask
 import navigator
+from navigator_history import period_dates, summarize
 
 
 def fixture():
@@ -83,7 +84,7 @@ class NavigatorTests(unittest.TestCase):
     def test_exception_scope_and_private_fields(self):
         self.settings['queries']['exceptions'] = 'EXCEPTIONS'
         row = dict(exception_id='E1', partner_id='P1', partner_name='One', site='A', work_name='Contract',
-                   issue='Review', status='Pending', category='Review', owner_name='Alice',
+                   issue='Review', status='미완료', category='Review', owner_name='Alice',
                    owner_login_id='alice', owner_dept_id='D1')
         other = dict(row, exception_id='E2', owner_login_id='bob', owner_dept_id='D2')
         def runner(sql, source):
@@ -130,7 +131,9 @@ class NavigatorTests(unittest.TestCase):
              patch.object(navigator, 'query_rows', return_value=(rows, list(rows[0]))) as query:
             self.assertEqual(client.get(url).status_code, 202)
             query.assert_not_called()
-            cache.snapshot = navigator.load_dashboard_snapshot()
+            with patch.object(navigator, 'save_daily') as save:
+                cache.snapshot = navigator.load_dashboard_snapshot()
+                save.assert_called_once()
             cache.snapshot[2]['queried_at'] = 'snapshot time'
             for level, user, dept, expected in [(3, 'alice', 'D1', 20), (1, 'alice', 'D1', 10),
                                                 (2, 'unknown', 'D2', 10), (1, 'unknown', 'D2', 0)]:
@@ -495,6 +498,48 @@ class NavigatorWorkScopeTests(unittest.TestCase):
         works = navigator.load_settings()['works']
         self.assertEqual([w['scope'] for w in works], ['company', 'site', 'site'])
         self.assertEqual([w['enabled'] for w in works], [True, False, False])
+
+
+class NavigatorHistoryTests(unittest.TestCase):
+    def test_week_cutoff_fallback_current_and_future(self):
+        days = [date(2026, 12, number) for number in (3, 5, 7, 11, 12, 13, 14, 15)]
+        self.assertEqual(period_dates(days, 'week', days[6]), [days[0], days[3], days[6]])
+
+    def test_calendar_period_end_and_missing_days(self):
+        days = [date.fromisoformat(day) for day in
+                ('2025-12-30', '2026-01-30', '2026-01-31', '2026-03-30', '2026-04-02')]
+        self.assertEqual(period_dates(days, 'month', days[-1]), [days[0], *days[2:]])
+        self.assertEqual(period_dates(days, 'quarter', days[-1]), [days[0], *days[3:]])
+        self.assertEqual(period_dates(days, 'year', days[-1]), [days[0], days[-1]])
+
+    def test_selected_work_history_and_current_totals_match_for_scoped_users(self):
+        settings = navigator.load_settings()
+        contract, _, risk = settings['works']
+        risk.update(enabled=True, split_sites=True)
+        settings['queries']['exceptions'] = 'exceptions'
+        items = {contract['query']: [fixture(), dict(fixture(), partner_id='P2', owner_login_id='bob')],
+                 risk['query']: [dict(fixture(), partner_id='P1,P2,P1', site='기흥,화성')],
+                 'exceptions': [dict.fromkeys(navigator.EXCEPTION_FIELDS, 'a'),
+                                dict.fromkeys(navigator.EXCEPTION_FIELDS, 'b')]}
+        items['exceptions'][0].update(work_name=risk['name'], owner_login_id='alice', status='미완료')
+        items['exceptions'][1].update(work_name=contract['name'], owner_login_id='alice', status='기한초과')
+        items['exceptions'].append(dict(items['exceptions'][0], exception_id='c', status='진행중'))
+        def runner(sql, source):
+            return items[sql], list(items[sql][0])
+        metrics = {}
+        navigator.build_dashboard(settings, 3, runner=runner, metrics=metrics)
+        for level, expected in ((3, 2), (1, 1)):
+            visible = navigator.scope_rows(list(metrics.values()), level, 'alice', '')
+            point = summarize(visible, risk['id'], True)
+            dashboard = navigator.build_dashboard(settings, level, 'alice', '', runner, selected=risk)
+            self.assertEqual(point['partners'], expected)
+            self.assertEqual(point['counts'], dashboard['summary']['counts'])
+            self.assertEqual(dashboard['summary']['partners'], expected)
+            self.assertEqual(dashboard['summary']['total'], 10)
+            self.assertEqual(len(dashboard['sites']), 2)
+            self.assertEqual([row['work_name'] for row in dashboard['exceptions']], [risk['name']])
+        marked = navigator.build_dashboard(settings, 3, runner=runner, selected=contract)
+        self.assertFalse(marked['site_work_linked'])
 
 
 class NavigatorExceptionExportTests(unittest.TestCase):
