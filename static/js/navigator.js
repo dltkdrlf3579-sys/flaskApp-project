@@ -58,6 +58,7 @@
     const wrapper = el('div', undefined, 'nv-bars');
     rows.forEach(row => {
       const line = el('div', undefined, 'nv-bar-row');
+      if (selectedWork && selectedWork !== row.id) line.classList.add('nv-unmarked');
       const label = el('div', undefined, 'nv-work-label');
       const name = el('button', row.name, 'nv-bar-name');
       name.setAttribute('aria-pressed', String(selectedWork === row.id));
@@ -67,12 +68,19 @@
       });
       label.append(name);
       const linked = /^https?:\/\//i.test(row.dashboard_url);
-      const link = el(linked ? 'a' : 'button', '대시보드 ↗', 'nv-external');
+      const link = el(linked ? 'a' : 'button', undefined, 'nv-external');
+      const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      icon.setAttribute('viewBox', '0 0 24 24');
+      icon.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS(icon.namespaceURI, 'path');
+      path.setAttribute('d', 'M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5M14 3h7v7M21 3 10 14');
+      icon.append(path);
+      link.append(icon);
       if (linked) {
         link.href = row.dashboard_url;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
-        link.title = row.name + ' 업무 대시보드 열기';
+        link.title = row.name + ' 업무 대시보드 바로가기';
       } else {
         link.disabled = true;
         link.title = row.name + ' 대시보드 주소 미설정';
@@ -191,7 +199,8 @@
     }));
     $('nv-legend').replaceChildren(...legend().childNodes);
     const rowLimit = window.innerHeight < 800 ? 3 : 4;
-    $('nv-work').replaceChildren(bars(data.work.slice(0, rowLimit)));
+    const workRows = data.work_bars || data.work;
+    $('nv-work').replaceChildren(bars(workRows));
     if (data.site_work_linked || data.sites.length) $('nv-sites').replaceChildren(siteTable());
     else empty($('nv-sites'), '미연계 · 사업장별 집계 대상이 아닙니다.');
     $('nv-groups').replaceChildren(groupTable());
@@ -203,13 +212,16 @@
     else empty($('nv-exceptions'), data.exceptions_linked ? '비정상 진행 항목이 없습니다.' : '아직 연계되지 않은 항목입니다.');
     updateDownload();
 
-    document.querySelector('[data-dialog="work"]').hidden = data.work.length <= rowLimit && data.statuses.length <= 3;
+    document.querySelector('[data-dialog="work"]').hidden = workRows.length <= rowLimit && data.statuses.length <= 3;
     document.querySelector('[data-dialog="sites"]').hidden = !data.site_work_linked && !data.sites.length;
   }
   document.querySelectorAll('[data-dialog]').forEach(button => button.addEventListener('click', () => {
     if (!data) return;
     const type = button.dataset.dialog;
-    if (type === 'work') openDialog('업무별 현황', [legend(), bars(data.work), table(['업무', ...data.statuses.map(s => s.label)], data.work.map(r => [r.name, ...data.statuses.map(s => fmt(r.counts[s.key]))]))]);
+    if (type === 'work') {
+      const workRows = data.work_bars || data.work;
+      openDialog('업무별 현황', [legend(), bars(workRows), table(['업무', ...data.statuses.map(s => s.label)], workRows.map(r => [r.name, ...data.statuses.map(s => fmt(r.counts[s.key]))]))]);
+    }
     if (type === 'sites') openDialog('사업장별 업무 현황', [el('p', '사업장 단위 업무 기준', 'nv-muted'), siteTable(true)]);
     if (type === 'exceptions') openDialog('비정상 진행 현황', [data.exceptions.length ? exceptionTable(data.exceptions) : el('p', data.exceptions_linked ? '비정상 진행 항목이 없습니다.' : '아직 연계되지 않은 항목입니다.', 'nv-empty')]);
   }));
@@ -263,6 +275,7 @@
       selectedWork = work;
       data = result;
       render();
+      if (work) $('nv-work').querySelector('[aria-pressed="true"]')?.scrollIntoView({block: 'nearest'});
       loadTrend();
       $('nv-message').textContent = '';
     } catch (error) {

@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% block title %}AX EHS Navigator{% endblock %}
 {% block content %}
-<link rel="stylesheet" href="{{ url_for('static', filename='css/navigator.css', v='trend-1') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/navigator.css', v='mark-2') }}">
 <main class="navigator" id="navigator" data-api="{{ url_for('navigator.dashboard_data') }}" data-trend="{{ url_for('navigator.trend_data') }}" data-site-order='{{ site_order|tojson }}' aria-busy="true">
   <header class="nv-heading">
     <div><h1>AX EHS Navigator</h1><span>대시보드 · 현재 업무 이행 현황</span><strong id="nv-mark" hidden></strong></div>
@@ -27,5 +27,5 @@
   </section>
 </main>
 <dialog id="nv-dialog" aria-labelledby="nv-dialog-title"><header><h2 id="nv-dialog-title"></h2><button type="button" id="nv-close" class="nv-dialog-close" aria-label="닫기" title="닫기"><span aria-hidden="true">✕</span></button></header><div id="nv-dialog-body"></div></dialog>
-<script src="{{ url_for('static', filename='js/navigator.js', v='trend-2') }}" defer></script>
+<script src="{{ url_for('static', filename='js/navigator.js', v='mark-2') }}" defer></script>
 {% endblock %}

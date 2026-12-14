@@ -9,6 +9,10 @@ body:has(.navigator){background:#f4f8fc;color:#183054}
 #nv-sites{overflow:auto}
 #nv-exceptions{overflow:auto}
 #nv-groups,#nv-work{overflow:auto}
+#nv-work>.nv-bars{flex-shrink:0}
+.nv-unmarked .nv-track{opacity:.35;filter:grayscale(.65)}
+.nv-unmarked .nv-bar-total,.nv-unmarked button.nv-bar-name{color:#677991}
+.nv-unmarked:hover .nv-track,.nv-unmarked:focus-within .nv-track{opacity:.7}
 .navigator .nv-bottom{grid-template-columns:minmax(0,1fr) minmax(0,1.15fr)}
 .navigator .nv-table.nv-totals tbody tr:last-child,#nv-dialog .nv-totals tbody tr:last-child{background:#edf4ff;color:#214e9e;font-weight:700}
 #nv-groups .nv-table{min-width:315px}
@@ -20,10 +24,12 @@ body:has(.navigator){background:#f4f8fc;color:#183054}
 #nv-reset,#nv-unit{padding:4px 9px;border-radius:5px;border:1px solid #ccd9eb;background:white;font:inherit;color:#315899;margin-left:auto}
 #nv-reset:disabled{color:#91a1b4}
 #nv-reset + .nv-link{margin-left:6px}
-.nv-work-label{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.nv-work-label{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.nv-work-label .nv-bar-name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 button.nv-bar-name{font:inherit;font-weight:600;text-align:left;background:none;border:0;padding:3px;color:#224779;cursor:pointer}
 button.nv-bar-name:hover,.nv-bar-name[aria-pressed=true]{color:#164fc3;background:#eaf1ff;border-radius:4px;text-decoration:underline}
-.nv-external{display:inline-block;white-space:nowrap;font-size:11px;line-height:1.5;padding:3px 6px;border:1px solid #b9cff7;border-radius:5px;text-decoration:none;color:#285bb4;background:#f3f7ff}
+.nv-external{display:inline-grid;place-items:center;flex:none;width:26px;height:26px;padding:0;border:1px solid #b9cff7;border-radius:5px;color:#285bb4;background:#f3f7ff}
+.nv-external svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 a.nv-external:hover{background:#e2edff;color:#164fc3}
 .nv-external:disabled{color:#64748b;background:#f8fafc;border-color:#d9e1ec;cursor:not-allowed}
 #nv-series{display:flex;flex-wrap:wrap;gap:6px 13px}

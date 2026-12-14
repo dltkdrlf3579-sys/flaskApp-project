@@ -320,8 +320,6 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows, 
                     raise ValueError('Expected a single contract evaluation partner_id')
                 if partner_ids:
                     roster.setdefault(partner_ids[0], partner_name)
-        if selected and work_id != selected['id']:
-            continue
         if row['_contract'] is not None:
             identity = (work_id, partner_id, row['_contract'])
         else:
@@ -338,6 +336,17 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows, 
         gc, gi = count_value(row['gate_completed']), count_value(row['gate_incomplete'])
         if gc > completed or gi > sum(counts.values()) - completed:
             raise ValueError('Gate counts must be a subset of workload counts')
+        work = groups['work'].setdefault(work_id, new_entry(work_id, work_name))
+        add_counts(work, counts, gc, gi)
+        if site:
+            work['sites'].add(site)
+        work['tiers'].add(text_value(row['tier']))
+        work['scope'] = row['scope']
+        config = works.get(work_id, {})
+        work['category'] = config.get('category') or '미분류'
+        work['dashboard_url'] = config.get('dashboard_url', '')
+        if selected and work_id != selected['id']:
+            continue
         gate['completed'] += gc
         gate['incomplete'] += gi
         for key in keys:
@@ -350,8 +359,7 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows, 
                 'numbers': set(), 'counts': Counter()})
             bucket['numbers'].update(partner_ids)
             bucket['counts'].update(counts)
-        group_keys = [('work', work_id, work_name)]
-        group_keys.extend(('partners', number, partner_name) for number in partner_ids)
+        group_keys = [('partners', number, partner_name) for number in partner_ids]
         site_names = sites if sites is not None else ((site,) if site else ())
         group_keys.extend(('sites', name, name) for name in dict.fromkeys(map(dashboard_site_name, site_names)))
         for group_name, group_key, group_label in group_keys:
@@ -362,11 +370,6 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows, 
             elif site:
                 entry['sites'].add(site)
             entry['tiers'].add(text_value(row['tier']))
-            if group_name == 'work':
-                entry['scope'] = row['scope']
-                config = works.get(work_id, {})
-                entry['category'] = config.get('category') or '미분류'
-                entry['dashboard_url'] = config.get('dashboard_url', '')
             if group_name == 'partners':
                 # Company tasks appear once; site tasks retain their site in details.
                 detail_key = (work_id, site)
@@ -399,7 +402,9 @@ def build_dashboard(settings, level, user_id='', dept_id='', runner=query_rows, 
         'statuses': statuses, 'sample': settings['source'] == 'sample_postgres',
         'queried_at': datetime.now(LOCAL_TIMEZONE).strftime('%Y.%m.%d %H:%M'),
         'summary': {'partners': len(groups['partners']), 'total': sum(total.values()), 'counts': total},
-        'gate': gate, 'work': list(groups['work'].values()),
+        'gate': gate, 'work': [work for work in groups['work'].values()
+                               if not selected or work['id'] == selected['id']],
+        **({'work_bars': list(groups['work'].values())} if selected else {}),
         'sites': sorted(groups['sites'].values(), key=dashboard_site_order),
         'partners': list(groups['partners'].values()), 'exceptions': exceptions,
         'exceptions_linked': exceptions_linked,

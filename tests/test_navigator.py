@@ -532,6 +532,9 @@ class NavigatorHistoryTests(unittest.TestCase):
             visible = navigator.scope_rows(list(metrics.values()), level, 'alice', '')
             point = summarize(visible, risk['id'], True)
             dashboard = navigator.build_dashboard(settings, level, 'alice', '', runner, selected=risk)
+            self.assertEqual([work['id'] for work in dashboard['work']], [risk['id']])
+            self.assertEqual([(work['id'], work['total']) for work in dashboard['work_bars']],
+                             [(contract['id'], expected * 10), (risk['id'], 10)])
             self.assertEqual(point['partners'], expected)
             self.assertEqual(point['counts'], dashboard['summary']['counts'])
             self.assertEqual(dashboard['summary']['partners'], expected)
