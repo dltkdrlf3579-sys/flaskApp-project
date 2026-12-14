@@ -144,7 +144,7 @@
     body.scrollLeft = 0;
   }
   function groupTable() {
-    const groups = new Map(['정책', '평가', '사고예방', '작업안전'].map(name => [name, [0, 0, 0, 0]]));
+    const groups = new Map();
     data.work.forEach(work => {
       if (!groups.has(work.category)) groups.set(work.category, [0, 0, 0, 0]);
       const values = groups.get(work.category);
@@ -158,8 +158,8 @@
       values.forEach((value, index) => { sums[index] += value; });
       return [name, ...values.map(fmt)];
     });
-    rows.push(['소계', ...sums.map(fmt)]);
-    const result = table(['구분', '완료', '진행중', '비정상', '소계'], rows);
+    rows.push(['합계', ...sums.map(fmt)]);
+    const result = table(['파트', '완료', '진행중', '비정상', '합계'], rows);
     result.classList.add('nv-totals');
     return result;
   }
