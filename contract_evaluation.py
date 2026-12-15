@@ -17,11 +17,11 @@ from flask import Blueprint, abort, jsonify, render_template, request, send_file
 from audit_logger import record_menu_view
 from db.rows import row_to_dict
 from db_connection import get_db_connection
-from contract_evaluation_ai.pending_uploads import cleanup_pending_uploads
+from contract_evaluation_ai.pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads
 from contract_evaluation_ai.manual import parse_active_manual_items
-from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path
+from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path, storage_settings
 from contract_evaluation_ai import JobRevisionConflict, queue_contract_evaluation_job
-from permission_helpers import enforce_permission, get_user_permission_level
+from permission_helpers import enforce_permission, get_user_permission_level, is_super_admin
 from upload_utils import sanitize_filename
 
 
@@ -49,12 +49,6 @@ STATUS_LABELS = {
 def _load_upload_settings() -> dict[str, Any]:
     config = load_contract_ai_config()
 
-    upload_folder = config.get("DEFAULT", "upload_folder", fallback="uploads").strip()
-    upload_root = Path(upload_folder or "uploads")
-    if not upload_root.is_absolute():
-        upload_root = PROJECT_ROOT / upload_root
-
-    vm_folder = config.get("CONTRACT_EVALUATION", "vm_upload_folder", fallback="").strip()
     default_max_upload_size_mb = config.getint(
         "SECURITY",
         "max_upload_size_mb",
@@ -66,8 +60,7 @@ def _load_upload_settings() -> dict[str, Any]:
         fallback=default_max_upload_size_mb,
     )
     return {
-        "upload_root": upload_root,
-        "vm_folder": (PROJECT_ROOT / vm_folder).resolve() if vm_folder else None,
+        **storage_settings(config),
         "max_upload_size_mb": max(1, max_upload_size_mb),
         "allowed_extensions": list(ALLOWED_EXTENSIONS),
     }
@@ -291,6 +284,8 @@ def _list_query(where_sql: str) -> str:
         SELECT
             ce.id,
             ce.evaluation_id,
+            ce.edit_revision,
+            ce.created_by,
             ce.evaluation_number,
             ce.contract_name,
             ce.company_name, ce.business_number,
@@ -529,6 +524,8 @@ def contract_evaluation_page():
     return render_template(
         "contract-evaluation.html",
         evaluations=evaluations,
+        delete_all=_can_delete_others(),
+        actor_id=_current_evaluator()["id"],
         total_count=total_count,
         page=page,
         per_page=per_page,
@@ -570,6 +567,8 @@ def _render_evaluation_form(detail, can_edit):
         evaluator=evaluator,
         **({"evaluation": {}, "attachments": [], "job": None} | detail),
         can_edit=can_edit,
+        can_delete=can_edit and bool(detail) and (
+            _owns_evaluation(detail["evaluation"]["created_by"]) or _can_delete_others()),
         grading_choices=grading_choices,
         grading_key=str(uuid4()),
         draft_scope=draft_scope,
@@ -578,6 +577,58 @@ def _render_evaluation_form(detail, can_edit):
         max_upload_size_mb=upload_settings["max_upload_size_mb"],
         allowed_extensions=upload_settings["allowed_extensions"],
     )
+
+
+def _owns_evaluation(created_by):
+    actor = _current_evaluator()["id"]
+    return bool(actor and actor != "SYSTEM" and actor == created_by)
+
+
+def _can_delete_others():
+    from scoped_permission_check import check_delete_permission
+    return (is_super_admin() or get_user_permission_level(CONTRACT_EVALUATION_MENU_CODE, "write") >= 4
+            or check_delete_permission(session.get("user_id"), session.get("deptid"), CONTRACT_EVALUATION_MENU_CODE))
+
+
+@contract_evaluation_bp.delete("/api/contract-evaluations")
+def delete_contract_evaluations():
+    guard = enforce_permission(CONTRACT_EVALUATION_MENU_CODE, "edit", response_type="json")
+    if guard:
+        return guard
+    revisions = request.get_json(silent=True)
+    if (not isinstance(revisions, dict) or not 1 <= len(revisions) <= 100
+            or any(not key or type(value) is not int for key, value in revisions.items())):
+        return jsonify(success=False, message="삭제할 게시글을 선택해 주세요."), 400
+    ids = sorted(revisions)
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """SELECT evaluation_id, edit_revision, created_by FROM contract_evaluations
+               WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)) ORDER BY evaluation_id FOR UPDATE""", (ids,),
+        ).fetchall()
+        if any(not _owns_evaluation(row["created_by"]) for row in rows) and not _can_delete_others():
+            return jsonify(success=False, message="다른 등록자의 게시글을 삭제할 권한이 없습니다."), 403
+        if {row["evaluation_id"]: row["edit_revision"] for row in rows} != revisions:
+            return jsonify(success=False, message="목록이 변경됐습니다. 새로고침 후 다시 확인해 주세요."), 409
+        if conn.execute(
+            """SELECT id FROM contract_evaluation_jobs WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb))
+               AND status IN ('queued','running') LIMIT 1""", (ids,),
+        ).fetchone():
+            return jsonify(success=False, message="채점 대기·진행 중인 게시글이 있습니다. 완료 후 삭제해 주세요."), 409
+        conn.execute("""UPDATE contract_evaluations SET is_deleted=1, status='cleanup_pending',
+                        updated_at=CURRENT_TIMESTAMP WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)) AND is_deleted=0""", (ids,))
+        conn.execute("""UPDATE attachments SET is_deleted=1
+                        WHERE board_type=%s AND item_key IN (SELECT jsonb_array_elements_text(%s::jsonb))""", (ATTACHMENT_BOARD_TYPE, ids))
+        conn.execute("""UPDATE contract_evaluation_notification_outbox SET status='cancelled'
+                        WHERE status IN ('pending','sending') AND job_id IN
+                        (SELECT id FROM contract_evaluation_jobs WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)))""", (ids,))
+    try:
+        pending = cleanup_deleted_evaluations(_load_upload_settings(), ids)
+    except Exception:
+        logging.exception("계약평가 삭제 후 파일 정리 실패")
+        pending = len(ids)
+    message = (f"게시글을 삭제했습니다. {pending}건의 파일 정리는 워커가 재시도합니다."
+               if pending else "게시글과 첨부파일을 삭제했습니다.")
+    return jsonify(success=True, pending=pending, message=message), 202 if pending else 200
 
 
 @contract_evaluation_bp.route("/contract-evaluation/<evaluation_id>")
@@ -945,13 +996,15 @@ def contract_evaluation_create(evaluation_id: str | None = None):
             if key:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (actor["id"] + key,))
                 seen = conn.execute(
-                    """SELECT ce.evaluation_id, r.job_id FROM contract_evaluations ce
+                    """SELECT ce.evaluation_id, ce.is_deleted, r.job_id FROM contract_evaluations ce
                        LEFT JOIN contract_evaluation_run_requests r
                          ON r.evaluation_id = ce.evaluation_id AND r.request_key = %s
                        WHERE ce.created_by = %s AND ce.client_request_key = %s""",
                     (key, actor["id"], key),
                 ).fetchone()
                 if seen:
+                    if seen["is_deleted"]:
+                        return jsonify(success=False, message="이미 삭제된 게시글입니다."), 409
                     return _saved_response(seen["evaluation_id"], 200, seen["job_id"])
         prior_number = current["business_number"] if editing else None
         business_number = request.form.get("business_number", prior_number or "").strip()

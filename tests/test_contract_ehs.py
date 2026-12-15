@@ -353,6 +353,9 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
                                         "upload_ids": [failed.json["upload_id"]],
                                         "files": (BytesIO(originals[0]), "정상.xlsx")})
         assert mixed.status_code == 201
+        mixed_id = mixed.json["evaluation_id"]
+        monkeypatch.setattr(board, "get_user_permission_level", lambda *a: 3)
+        assert client.delete(base, json={mixed_id: 1}).status_code == 409
         read_saved_file = assessment_documents._validate_file_contents
         def unavailable_to_reader(path, extension):
             if extension == "pptx":
@@ -391,7 +394,39 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
             assert not database.execute("SELECT id FROM contract_evaluation_pending_uploads WHERE id=%s",
                                         (pending_id,)).fetchone()
         assert not path.exists()
+        cancelled = stage("cancelled.pdf", b"cancelled")
+        assert client.post(base + "/uploads/discard", data={"upload_ids": cancelled.json["upload_id"]}).status_code == 200
+        assert not list(vm_folder.glob("*cancelled.pdf"))
         assert len(list(vm_folder.glob("*판독시험.pptx"))) == 1
+        detail = client.get(f"/contract-evaluation/{mixed_id}?popup=1")
+        assert 'id="delete-evaluation"' in detail.get_data(as_text=True)
+        with client.session_transaction() as session:
+            session["user_id"] = "other"
+        assert client.delete(base, json={mixed_id: 1}).status_code == 403
+        with client.session_transaction() as session:
+            session["user_id"] = "ehs_test"
+        assert client.delete(base, json={mixed_id: 2}).status_code == 409
+        assert client.delete(base, json={mixed_id: 1, evaluation: 3}).status_code == 409
+        assert original_pptx.exists()
+        with get_db_connection() as database:
+            files = database.execute("SELECT file_path FROM attachments WHERE item_key=%s", (evaluation,)).fetchall()
+            renders = database.execute("""SELECT extracted_text_path FROM contract_evaluation_documents
+                                        WHERE evaluation_id=%s AND extracted_text_path IS NOT NULL""", (evaluation,)).fetchall()
+        assert renders and files
+        path = original_pptx
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", locked)
+            assert client.delete(base, json={mixed_id: 1}).status_code == 202
+        assert original_pptx.exists()
+        assert client.get(f"/contract-evaluation/{mixed_id}").status_code == 404
+        worker.cleanup_deleted_evaluations(upload_settings)
+        assert not original_pptx.exists()
+        assert all((PROJECT_ROOT / row["file_path"]).is_file() for row in files)
+        assert client.delete(base, json={evaluation: 4}).status_code == 200
+        assert client.delete(base, json={evaluation: 4}).status_code == 200
+        assert all(not (PROJECT_ROOT / row["file_path"]).exists() for row in files)
+        assert all(not Path(row["extracted_text_path"]).parent.exists() for row in renders)
+        assert client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={first}").status_code == 404
     finally:
         control.execute(f'DROP SCHEMA "{schema}" CASCADE')
         control.commit()

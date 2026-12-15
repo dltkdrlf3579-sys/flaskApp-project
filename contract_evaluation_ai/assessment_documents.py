@@ -107,6 +107,11 @@ def inspect_saved_attachment(info):
         raise SavedAttachmentUnreadable(f"{name}: {message}") from exc
 
 
+def artifact_key(evaluation_id, attachment_id, name, digest, detected, extraction_settings):
+    identity = [evaluation_id, attachment_id, name, digest, "ehs-content-pages-v3", detected, extraction_settings]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
 def prepare_document(extractor, attachment, evaluation_id, extraction_settings, on_progress):
     path = (PROJECT_ROOT / str(attachment["file_path"])).resolve()
     if not path.is_file():
@@ -122,9 +127,8 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
         detected = "pdf-native"
     if attachment.get("file_sha256") and digest != attachment["file_sha256"]:
         raise ValueError("등록한 원본과 파일 내용이 다릅니다. 원본 복구 또는 파일 교체가 필요합니다.")
-    cache_identity = [evaluation_id, attachment["id"], attachment["file_name"], digest,
-                      "ehs-content-pages-v3", detected, extraction_settings]
-    fingerprint = hashlib.sha256(json.dumps(cache_identity, sort_keys=True).encode()).hexdigest()
+    fingerprint = artifact_key(evaluation_id, attachment["id"], attachment["file_name"],
+                               digest, detected, extraction_settings)
     output = extractor.config.get("CONTRACT_EVALUATION", "render_output_folder", fallback="").strip()
     root = PROJECT_ROOT / output if output else path.parent / "extracted"
     directory = root / fingerprint

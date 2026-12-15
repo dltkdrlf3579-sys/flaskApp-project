@@ -116,9 +116,16 @@
 }
 
 .save-section {
+    position: relative;
     display: flex;
     justify-content: center;
     gap: 10px;
+}
+
+#delete-evaluation { position: absolute; left: 0; align-self: center; }
+@media (max-width: 600px) {
+    #delete-evaluation { position: static; }
+    .save-section { flex-wrap: wrap; }
 }
 
 .save-section .cancel-action {
@@ -271,6 +278,7 @@
         {% if can_edit %}
         <p id="draft-message" role="status" hidden></p>
         <div class="save-section">
+            {% if can_delete %}<button id="delete-evaluation" type="button" class="btn btn-outline-danger">게시글 삭제</button>{% endif %}
             <button id="cancel-button" class="btn-save cancel-action" type="button" {% if evaluation %}hidden{% endif %}>{{ '변경 취소' if evaluation else '작성 취소' }}</button>
             <button id="save-button" class="btn-save" type="submit">{{ '수정완료' if evaluation else '등록 및 채점' }}</button>
         </div>
@@ -329,6 +337,21 @@ function toggleContractEvaluationSection(contentId, button) {
     const draftKey = recordPrefix + {{ (evaluation.edit_revision or 0)|tojson }};
     let requestKey = {{ save_request_key|tojson }};
     let restored = false;
+    {% if can_delete %}
+    {% include 'includes/contract_evaluation_delete.js' %}
+    document.getElementById('delete-evaluation').addEventListener('click', async () => {
+        if (saveButton.disabled) return;
+        saveButton.disabled = true;
+        const deleted = await deleteEvaluations({[{{ evaluation.evaluation_id|tojson }}]: {{ evaluation.edit_revision|tojson }}});
+        saveButton.disabled = false;
+        if (!deleted) return;
+        clearDraft();
+        discardUploads([...selectedFiles, ...replacements.values()].map(item => item.uploadId).filter(Boolean));
+        if (window.opener && !window.opener.closed) window.opener.location.reload();
+        if (isPopup && window.opener) window.close();
+        else location.replace({{ url_for('contract_evaluation.contract_evaluation_page')|tojson }});
+    });
+    {% endif %}
 
     function metadata(item) {
         return {name:item.file.name, size:item.file.size, uploadId:item.uploadId || null, description:item.description};

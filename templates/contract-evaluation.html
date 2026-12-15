@@ -308,7 +308,7 @@
         total_count,
         show_excel=True,
         show_register=True,
-        show_delete=False,
+        show_delete=True,
         register_callback='openContractEvaluationRegister()',
         can_write=can_write
     ) }}
@@ -333,7 +333,9 @@
                 {% for item in evaluations %}
                 <tr>
                     <td class="checkbox-column">
-                        <input type="checkbox" class="row-checkbox" value="{{ item.id }}">
+                        <input type="checkbox" class="row-checkbox" value="{{ item.id }}"
+                               data-evaluation="{{ item.evaluation_id }}" data-revision="{{ item.edit_revision }}"
+                               {% if not can_write or not (delete_all or (actor_id and actor_id != 'SYSTEM' and item.created_by == actor_id)) %}disabled{% endif %}>
                     </td>
                     <td>{{ total_count - ((page - 1) * per_page) - loop.index0 }}</td>
                     <td class="contract-name-cell">
@@ -400,10 +402,20 @@ endDate.addEventListener('input', updateDateLimits);
 updateDateLimits();
 
 document.getElementById('select-all').addEventListener('change', event => {
-    document.querySelectorAll('.row-checkbox').forEach(checkbox => {
+    document.querySelectorAll('.row-checkbox:enabled').forEach(checkbox => {
         checkbox.checked = event.target.checked;
     });
 });
+
+{% if can_write %}
+{% include 'includes/contract_evaluation_delete.js' %}
+async function deleteSelectedWithPassword() {
+    const rows = Array.from(document.querySelectorAll('.row-checkbox:enabled:checked'));
+    if (!rows.length) return alert('삭제할 게시글을 선택해 주세요.');
+    const revisions = Object.fromEntries(rows.map(row => [row.dataset.evaluation, Number(row.dataset.revision)]));
+    if (await deleteEvaluations(revisions)) location.reload();
+}
+{% endif %}
 
 function openContractEvaluationRegister() {
     const width = 1400;

@@ -1,7 +1,90 @@
-"""Remove only temporary files whose database rows are still pending."""
+"""Clean up staged uploads and files owned by deleted contract evaluations."""
 import logging
+import re
+import shutil
 
-from .settings import PROJECT_ROOT
+from db_connection import get_db_connection
+from .assessment_documents import artifact_key, stream_sha256
+from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
+
+
+def _remove_evaluation_files(conn, evaluation_id, settings):
+    root = (settings["upload_root"] / "contract_evaluation").resolve()
+    allowed = {root / "objects", root / evaluation_id}
+    if settings.get("vm_folder"):
+        allowed.add(settings["vm_folder"])
+    rows = conn.execute(
+        """SELECT a.id, a.file_path, a.file_name, a.file_sha256, d.extracted_text_path,
+                  s.settings->'runtime'->'CONTRACT_TEXT_EXTRACTOR' AS options,
+                  EXISTS (SELECT 1 FROM attachments other WHERE other.file_path=a.file_path
+                          AND (other.board_type, other.item_key) IS DISTINCT FROM (a.board_type, a.item_key))
+                    AS shared
+           FROM attachments a
+           LEFT JOIN contract_evaluation_documents d ON d.attachment_id=a.id AND d.evaluation_id=a.item_key
+           LEFT JOIN contract_evaluation_run_settings s ON s.job_id=d.job_id
+           WHERE a.board_type='contract_evaluation' AND a.item_key=%s""", (evaluation_id,),
+    ).fetchall()
+    originals = set()
+    folders = set()
+    for row in rows:
+        source = PROJECT_ROOT / row["file_path"]
+        if (source.parent.resolve() not in allowed or source.is_symlink()
+                or not re.fullmatch(r"[a-f0-9]{32}(?:_.+)?[.][a-zA-Z0-9]+", source.name)
+                or source.suffix.lower()[1:] not in ALLOWED_EXTENSIONS):
+            raise ValueError("첨부 저장 경로 확인 필요")
+        if not row["shared"]:
+            originals.add(source)
+        roots = {source.parent.resolve() / "extracted"}
+        if settings.get("render_folder"):
+            roots.add(settings["render_folder"])
+        if row["extracted_text_path"]:
+            folder = (PROJECT_ROOT / row["extracted_text_path"]).parent
+            if folder.parent.resolve() not in roots or not re.fullmatch("[a-f0-9]{64}", folder.name):
+                raise ValueError("판독 폴더 경로 확인 필요")
+            folders.add(folder)
+        elif row["options"] is not None and source.is_file():
+            # A failed native open can leave an empty manifest without a stored path.
+            digest = row["file_sha256"]
+            if not digest:
+                with source.open("rb") as stream:
+                    digest = stream_sha256(stream)
+            for kind in (*ALLOWED_EXTENSIONS, "pdf-native", "xlsx-native"):
+                key = artifact_key(evaluation_id, row["id"], row["file_name"], digest, kind, row["options"])
+                folders.update(base / key for base in roots if base.resolve() == base)
+    for folder in folders:
+        if folder.is_symlink() or folder.resolve().parent != folder.parent.resolve():
+            raise ValueError("판독 폴더 연결 경로 확인 필요")
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            if folder.exists():
+                raise
+    for source in originals:
+        source.unlink(missing_ok=True)
+
+
+def cleanup_deleted_evaluations(settings, ids=None):
+    # Commit the deletion request first. Locked files can then be retried even after restart.
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """SELECT evaluation_id FROM contract_evaluations
+               WHERE is_deleted=1 AND status='cleanup_pending'
+                 AND (%s::jsonb IS NULL OR evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)))
+               ORDER BY evaluation_id FOR UPDATE SKIP LOCKED""", (ids, ids),
+        ).fetchall()
+        for row in rows:
+            key = row["evaluation_id"]
+            try:
+                _remove_evaluation_files(conn, key, settings)
+            except (OSError, ValueError):
+                logging.exception("계약평가 파일 삭제 재시도 예정 (%s)", key)
+                continue
+            conn.execute("UPDATE contract_evaluations SET status='deleted' WHERE evaluation_id=%s", (key,))
+        if ids:
+            return conn.execute(
+                """SELECT count(*) AS n FROM contract_evaluations
+                   WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)) AND status='cleanup_pending'""", (ids,),
+            ).fetchone()["n"]
 
 
 def cleanup_pending_uploads(conn, *, ids=None, owner=None):
@@ -12,7 +95,7 @@ def cleanup_pending_uploads(conn, *, ids=None, owner=None):
     else:
         if not ids or not owner:
             return
-        condition = "p.id = ANY(%s::uuid[]) AND p.owner_id = %s"
+        condition = "p.id IN (SELECT jsonb_array_elements_text(%s::jsonb)::uuid) AND p.owner_id = %s"
         params = (list(ids), owner)
         lock = "FOR UPDATE OF p"
     rows = conn.execute(

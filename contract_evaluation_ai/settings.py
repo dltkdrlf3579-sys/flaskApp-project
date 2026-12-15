@@ -14,6 +14,17 @@ def load_contract_ai_config() -> configparser.ConfigParser:
     return config
 
 
+def storage_settings(config):
+    upload = config.get("DEFAULT", "upload_folder", fallback="uploads").strip() or "uploads"
+    vm = config.get("CONTRACT_EVALUATION", "vm_upload_folder", fallback="").strip()
+    render = config.get("CONTRACT_EVALUATION", "render_output_folder", fallback="").strip()
+    return {
+        "upload_root": PROJECT_ROOT / upload,
+        "vm_folder": (PROJECT_ROOT / vm).resolve() if vm else None,
+        "render_folder": (PROJECT_ROOT / render).resolve() if render else None,
+    }
+
+
 def project_path(config: configparser.ConfigParser, option: str, fallback: str) -> Path:
     raw_path = config.get(
         "CONTRACT_EVALUATION_AI",
