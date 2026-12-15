@@ -399,7 +399,8 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         assert not list(vm_folder.glob("*cancelled.pdf"))
         assert len(list(vm_folder.glob("*판독시험.pptx"))) == 1
         detail = client.get(f"/contract-evaluation/{mixed_id}?popup=1")
-        assert 'id="delete-evaluation"' in detail.get_data(as_text=True)
+        assert detail.status_code == 200
+        assert 'id="delete-evaluation"' not in detail.get_data(as_text=True)
         with client.session_transaction() as session:
             session["user_id"] = "other"
         assert client.delete(base, json={mixed_id: 1}).status_code == 403

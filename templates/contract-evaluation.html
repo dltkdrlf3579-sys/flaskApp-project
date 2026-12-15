@@ -401,16 +401,31 @@ startDate.addEventListener('input', updateDateLimits);
 endDate.addEventListener('input', updateDateLimits);
 updateDateLimits();
 
-document.getElementById('select-all').addEventListener('change', event => {
-    document.querySelectorAll('.row-checkbox:enabled').forEach(checkbox => {
-        checkbox.checked = event.target.checked;
-    });
+const selectAll = document.getElementById('select-all');
+const selectableRows = Array.from(document.querySelectorAll('.row-checkbox:enabled'));
+const deleteButton = document.querySelector('.table-section .btn-delete');
+function updateDeleteButton() {
+    const count = selectableRows.filter(row => row.checked).length;
+    selectAll.disabled = selectableRows.length === 0;
+    selectAll.checked = count > 0 && count === selectableRows.length;
+    selectAll.indeterminate = count > 0 && count < selectableRows.length;
+    if (!deleteButton) return;
+    const label = deleteButton.dataset.defaultLabel;
+    deleteButton.style.display = count ? 'inline-block' : 'none';
+    deleteButton.textContent = count ? `${label} (${count}건)` : label;
+}
+selectAll.addEventListener('change', () => {
+    selectableRows.forEach(row => { row.checked = selectAll.checked; });
+    updateDeleteButton();
 });
+selectableRows.forEach(row => row.addEventListener('change', updateDeleteButton));
+window.addEventListener('pageshow', updateDeleteButton);
+updateDeleteButton();
 
 {% if can_write %}
 {% include 'includes/contract_evaluation_delete.js' %}
 async function deleteSelectedWithPassword() {
-    const rows = Array.from(document.querySelectorAll('.row-checkbox:enabled:checked'));
+    const rows = selectableRows.filter(row => row.checked);
     if (!rows.length) return alert('삭제할 게시글을 선택해 주세요.');
     const revisions = Object.fromEntries(rows.map(row => [row.dataset.evaluation, Number(row.dataset.revision)]));
     if (await deleteEvaluations(revisions)) location.reload();

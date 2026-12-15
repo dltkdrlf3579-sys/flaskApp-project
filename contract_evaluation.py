@@ -567,8 +567,6 @@ def _render_evaluation_form(detail, can_edit):
         evaluator=evaluator,
         **({"evaluation": {}, "attachments": [], "job": None} | detail),
         can_edit=can_edit,
-        can_delete=can_edit and bool(detail) and (
-            _owns_evaluation(detail["evaluation"]["created_by"]) or _can_delete_others()),
         grading_choices=grading_choices,
         grading_key=str(uuid4()),
         draft_scope=draft_scope,
