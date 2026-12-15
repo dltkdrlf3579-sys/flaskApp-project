@@ -284,6 +284,21 @@
     }
     root.setAttribute('aria-busy', 'false');
   }
+  function trendAxis(unit) {
+    const groups = [];
+    const labels = points.map(({date}, index) => {
+      const [year, month, day] = date.split('-');
+      if (unit === 'year') return year;
+      const byMonth = unit === 'day' || unit === 'week';
+      const title = byMonth ? `${year}년 ${Number(month)}월` : `${year}년`;
+      const last = groups[groups.length - 1];
+      if (last && last.title === title) last.end = index;
+      else groups.push({title, short: byMonth ? year.slice(2) + '.' + month : year, start: index, end: index});
+      if (byMonth) return day;
+      return unit === 'month' ? Number(month) + '월' : 'Q' + Math.ceil(Number(month) / 3);
+    });
+    return {labels, groups};
+  }
   function drawTrend() {
     const chart = $('nv-chart');
     if (!points.length || !chart.clientWidth) return;
@@ -303,23 +318,40 @@
     const steps = Math.min(4, maximum);
     const ceiling = Math.ceil(maximum / steps) * steps;
     const digitsWidth = fmt(ceiling).length * 8;
-    const left = 18 + digitsWidth;
-    const right = Math.max(41, digitsWidth / 2 + 6);
-    const minSpan = focused ? (points.length - 1) * (digitsWidth + 8) : 0;
-    const width = Math.max(chart.clientWidth, left + minSpan + right);
+    const left = 18 + Math.max(24, digitsWidth);
+    const unit = $('nv-unit').value;
+    const {labels, groups} = trendAxis(unit);
+    const minStep = {day: 24, week: 24, month: 28, quarter: 24, year: 36}[unit];
+    const groupIndex = group => (group.start + group.end) / 2;
+    const gap = groups.slice(1).reduce((smallest, group, index) =>
+      Math.min(smallest, groupIndex(group) - groupIndex(groups[index])), Infinity);
+    const step = Math.max((chart.clientWidth - left - 20) / 30, minStep, focused ? digitsWidth + 8 : 0, 38 / gap);
+    const position = index => left + (index + 0.5) * step;
+    const compact = gap * step < (unit === 'day' || unit === 'week' ? 78 : 48);
+    const lastGroup = groups[groups.length - 1];
+    const groupEdge = lastGroup && !compact ? position(groupIndex(lastGroup)) + 38 : 0;
+    const width = Math.max(chart.clientWidth, left + points.length * step + 20, groupEdge);
     plot.style.width = width + 'px';
     chart.replaceChildren(plot);
     chart.scrollLeft = width - chart.clientWidth;
     const height = chart.clientHeight;
     plot.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    const span = width - left - right;
-    const position = index => left + span * (points.length === 1 ? 0.5 : index / (points.length - 1));
-    const vertical = number => height - 27 - number / ceiling * (height - (focused ? 52 : 40));
+    const baseline = height - (groups.length ? 44 : 26);
+    const vertical = number => baseline - number / ceiling * (baseline - (focused ? 25 : 13));
     for (let index = 0; index <= steps; index++) {
       const number = index * ceiling / steps;
       const ordinate = vertical(number);
       shape('line', {x1: left, x2: width - 20, y1: ordinate, y2: ordinate, stroke: '#e3ebf6'});
       shape('text', {x: left - 8, y: ordinate + 4, 'text-anchor': 'end'}, fmt(number));
+    }
+    for (const group of groups) {
+      const boundary = position(group.start) - step / 2;
+      if (group.start) {
+        shape('line', {x1: boundary, x2: boundary, y1: 10, y2: baseline + 20,
+          stroke: '#cbd8eb', 'stroke-dasharray': '3 3'});
+      }
+      shape('text', {x: position(groupIndex(group)), y: height - 6, 'text-anchor': 'middle', 'font-weight': 600},
+        compact ? group.short : group.title);
     }
     for (const [key, , color] of lines) {
       const coords = points.map((point, index) => [position(index), vertical(value(point, key))]);
@@ -332,19 +364,13 @@
         }
       });
     }
-    let previous = -100;
-    const last = position(points.length - 1);
     const tooltip = el('div', '', 'nv-tooltip');
     tooltip.hidden = true;
     points.forEach((point, index) => {
       const center = position(index);
-      if (center === last || (center - previous > 77 && last - center > 77)) {
-        shape('text', {x: center, y: height - 6, 'text-anchor': 'middle'}, point.date.slice(2).replaceAll('-', '.'));
-        previous = center;
-      }
-      const start = index ? (position(index - 1) + center) / 2 : 0;
-      const end = index === points.length - 1 ? width : (center + position(index + 1)) / 2;
-      const hot = shape('rect', {x: start, width: end - start, height, fill: 'transparent', tabindex: 0});
+      shape('text', {x: center, y: baseline + 17, 'text-anchor': 'middle'}, labels[index]);
+      const hot = shape('rect', {x: center - step / 2, width: step, height: baseline + 20,
+        fill: 'transparent', tabindex: 0});
       const label = [point.date, ...lines.map(([key, name]) =>
         name + '  ' + fmt(value(point, key)) + (key === 'partners' ? '개사' : '건'))].join('\n');
       hot.setAttribute('aria-label', label);
