@@ -6,12 +6,16 @@ import time
 from urllib.parse import quote
 from uuid import uuid4
 
-from db_connection import get_db_connection
-
+from .database import CONNECT_WINDOW, get_db_connection
 from .settings import load_contract_ai_config
 
 
+POLL_SECONDS = 30
+
+
 def notification_loop(worker_mode="embedded"):
+    last_error = None
+    next_log = 0
     while True:
         try:
             config = load_contract_ai_config()
@@ -20,11 +24,18 @@ def notification_loop(worker_mode="embedded"):
             if not all(config.getboolean("CONTRACT_EVALUATION_AI", key, fallback=False)
                        for key in ("enabled", "worker_enabled")):
                 return
-            if deliver_next_notification(config):
+            delivered = deliver_next_notification(config)
+            last_error = None
+            if delivered:
                 continue
-        except Exception:
-            logging.exception("계약평가 완료 알림 대기열 처리 실패")
-        time.sleep(5)
+        except Exception as exc:
+            now = time.monotonic()
+            signature = (type(exc), str(exc))
+            if signature != last_error or now >= next_log:
+                logging.exception("계약평가 완료 알림 대기열 처리 실패 · %s초 후 다시 확인합니다.", POLL_SECONDS)
+                last_error = signature
+                next_log = now + 300
+        time.sleep(POLL_SECONDS)
 
 
 def deliver_next_notification(config):
@@ -33,7 +44,9 @@ def deliver_next_notification(config):
         return False
 
     token = uuid4().hex
-    timeout = max(60, config.getint("NOTIFICATION", "chatbot_timeout", fallback=5) * 2)
+    # Keep the claim while recording the webhook response, including a DB reconnect.
+    chatbot_timeout = config.getint("NOTIFICATION", "chatbot_timeout", fallback=5)
+    timeout = max(60, chatbot_timeout * 2) + CONNECT_WINDOW
     with get_db_connection() as conn:
         conn.execute(
             """UPDATE contract_evaluation_notification_outbox

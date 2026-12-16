@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 from db.rows import row_to_dict
-from db_connection import get_db_connection
+from .database import get_db_connection
 
 from .pipeline import run_contract_evaluation_job
 from .pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads, cleanup_removed_attachments

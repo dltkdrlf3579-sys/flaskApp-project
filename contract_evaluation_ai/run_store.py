@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from db.rows import row_to_dict
-from db_connection import get_db_connection
+from .database import get_db_connection
 from .manual import parse_active_manual_items
 
 from .settings import ALLOWED_EXTENSIONS, project_path

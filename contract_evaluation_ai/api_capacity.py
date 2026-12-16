@@ -7,7 +7,7 @@ import logging
 import threading
 from urllib.parse import urlsplit
 
-from db_connection import get_db_connection
+from .database import get_db_connection
 
 from .settings import positive_int
 from .run_store import check_active_request

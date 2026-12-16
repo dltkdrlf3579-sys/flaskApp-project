@@ -4,7 +4,7 @@ import re
 import shutil
 from itertools import groupby
 
-from db_connection import get_db_connection
+from .database import get_db_connection
 from .assessment_documents import artifact_key, stream_sha256
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
 

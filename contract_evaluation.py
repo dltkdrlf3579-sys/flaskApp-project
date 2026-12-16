@@ -16,7 +16,7 @@ from flask import Blueprint, abort, jsonify, render_template, request, send_file
 
 from audit_logger import record_menu_view
 from db.rows import row_to_dict
-from db_connection import get_db_connection
+from contract_evaluation_ai.database import get_db_connection
 from contract_evaluation_ai.pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads, cleanup_removed_attachments
 from contract_evaluation_ai.manual import parse_active_manual_items
 from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path, storage_settings
