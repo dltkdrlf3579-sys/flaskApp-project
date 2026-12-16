@@ -306,8 +306,8 @@ def _row_to_dict(row: Any) -> Dict[str, Any]:
 def _append_site_filter(where: List[str], params: List[Any], site: Dict[str, Optional[str]]) -> None:
     site_filter = site.get("site_filter")
     if site_filter:
-        where.append("site_name ILIKE %s")
-        params.append(f"%{site_filter}%")
+        where.append("site_name = %s")
+        params.append(site_filter)
 
 
 def _append_selected_site_filter(
@@ -317,8 +317,8 @@ def _append_selected_site_filter(
 ) -> None:
     site_filter = (site.get("site_filter") or site.get("label") or "").strip()
     if site_filter:
-        where.append("site_name ILIKE %s")
-        params.append(f"%{site_filter}%")
+        where.append("site_name = %s")
+        params.append(site_filter)
 
 
 def _append_in_filter(
@@ -342,8 +342,8 @@ def _append_person_filters(where: List[str], params: List[Any], filters: Dict[st
         where.append("company_name ILIKE %s")
         params.append(f"%{company_name}%")
     if employee_name:
-        where.append("employee_name ILIKE %s")
-        params.append(f"%{employee_name}%")
+        where.append("employee_name = %s")
+        params.append(employee_name)
 
 
 def _append_location_filters(where: List[str], params: List[Any], filters: Dict[str, Any]) -> None:
