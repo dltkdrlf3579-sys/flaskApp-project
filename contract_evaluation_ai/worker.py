@@ -9,7 +9,7 @@ from db.rows import row_to_dict
 from db_connection import get_db_connection
 
 from .pipeline import run_contract_evaluation_job
-from .pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads
+from .pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads, cleanup_removed_attachments
 from .run_notifications import notification_loop
 from .run_store import RunOwnershipLost, create_run, finish_run, run_claim
 from .settings import load_contract_ai_config, positive_int, storage_settings
@@ -69,6 +69,7 @@ def _worker_loop(worker_mode="embedded"):
                     with get_db_connection() as conn:
                         cleanup_pending_uploads(conn)
                     cleanup_deleted_evaluations(storage_settings(config))
+                    cleanup_removed_attachments(storage_settings(config))
                 except Exception:
                     logging.exception("계약평가 임시 첨부 정리 실패")
             job = _claim_next_job()
@@ -152,6 +153,7 @@ def _execute_claim(job):
                 finish_run(job_id, evaluation_id, "failed", error=str(exc))
     finally:
         stop.set()
+    cleanup_removed_attachments(storage_settings(load_contract_ai_config()), evaluation_id)
 
 
 def _renew_claim(job_id, claim_id, stop):

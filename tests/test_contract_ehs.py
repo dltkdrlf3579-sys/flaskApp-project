@@ -149,7 +149,7 @@ def _workbook(marker):
 
 
 @pytest.mark.skipif(os.environ.get("EHS_TEST_POSTGRES") != "1", reason="explicit local PostgreSQL test")
-def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
+def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
     schema = "ehs_test_" + uuid4().hex
     control = get_db_connection()
     control.execute(f'CREATE SCHEMA "{schema}"')
@@ -180,6 +180,7 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
             upload_settings = dict(board._load_upload_settings(), upload_root=tmp_path / "common")
         assert upload_settings["vm_folder"] == vm_folder
         monkeypatch.setattr(board, "_load_upload_settings", lambda: upload_settings)
+        monkeypatch.setattr(worker, "storage_settings", lambda config: upload_settings)
         monkeypatch.setattr(worker, "start_contract_evaluation_worker", lambda: False)
         config = worker.load_contract_ai_config()
         for section in ("CONTRACT_TEXT_EXTRACTOR", "CONTRACT_LLM"):
@@ -246,14 +247,34 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         assert before["job"]["company_name"] == "동명업체"
         assert before["job"]["business_number"] == "012-34-56789"
         old_ids = [r["id"] for r in before["inputs"]][-2:]
+        with get_db_connection() as database:
+            old_files = [PROJECT_ROOT / r["file_path"] for r in database.execute(
+                "SELECT file_path FROM attachments WHERE id IN (%s,%s)", tuple(old_ids)).fetchall()]
+        assert len(old_files) == 2
         replacements = [stage(f"보완{i}.xlsx", _workbook(f"설치 완료 {i}")) for i in range(2)]
         edit = {"title": "보완", "edit_revision": 1, "business_number": "222-22-22222", "remove_attachment_ids": old_ids,
                 "upload_ids": [r.json["upload_id"] for r in replacements]}
         assert client.post(endpoint + "/edit", data=dict(edit, regrade="1")).status_code == 409
+        assert all(p.is_file() for p in old_files)
         assert client.post(endpoint + "/edit", data=edit).status_code == 200
+        assert all(p.is_file() for p in old_files)  # queued job still needs its snapshot
+        assert client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={first}").status_code == 404
         assert client.post(endpoint + "/edit", data=edit).status_code == 409
-        worker._execute_claim(worker._claim_next_job())
+        from pathlib import Path
+        real_unlink = Path.unlink
+        def locked(file, **kw):
+            if file == path:
+                raise PermissionError()
+            return real_unlink(file, **kw)
+        path = old_files[0]
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", locked)
+            worker._execute_claim(worker._claim_next_job())
+        assert path.exists() and not old_files[1].exists()
+        worker.cleanup_removed_attachments(upload_settings)
         one = state(first)
+        assert all(not p.exists() for p in old_files)
+        assert len(list(vm_folder.glob("*.xlsx"))) == 30
         assert client.post(base, data=create).json["job_id"] == first
         assert one["job"]["status"] == "review_required", one["job"]
         first_risk = next(row for row in one["item_results"] if row["item_id"] == "EHS-09")
@@ -287,9 +308,7 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         cited = next(row["evidence"] for row in two["item_results"] if row["item_id"] == "EHS-09")
         assert any("설치 완료 1" in e["evidence_summary"] for e in cited)
         assert not any("설치 예정 29" in e["evidence_summary"] for e in cited)
-        first_file = client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={first}")
-        assert first_file.data == originals[-1]
-        first_file.close()
+        assert client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={first}").status_code == 404
         assert client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={second}").status_code == 404
         html = client.get(f"/contract-evaluation/{evaluation}?job_id={first}&popup=1")
         page = html.get_data(as_text=True)
@@ -307,8 +326,16 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         manual_path.write_text(manual + "\n" + extra, encoding="utf-8")
         config.set("CONTRACT_EVALUATION_AI", "manual_path", str(manual_path))
         monkeypatch.setattr(board, "load_contract_ai_config", lambda: config)
+        with get_db_connection() as database:
+            removed = database.execute("""SELECT a.file_path, d.extracted_text_path FROM attachments a
+                JOIN contract_evaluation_documents d ON d.attachment_id=a.id
+                WHERE d.job_id=%s AND a.id=%s""", (second, two["inputs"][-1]["id"])).fetchone()
+        removed_file = PROJECT_ROOT / removed["file_path"]
+        removed_render = (PROJECT_ROOT / removed["extracted_text_path"]).parent
+        assert removed_file.is_file() and removed_render.is_dir()
         assert client.post(endpoint + "/edit", data={"title":"변경", "business_number":"012-34-56789",
                             "edit_revision":3, "remove_attachment_ids":[two["inputs"][-1]["id"]]}).status_code == 200
+        assert not removed_file.exists() and not removed_render.exists()
         partial = {"request_key":str(uuid4()), "expected_revision":3, "item_ids":["TEST-02"]}
         for invalid in ([], ["MISSING"], ["TEST-02", "TEST-02"], "TEST-02", ["EHS-25"], ["EHS-09", "EHS-12"]):
             assert client.post(endpoint + "/ai-jobs", json=dict(partial, item_ids=invalid)).status_code == 400
@@ -379,12 +406,6 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
                 (pending_id,)).fetchone()
         path = PROJECT_ROOT / pending["file_path"]
         with get_db_connection() as database, monkeypatch.context() as patch:
-            from pathlib import Path
-            real_unlink = Path.unlink
-            def locked(file, **kw):
-                if file == path:
-                    raise PermissionError()
-                return real_unlink(file, **kw)
             patch.setattr(Path, "unlink", locked)
             worker.cleanup_pending_uploads(database)
             assert database.execute("SELECT id FROM contract_evaluation_pending_uploads WHERE id=%s",
@@ -410,7 +431,8 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         assert client.delete(base, json={mixed_id: 1, evaluation: 3}).status_code == 409
         assert original_pptx.exists()
         with get_db_connection() as database:
-            files = database.execute("SELECT file_path FROM attachments WHERE item_key=%s", (evaluation,)).fetchall()
+            files = database.execute("SELECT file_path FROM attachments WHERE item_key=%s AND is_deleted=0", (evaluation,)).fetchall()
+            assert len(files) == 29
             renders = database.execute("""SELECT extracted_text_path FROM contract_evaluation_documents
                                         WHERE evaluation_id=%s AND extracted_text_path IS NOT NULL""", (evaluation,)).fetchall()
         assert renders and files
@@ -428,6 +450,9 @@ def test_upload_run_replace_and_open_both_attempts(tmp_path, monkeypatch):
         assert all(not (PROJECT_ROOT / row["file_path"]).exists() for row in files)
         assert all(not Path(row["extracted_text_path"]).parent.exists() for row in renders)
         assert client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={first}").status_code == 404
+        recreated = client.post(base, data={"title":"재등록", "business_number":"012-34-56789",
+                                "files": (BytesIO(originals[0]), "첨부00.xlsx")})
+        assert recreated.status_code == 201 and recreated.json["evaluation_id"] not in (evaluation, mixed_id)
     finally:
         control.execute(f'DROP SCHEMA "{schema}" CASCADE')
         control.commit()

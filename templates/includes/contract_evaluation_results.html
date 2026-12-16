@@ -61,7 +61,8 @@
                     <strong>{{ ev.condition or ev.work or '' }}</strong>
                     {{ [ev.work, ev.risk, ev.measure, ev.status]|select|join(' · ') }} {{ ev.evidence_summary or ev.summary or '' }}
                     {% for source in evidence_inputs.get(source_job, []) if source.id|string == ev.file_id|string %}
-                        {% if ev.unit_key %}<a target="_blank" rel="noopener" href="{{ url_for('contract_evaluation.contract_evaluation_unit', evaluation_id=evaluation.evaluation_id, job_id=source_job, attachment_id=source.id, unit_key=ev.unit_key) }}">{{ source.file_name }} {{ ev.location or '' }}</a>
+                        {% if not source.download_url %}<small>{{ source.file_name }} {{ ev.location or '' }} (삭제된 첨부)</small>
+                        {% elif ev.unit_key %}<a target="_blank" rel="noopener" href="{{ url_for('contract_evaluation.contract_evaluation_unit', evaluation_id=evaluation.evaluation_id, job_id=source_job, attachment_id=source.id, unit_key=ev.unit_key) }}">{{ source.file_name }} {{ ev.location or '' }}</a>
                         {% else %}<a href="{{ source.download_url }}">{{ source.file_name }} {{ ev.location or '' }}</a>{% endif %}
                     {% endfor %}
                 {% else %}{{ ev }}{% endif %}</li>{% endfor %}

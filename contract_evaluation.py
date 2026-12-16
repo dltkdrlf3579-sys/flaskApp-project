@@ -17,7 +17,7 @@ from flask import Blueprint, abort, jsonify, render_template, request, send_file
 from audit_logger import record_menu_view
 from db.rows import row_to_dict
 from db_connection import get_db_connection
-from contract_evaluation_ai.pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads
+from contract_evaluation_ai.pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads, cleanup_removed_attachments
 from contract_evaluation_ai.manual import parse_active_manual_items
 from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path, storage_settings
 from contract_evaluation_ai import JobRevisionConflict, queue_contract_evaluation_job
@@ -454,6 +454,11 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
         source["download_url"] = url_for("contract_evaluation.contract_evaluation_attachment_download",
                                          evaluation_id=evaluation_id, attachment_id=source["id"], job_id=source["job_id"])
         evidence_inputs.setdefault(source["job_id"], []).append(source)
+    current_ids = {a["id"] for a in attachments}
+    for sources in evidence_inputs.values():
+        for source in sources:
+            if source["id"] not in current_ids:
+                source["download_url"] = None
     if job:
         job_status = str(job.get("stage") or job.get("status") or "queued")
         job["status_label"] = STATUS_LABELS.get(job_status, job_status)
@@ -759,7 +764,7 @@ def contract_evaluation_attachment_download(evaluation_id: str, attachment_id: i
             SELECT a.file_name, a.file_path, a.mime_type, a.file_sha256
             FROM attachments a JOIN contract_evaluations ce ON ce.evaluation_id = a.item_key
             WHERE a.id = %s AND a.board_type = %s AND a.item_key = %s AND ce.is_deleted = 0
-            AND ((%s::bigint IS NULL AND COALESCE(a.is_deleted, 0) = 0)
+            AND COALESCE(a.is_deleted, 0) = 0 AND (%s::bigint IS NULL
               OR EXISTS (SELECT 1 FROM contract_evaluation_jobs j
                          WHERE j.id = %s AND j.evaluation_id = a.item_key AND (
                            EXISTS (SELECT 1 FROM contract_evaluation_job_inputs i
@@ -802,6 +807,7 @@ def contract_evaluation_unit(evaluation_id: str, job_id: int, attachment_id: int
                FROM contract_evaluation_documents d JOIN contract_evaluation_jobs j ON j.id = d.job_id
                JOIN contract_evaluations e ON e.evaluation_id = j.evaluation_id
                JOIN contract_evaluation_job_inputs i ON i.job_id = j.id AND i.attachment_id = d.attachment_id
+               JOIN attachments a ON a.id = i.attachment_id AND COALESCE(a.is_deleted,0)=0
                WHERE e.is_deleted = 0 AND e.evaluation_id = %s AND j.id = %s AND d.attachment_id = %s""",
             (evaluation_id, job_id, attachment_id),
         ).fetchone()
@@ -1048,7 +1054,8 @@ def contract_evaluation_create(evaluation_id: str | None = None):
                     (evaluation_id, actor["id"], key),
                 )
             for old_id in removed_ids:
-                conn.execute("UPDATE attachments SET is_deleted = 1 WHERE id = %s", (old_id,))
+                # Persist the cleanup request with the edit; only unlink after commit.
+                conn.execute("UPDATE attachments SET is_deleted = 2 WHERE id = %s", (old_id,))
         else:
             record_id, evaluation_id = _next_evaluation_identity(conn)
             conn.execute(
@@ -1087,6 +1094,8 @@ def contract_evaluation_create(evaluation_id: str | None = None):
         return jsonify(success=False, message="계약평가 저장 중 오류가 발생했습니다."), 500
     finally:
         conn.close()
+    if editing and removed_ids:
+        cleanup_removed_attachments(settings, evaluation_id)
     return _saved_response(evaluation_id, 200 if editing else 201, job_id)
 
 

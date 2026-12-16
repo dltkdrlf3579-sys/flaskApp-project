@@ -8,7 +8,7 @@ from .assessment_documents import artifact_key, stream_sha256
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
 
 
-def _remove_evaluation_files(conn, evaluation_id, settings):
+def _remove_evaluation_files(conn, evaluation_id, settings, attachment_id=None):
     root = (settings["upload_root"] / "contract_evaluation").resolve()
     allowed = {root / "objects", root / evaluation_id}
     if settings.get("vm_folder"):
@@ -17,12 +17,15 @@ def _remove_evaluation_files(conn, evaluation_id, settings):
         """SELECT a.id, a.file_path, a.file_name, a.file_sha256, d.extracted_text_path,
                   s.settings->'runtime'->'CONTRACT_TEXT_EXTRACTOR' AS options,
                   EXISTS (SELECT 1 FROM attachments other WHERE other.file_path=a.file_path
-                          AND (other.board_type, other.item_key) IS DISTINCT FROM (a.board_type, a.item_key))
+                          AND ((other.board_type, other.item_key) IS DISTINCT FROM (a.board_type, a.item_key)
+                               OR (%s::bigint IS NOT NULL AND other.id <> a.id AND COALESCE(other.is_deleted,0)=0)))
                     AS shared
            FROM attachments a
            LEFT JOIN contract_evaluation_documents d ON d.attachment_id=a.id AND d.evaluation_id=a.item_key
            LEFT JOIN contract_evaluation_run_settings s ON s.job_id=d.job_id
-           WHERE a.board_type='contract_evaluation' AND a.item_key=%s""", (evaluation_id,),
+           WHERE a.board_type='contract_evaluation' AND a.item_key=%s
+             AND (%s::bigint IS NULL OR (a.id=%s AND a.is_deleted=2))""",
+        (attachment_id, evaluation_id, attachment_id, attachment_id),
     ).fetchall()
     originals = set()
     folders = set()
@@ -61,6 +64,37 @@ def _remove_evaluation_files(conn, evaluation_id, settings):
                 raise
     for source in originals:
         source.unlink(missing_ok=True)
+
+
+def cleanup_removed_attachments(settings, evaluation_id=None):
+    # For edits only: 2 = hidden, pending physical cleanup; 1 = deleted.
+    # Never sweep historical snapshots that were already marked 1 before this change.
+    try:
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                """SELECT a.id, a.item_key FROM attachments a
+                   JOIN contract_evaluations e ON e.evaluation_id=a.item_key
+                   WHERE a.board_type='contract_evaluation' AND a.is_deleted=2 AND e.is_deleted=0
+                     AND (%s::text IS NULL OR a.item_key=%s)
+                     AND NOT EXISTS (
+                         SELECT FROM contract_evaluation_jobs j
+                         WHERE j.evaluation_id=a.item_key AND j.status IN ('queued','running')
+                           AND (j.input_revision IS NULL OR EXISTS (
+                               SELECT FROM contract_evaluation_job_inputs i
+                               WHERE i.job_id=j.id AND i.attachment_id=a.id)))
+                   ORDER BY a.item_key, a.id FOR UPDATE OF e,a SKIP LOCKED""",
+                (evaluation_id, evaluation_id),
+            ).fetchall()
+            for row in rows:
+                try:
+                    _remove_evaluation_files(conn, row["item_key"], settings, row["id"])
+                except (OSError, ValueError):
+                    logging.exception("계약평가 첨부 삭제 재시도 예정 (%s)", row["id"])
+                    continue
+                conn.execute("UPDATE attachments SET is_deleted=1 WHERE id=%s AND is_deleted=2", (row["id"],))
+    except Exception:
+        # The edit or job already committed. Never report it as a failed save.
+        logging.exception("계약평가 삭제 첨부 정리 실패, 워커에서 재시도 예정")
 
 
 def cleanup_deleted_evaluations(settings, ids=None):
