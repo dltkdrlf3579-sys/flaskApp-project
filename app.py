@@ -10366,49 +10366,33 @@ def acs():
                 # 인증 플래그 설정
                 session['authenticated'] = True
 
-                # 권한 시스템: DB에 사용자 정보 저장/업데이트
+                # SSO 사용자 정보만 동기화한다. 메뉴 권한은 기존 개인·부서 설정을 따른다.
                 if emp_id and login_id:
                     try:
-                        conn = get_db_connection()
-                        cursor = conn.cursor()
-
-                        # system_users 테이블 업데이트
-                        cursor.execute("""
-                            INSERT INTO system_users
-                            (emp_id, login_id, user_name, dept_id, dept_name,
-                             company_id, email, last_login_at, is_active)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, TRUE)
-                            ON CONFLICT (emp_id) DO UPDATE SET
-                                login_id = EXCLUDED.login_id,
-                                user_name = EXCLUDED.user_name,
-                                dept_id = EXCLUDED.dept_id,
-                                dept_name = EXCLUDED.dept_name,
-                                company_id = EXCLUDED.company_id,
-                                email = EXCLUDED.email,
-                                last_login_at = CURRENT_TIMESTAMP,
-                                updated_at = CURRENT_TIMESTAMP
-                        """, (
-                            emp_id,
-                            login_id,
-                            claim_val.get('username', ''),
-                            claim_val.get('deptid', ''),
-                            claim_val.get('deptname', ''),
-                            claim_val.get('compid', ''),
-                            claim_val.get('mail', '')
-                        ))
-
-                        # 기본 역할(user) 할당 (없으면)
-                        cursor.execute("""
-                            INSERT INTO user_role_mapping (emp_id, role_code)
-                            VALUES (%s, 'user')
-                            ON CONFLICT (emp_id, role_code) DO NOTHING
-                        """, (emp_id,))
-
-                        conn.commit()
-                        cursor.close()
-                        conn.close()
-
-                        print(f"[SSO] User {emp_id}/{login_id} updated in DB")
+                        with get_db_connection() as conn, conn.cursor() as cursor:
+                            cursor.execute("""
+                                INSERT INTO system_users
+                                (emp_id, login_id, user_name, dept_id, dept_name,
+                                 company_id, email, last_login_at, is_active)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, TRUE)
+                                ON CONFLICT (login_id) DO UPDATE SET
+                                    emp_id = EXCLUDED.emp_id,
+                                    user_name = EXCLUDED.user_name,
+                                    dept_id = EXCLUDED.dept_id,
+                                    dept_name = EXCLUDED.dept_name,
+                                    company_id = EXCLUDED.company_id,
+                                    email = EXCLUDED.email,
+                                    last_login_at = CURRENT_TIMESTAMP,
+                                    updated_at = CURRENT_TIMESTAMP
+                            """, (
+                                emp_id,
+                                login_id,
+                                claim_val.get('username', ''),
+                                claim_val.get('deptid', ''),
+                                claim_val.get('deptname', ''),
+                                claim_val.get('compid', ''),
+                                claim_val.get('mail', '')
+                            ))
 
                     except Exception as e:
                         print(f"[SSO] DB update error: {e}")
