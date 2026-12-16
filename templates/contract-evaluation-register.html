@@ -456,6 +456,39 @@ function toggleContractEvaluationSection(contentId, button) {
         throw new Error((detail.startsWith(name) ? detail : name + ' — ' + detail) + ' (HTTP ' + response.status + reference + ')');
     }
 
+    async function uploadAttachments(additions, formData) {
+        const pending = additions.filter(item => !item.uploadId);
+        let completed = additions.length - pending.length;
+        let next = 0;
+        const errors = [];
+        function progress() {
+            saveButton.textContent = '첨부 확인 ' + completed + '/' + additions.length;
+        }
+        async function uploadNext() {
+            while (next < pending.length) {
+                const index = next++;
+                const item = pending[index];
+                try {
+                    item.uploadId = await uploadAttachment(item);
+                    saveDraft();
+                } catch (error) {
+                    errors[index] = error.message || item.file.name + ' — 업로드 실패';
+                }
+                completed++;
+                progress();
+            }
+        }
+        if (pending.length) progress();
+        await Promise.all(Array.from({length: Math.min(5, pending.length)}, uploadNext));
+        if (errors.length) {
+            showErrors([...errors.filter(Boolean), '다시 저장하면 실패한 파일만 재전송합니다.']);
+            return false;
+        }
+        // Match file_descriptions and replacements in selection order, not response order.
+        additions.forEach(item => formData.append('upload_ids', item.uploadId));
+        return true;
+    }
+
     function showErrors(messages) {
         const errorMessages = Array.isArray(messages) ? messages.filter(Boolean) : [messages];
         errorBox.replaceChildren();
@@ -747,14 +780,7 @@ function toggleContractEvaluationSection(contentId, button) {
         const interactive = Array.from(form.querySelectorAll('input,textarea,button')).filter(el => !el.disabled);
         interactive.forEach(el => { el.disabled = true; });
         try {
-            for (const [index, item] of additions.entries()) {
-                if (!item.uploadId) {
-                    saveButton.textContent = '첨부 확인 ' + (index + 1) + '/' + additions.length;
-                    item.uploadId = await uploadAttachment(item);
-                    saveDraft();
-                }
-                formData.append('upload_ids', item.uploadId);
-            }
+            if (!await uploadAttachments(additions, formData)) return;
             saveButton.textContent = {{ ('변경 저장 중…' if evaluation else '채점 접수 중…')|tojson }};
             const response = await fetch(
                 saveUrl,

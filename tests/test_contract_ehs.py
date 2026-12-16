@@ -206,9 +206,20 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
             return client.get(endpoint + f"/ai-status?job_id={run_id}").get_json()
 
         originals = [_workbook(f"설치 예정 {i:02d}") for i in range(30)]
-        uploads = [stage(f"첨부{i:02d}.xlsx", data if i else b"protected upload")
-                   for i, data in enumerate(originals)]
+        from concurrent.futures import ThreadPoolExecutor
+
+        def stage_original(i):
+            with app.test_client() as uploader:
+                with uploader.session_transaction() as session:
+                    session["user_id"] = "ehs_test"
+                data = originals[i] if i else b"protected upload"
+                return uploader.post(base + "/uploads", data={"file": (BytesIO(data), f"첨부{i:02d}.xlsx")})
+
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=5) as pool:
+            patch.setattr(board, "cleanup_pending_uploads", lambda *a, **kw: pytest.fail("unexpected cleanup"))
+            uploads = list(pool.map(stage_original, range(len(originals))))
         assert all(r.status_code == 201 for r in uploads)
+        assert len({r.json["upload_id"] for r in uploads}) == len(originals)
         assert len(list(vm_folder.glob("*.xlsx"))) == len(uploads)
         assert not (tmp_path / "common").exists()
         assert stage("묶음.zip", originals[0]).status_code == 400

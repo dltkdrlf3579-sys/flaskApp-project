@@ -895,8 +895,7 @@ def contract_evaluation_stage_upload():
     except Exception:
         return _upload_server_error("업로드 정보를 저장할 데이터베이스에 연결하지 못했습니다.", 503)
     try:
-        cleanup_pending_uploads(conn)
-        conn.commit()
+        # The cleanup worker expires abandoned uploads independently.
         upload_id = str(uuid4())
         def reserve(info):
             conn.execute(
