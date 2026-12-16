@@ -27,9 +27,28 @@ from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
-EVIDENCE_VERSION = "ehs-units-4-sheet-pages"
+EVIDENCE_VERSION = "ehs-units-6-key-fields"
 _office_slots = threading.BoundedSemaphore(2)
 _excel_slot = threading.Lock()
+
+# Search the local text layer before spending image calls on long submissions.
+_KEY_TERMS = (
+    "iso45001", "kosha-ms", "koshams", "인증기간", "유효기간", "경영방침", "안전보건방침",
+    "이행계획", "경영책임자", "조직도", "선임", "지정서", "수료", "교육이수", "관리감독자",
+    "위험성평가", "고위험", "감소대책", "개선완료", "현장점검", "점검일지", "점검결과",
+    "신규채용", "신규입사", "정기교육", "특별교육", "특별안전", "시험지", "채점", "교육일지",
+    "재하도", "재위탁", "협의체", "합동점검", "건강검진", "건강진단", "비상대응", "비상연락",
+    "산업재해율", "대상여부확인", "검토결과", "비대상", "해당없음", "하도사", "협력사선정",
+    "안전관리자", "보건관리자", "안전보건관리책임자", "특별안전보건교육", "안전보건교육",
+    "대피훈련", "비상훈련", "완료사진", "개선후", "교육평가", "성과분석", "만료일",
+    "서명", "결재", "의무이행", "성과지표", "경영자검토", "tbm", "위탁선임", "이수증",
+    "재하도급", "역량평가", "회의록", "수검률", "배치전", "비상시", "재해율", "사망재해",
+)
+
+
+def _sample_pages(total):
+    # Include covers, closing records and evenly spaced pages of image-only scans.
+    return {0, 1, 2, total - 2, total - 1} | {round((total - 1) * i / 8) for i in range(1, 8)}
 
 
 @dataclass
@@ -182,8 +201,15 @@ class EvidenceReader:
             return
         if ext == ".pdf-native":
             from .windows_render import pdf_to_pngs
-            for i, page in enumerate(pdf_to_pngs(path, self.temp_dir, self.config), 1):
+            pages = pdf_to_pngs(path, self.temp_dir, self.config)
+            sample = _sample_pages(len(pages)) if self.persistent and len(pages) > 20 else None
+            for i, page in enumerate(pages, 1):
+                if sample is not None and i - 1 not in sample:
+                    continue
                 yield from self._image(page, f"page-{i}-visual", f"{i}쪽")
+            if sample is not None:
+                yield _unit("page-selection", "문서 전체", "coverage",
+                            warning=f"표본 판독 {len(sample)}/{len(pages)}쪽 · 나머지 쪽은 AI 판독 생략")
             return
         if ext.lstrip(".") not in ALLOWED_EXTENSIONS:
             raise ValueError(f"계약평가에서 지원하지 않는 파일 형식입니다: {ext}")
@@ -197,12 +223,17 @@ class EvidenceReader:
                     raise ValueError(f"압축 해제한 Office 문서 크기가 {limit} MiB를 초과합니다.")
             if ext == ".xlsx":
                 sections = {}
+                direct = False
                 try:
-                    yield from self._excel(path, sections)
+                    for unit in self._excel(path, sections):
+                        if isinstance(unit, ImageRequest) or unit.get("text"):
+                            direct = True
+                        yield unit
                 except (ValueError, OSError, KeyError, zipfile.BadZipFile) as exc:
+                    direct = False
                     yield _unit("xl-cells", "통합문서", "cells", status="partial",
                                 warning=f"셀·그림 직접 추출 실패 ({type(exc).__name__})")
-                if self.persistent and self.extractor.analysis_client.mode != "mock":
+                if not direct and self.persistent and self.extractor.analysis_client.mode != "mock":
                     yield from self._excel_pages(path, sections)
             else:
                 yield from self._office(path, ext)
@@ -352,6 +383,9 @@ class EvidenceReader:
                 yield _unit("slide-map", "슬라이드", "render", status="partial",
                             warning="렌더링된 쪽수와 원본 슬라이드 수가 달라 쪽 위치를 대조해야 합니다.")
                 slides = False
+            sample = _sample_pages(total) if self.persistent and total > 20 else None
+            hits = {}
+            skipped = 0
             for index in range(total):
                 number = slide_numbers[index] if slides and slide_numbers else index + 1
                 key = f"page-{number}"
@@ -367,6 +401,14 @@ class EvidenceReader:
                                 native = textpage.get_text_bounded().strip()
                         except pdfium.PdfiumError:
                             native = ""
+                        if sample is not None:
+                            normalized = "".join(native.lower().split())
+                            terms = [term for term in _KEY_TERMS if term in normalized]
+                            if index not in sample and not any(hits.get(term, 0) < 2 for term in terms):
+                                skipped += 1
+                                continue
+                            for term in terms:
+                                hits[term] = hits.get(term, 0) + 1
                         visual = read_page_images or not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
                         visual = visual or pdfium.raw.FPDFPage_GetAnnotCount(page.raw) > 0
                         image = None
@@ -399,6 +441,9 @@ class EvidenceReader:
                 except Exception as exc:
                     yield _unit(f"{key}-failure", location, "render", status="failed",
                                 warning=f"페이지 처리 실패 ({type(exc).__name__})")
+            if skipped:
+                yield _unit("page-selection", "문서 전체", "coverage",
+                            warning=f"핵심 문구·표본 판독 {total - skipped}/{total}쪽 · 나머지 쪽은 AI 판독 생략")
 
     def _office(self, path, ext):
         from .office_evidence import office_to_pdf, slide_order

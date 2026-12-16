@@ -2,7 +2,7 @@
 import re
 
 from .assessment_documents import evidence_records
-from .evidence import _pack, _wire
+from .evidence import _original_quote, _pack, _wire
 
 
 ITEM_ROWS = {
@@ -61,25 +61,27 @@ def read_declaration(documents, client, prompt, limit, company):
                    for i, r in enumerate(batch)]
         response = client.read_facts(instruction, _wire(payload))
         if not isinstance(response, dict) or not isinstance(response.get("rows"), list):
-            raise ValueError("법적 대상 여부 확인서 응답 형식 오류")
+            continue
         for entry in response["rows"]:
-            key = entry.get("row")
-            source = entry.get("id")
-            if type(key) is not int or key not in LABELS or source not in {r["id"] for r in payload}:
-                raise ValueError("확인서 항목 또는 근거 위치 오류")
-            record = batch[int(source)]
-            quote, value = entry.get("quote"), entry.get("selection")
-            if not isinstance(quote, str) or not quote.strip() or quote not in record["text"]:
-                rows.setdefault(key, []).append(("unclear", (), {}))
+            if not isinstance(entry, dict):
                 continue
+            key = str(entry.get("row")).strip()
+            source = str(entry.get("id")).strip()
+            if key not in {str(k) for k in LABELS} or source not in {r["id"] for r in payload}:
+                continue
+            key = int(key)
+            record = batch[int(source)]
+            quote = _original_quote(record["text"], entry.get("quote"))
+            if not quote:
+                continue
+            value = _original_quote(quote, entry.get("selection"))
             compact = re.sub(r"\s+", "", quote)
             if not any(s in compact for s in ROW_NAMES[key]):
-                rows.setdefault(key, []).append(("unclear", (), {}))
                 continue
             state = entry.get("state")
             numbers = ()
             if state not in ("yes", "no", "unclear"):
-                raise ValueError("확인서 검토 결과 오류")
+                continue
             if state != "unclear":
                 # An excerpt may stop before the rest of a printed list of choices.
                 pos = record["text"].index(quote) + len(quote)
@@ -92,17 +94,18 @@ def read_declaration(documents, client, prompt, limit, company):
                     state = "unclear"
                 elif state == "no" and not re.search(r"비\s*대상|해당\s*없|미해당|대상\s*아님|[Xx✗☒]", value):
                     state = "unclear"
-                elif state == "yes" and ("비대상" in value or not re.search(r"대상|선임|[○Oo✓☑]|\d+\s*호", value)):
+                elif state == "yes" and ("비대상" in "".join(value.split()) or
+                      ("비대상" in compact and "대상" not in compact.replace("비대상", "")) or
+                      not re.search(r"대상|선임|[○Oo✓☑]|\d+\s*호", "".join(value.split()))):
                     state = "unclear"
                 elif ("예시)" in value or "00호" in value or
-                      (re.search(r"(?:대상(?:\([^)]*\))?|위탁선임)\s*[/／]\s*비대상", quote)
+                      (re.search(r"(?:대상(?:\([^)]*\))?|위탁선임)[/／]비대상", compact)
                        and not re.search(r"[☑✓✔■●]", value))):
                     state = "unclear"
                 elif state == "yes" and key == 4:
                     # A supplier can enter the codes in the adjacent detailed-results cell.
-                    detail = entry.get("training_numbers_text") or ""
-                    if (isinstance(detail, str) and detail in quote.partition("예시)")[0]
-                            and re.fullmatch(r"[\s\d제호,·，~～–-]+", detail)):
+                    detail = _original_quote(quote.partition("예시)")[0], entry.get("training_numbers_text"))
+                    if detail and re.fullmatch(r"[\s\d제호,·，~～–-]+", detail):
                         numbers = _training_numbers(detail)
                     numbers = tuple(sorted(set(numbers) | set(_training_numbers(value))))
             evidence = dict(file_id=record["file_id"], file_name=record["file_name"],
@@ -116,6 +119,11 @@ def item_scope(item_id, rows):
     evidence, statuses, descriptions = [], [], []
     for key in ITEM_ROWS[item_id]:
         entries = rows.get(key, [])
+        # PDF text often shows the printed alternatives while the image shows the mark.
+        resolved = {(e["file_id"], e["location"]) for state, _, e in entries
+                    if state in ("yes", "no") and e and "location" in e}
+        entries = [(state, codes, e) for state, codes, e in entries
+                   if state != "unclear" or (e.get("file_id"), e.get("location")) not in resolved]
         evidence.extend(e for _, _, e in entries if e and e not in evidence)
         decisions = {(state, nums) for state, nums, _ in entries}
         state, nums = next(iter(decisions)) if len(decisions) == 1 else ("unclear", ())

@@ -113,6 +113,18 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                                  f"첨부 처리 완료 {completed}/{total} · {attachments[index]['file_name']}")
     documents = [doc for doc in ordered if doc is not None]
     partial = len(documents) != total or any(set(doc["counts"]) != {"ok"} for doc in documents)
+    # An unread file can hide evidence of compliance, but cannot invalidate a positive citation.
+    uncertain = set()
+    unknown = False
+    for attachment, doc in zip(attachments, ordered):
+        if doc is not None and set(doc["counts"]) == {"ok"} and not doc.get("sampled"):
+            continue
+        candidates = set(hints.get(str(attachment.get("id")), []))
+        if doc:
+            for ids in doc.get("unit_routes", {}).values():
+                candidates.update(ids)
+        uncertain.update(candidates)
+        unknown |= not candidates
     _update_progress(job_id, evaluation_id, "extracting", total, total, "첨부 판독 처리를 마쳤습니다.")
     usable = any(doc["extracted_char_count"] for doc in documents)
     mode = settings["execution_mode"]
@@ -141,7 +153,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             else:
                 context = dict(metadata, legal_scope=scope[1]) if scope else metadata
                 result = evaluate_item(item, item_records(documents, item["item_id"]), client, settings, limit,
-                                       partial, metadata=context)
+                                       unknown or item["item_id"] in uncertain, metadata=context)
                 if scope:
                     if result["status"] == "not_applicable" and item["item_id"] not in ("EHS-16", "EHS-17"):
                         result.update(status="review_required", score=None, reason="확인서의 대상 표시와 채점 응답이 상충합니다.")

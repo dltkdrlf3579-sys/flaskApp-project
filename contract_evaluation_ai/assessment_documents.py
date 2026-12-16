@@ -153,8 +153,10 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
         counts = Counter()
         chars = 0
         warnings = []
+        sampled = False
         def save(stream, unit):
-            nonlocal chars
+            nonlocal chars, sampled
+            sampled |= unit["kind"] == "coverage"
             state = unit["status"]
             if state not in ("ok", "partial", "failed"):
                 raise ValueError("알 수 없는 판독 상태입니다.")
@@ -185,7 +187,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
         if set(counts) == {"failed"}:
             raise ValueError(" · ".join(warnings) or "모든 페이지 또는 영역 판독에 실패했습니다.")
         summary = dict(manifest=manifest.name, counts=dict(counts), chars=chars,
-                       size=manifest.stat().st_size, warnings=warnings)
+                       size=manifest.stat().st_size, warnings=warnings, sampled=sampled)
         if set(counts) == {"ok"}:
             tmp = directory / f"{key}.complete"
             tmp.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
@@ -194,7 +196,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
                 file_name=attachment["file_name"], file_path=str(path), file_sha256=digest, file_size=size,
                 mime_type=mimetypes.guess_type("file." + detected.split("-")[0])[0] or "application/octet-stream",
                 extracted_text_path=str(manifest), extracted_char_count=summary["chars"],
-                counts=summary["counts"], warnings=summary["warnings"], reused=reused)
+                counts=summary["counts"], warnings=summary["warnings"], sampled=summary.get("sampled", False), reused=reused)
 
 
 def evidence_records(documents):

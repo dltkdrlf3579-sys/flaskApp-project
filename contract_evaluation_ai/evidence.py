@@ -8,6 +8,7 @@ from decimal import Decimal
 from datetime import date
 
 from .risk_score import apply_risk_score
+from .key_fields import focus
 
 
 ROLES = {
@@ -28,7 +29,10 @@ def _certificate_dates(verdict, cited):
             raise ValueError
         system, raw = cert.get("system"), cert.get("expiry_text")
         source = cited.get(str(cert.get("file_id")))
-        if system not in ("ISO45001", "KOSHA-MS") or not source or not isinstance(raw, str) or raw not in source["evidence_summary"]:
+        system = re.sub(r"[\s-]", "", str(system)).upper()
+        if system == "KOSHAMS":
+            system = "KOSHA-MS"
+        if system not in ("ISO45001", "KOSHA-MS") or not source or not _original_quote(source["evidence_summary"], raw):
             raise ValueError
         parts = re.fullmatch(r"\s*(\d{4})\s*[년./-]\s*(\d{1,2})\s*[월./-]\s*(\d{1,2})\s*[일.]?\s*", raw)
         if parts:
@@ -83,7 +87,21 @@ def _model_facts(client, instruction, batch):
     return client.read_facts(instruction, _wire(payload))
 
 
-def _validated_facts(answer, batch):
+def _original_quote(text, quote):
+    """Recover original spacing when the reader merged lines or split a word."""
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    if quote in text:
+        return quote
+    compact = "".join(quote.split())
+    positions = [i for i, char in enumerate(text) if not char.isspace()]
+    start = "".join(text[i] for i in positions).find(compact)
+    if start < 0:
+        return None
+    return text[positions[start]:positions[start + len(compact) - 1] + 1]
+
+
+def _validated_facts(answer, batch, *, risk_links=True):
     if not isinstance(answer.get("facts"), list):
         raise ValueError("판독 결과의 근거 배열을 확인할 수 없습니다.")
     for fact in answer["facts"]:
@@ -93,14 +111,16 @@ def _validated_facts(answer, batch):
         if not key.isascii() or not key.isdigit() or len(key) > 8 or int(key) >= len(batch):
             raise ValueError("요청 범위 밖의 근거 ID가 반환되었습니다.")
         src = batch[int(key)]
-        role = fact.get("role")
-        quote = fact.get("quote")
-        if role not in ROLES or not isinstance(quote, str) or not quote.strip() or quote not in src["text"]:
+        role = fact.get("role") or "other"
+        quote = _original_quote(src["text"], fact.get("quote"))
+        if not isinstance(role, str) or role not in ROLES or not quote:
             raise ValueError("원문에서 확인할 수 없는 인용 또는 근거 종류입니다.")
         fields = {}
         for field in ("work", "risk", "measure"):
-            value = fact.get(field, "")
-            if not isinstance(value, str) or value not in src["text"]:
+            value = (fact.get(field) or "") if risk_links else ""
+            if value:
+                value = _original_quote(src["text"], value)
+            if value is None:
                 raise ValueError("원문에서 작업·위험요인·대책을 확인할 수 없습니다.")
             fields[field] = value.strip()
         if role == "photo" and not (src.get("kind") == "image" and src.get("preview")):
@@ -153,6 +173,11 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
     marker = "## 근거 단위 대조"
     instruction = settings["classification_prompt"].rpartition(marker)[2]
     instruction += "\n" + item["manual_text"]
+    instruction += focus(item["item_id"])
+    instruction += ("\n이 항목의 핵심 문구·값만 짧게 원문 인용한다. 반복되는 같은 사실은 대표 근거만 남긴다. "
+                    "판정과 무관한 직인 글자나 연번이 흐린 것은 결격 사유가 아니다.")
+    if item["item_id"] == "EHS-01":
+        instruction += " 인증규격과 유효기간(시작일·만료일)이 함께 나온 원문을 우선 인용한다."
     if metadata and metadata.get("legal_scope"):
         instruction += "\n" + metadata["legal_scope"] + ". 대상 역할·작업의 이행 증빙만 대조한다."
     if item.get("risk_rows"):
@@ -172,7 +197,15 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
             part = pending.pop()
             try:
                 answer = _model_facts(client, instruction, part)
-                for fact in _validated_facts(answer, part):
+                if not isinstance(answer.get("facts"), list):
+                    raise ValueError("근거 배열 누락")
+                for candidate in answer["facts"]:
+                    try:
+                        fact, = _validated_facts({"facts": [candidate]}, part,
+                                                 risk_links=item["item_id"] == "EHS-09")
+                    except ValueError:
+                        issues.append(part[0]["file_name"] + " · 원문과 일치하지 않는 인용 제외")
+                        continue
                     key = tuple(fact.values())
                     if key not in seen:
                         seen.add(key)
@@ -195,8 +228,7 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
                     location = part[0]["file_name"] + " " + part[0]["location"]
                     issues.append(f"{location} 외 {len(part)-1}개 단위 — 근거 추출 응답 확인 필요")
     pending_notes = _assess_links(facts) if item["item_id"] == "EHS-09" and not item.get("risk_rows") else []
-    if incomplete:
-        issues.append("미판독·부분 판독 자료가 있어 부재 여부를 확정할 수 없습니다.")
+    limited = incomplete or bool(issues)
     candidate_count = sum(f["role"] != "reference" for f in facts)
     if not candidate_count:
         pending_notes.append("판독한 범위에서 인용 가능한 근거 미발견")
@@ -210,17 +242,35 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
                 score=None, status="review_required", reason=reason, evidence=facts,
                 satisfied_requirements=[], missing_requirements=pending_notes + issues, confidence=None)
     if (item.get("evidence_only") or client.mode == "mock" or settings.get("execution_mode") == "mixed"
-            or incomplete or issues or not facts):
+            or not facts):
         return result
     if item.get("risk_rows"):
-        return apply_risk_score(result, item, client, byte_limit, settings.get("risk_scoring_prompt"))
-    sources = [dict(file_id=str(i), file_name=f["file_name"], location=f["location"],
-                    role=f["role"], evidence_summary=f["evidence_summary"])
-               for i, f in enumerate(facts) if f["role"] != "reference"]
+        return apply_risk_score(result, item, client, byte_limit, settings.get("risk_scoring_prompt"),
+                                limited=limited)
+    sources = []
+    seen_quotes = set()
+    for i, fact in enumerate(facts):
+        # PDF text and its image often supply the same quotation twice.
+        key = (fact["file_id"], fact["location"], fact["role"], " ".join(fact["evidence_summary"].split()))
+        if fact["role"] == "reference" or key in seen_quotes:
+            continue
+        seen_quotes.add(key)
+        sources.append(dict(file_id=str(i), file_name=fact["file_name"], location=fact["location"],
+                            role=fact["role"], evidence_summary=fact["evidence_summary"]))
     prompt = settings["scoring_prompt"]
+    prompt += focus(item["item_id"])
+    prompt += "\n인용한 핵심 문구와 값으로 판단한다. 채점과 무관한 흐린 글자는 무시한다."
+    if limited:
+        prompt += (" 표본 또는 부분 판독이다. 미발견만으로 감점하거나 비대상으로 추정하지 않는다."
+                   " 0점·감점 사유가 수치·명시적 기록으로 확인될 때만 deduction_quote에 그 인용 원문을 쓴다.")
     if item.get("external_scale") and "raw_score" not in prompt:
         prompt += "\n공식 SOP 결과 또는 확인된 POOL 평균 100점 원점수를 raw_score 숫자로 반환한다. 환산은 서버가 수행한다."
-    if not sources or len((prompt + item["manual_text"] + _wire(metadata or {}) + _wire(sources)).encode("utf-8")) + 1024 > byte_limit:
+    remaining = byte_limit - len((prompt + item["manual_text"] + _wire(metadata or {})).encode("utf-8")) - 1024
+    if len(_wire(sources).encode("utf-8")) > remaining:
+        # Preserve all quoted values; repeated long names can be represented by a file key.
+        for source in sources:
+            source["file_name"] = "첨부 " + str(facts[int(source["file_id"])]["file_id"])
+    if not sources or len(_wire(sources).encode("utf-8")) > remaining:
         result["missing_requirements"].append("항목 전체 근거를 함께 검토해야 합니다.")
         return result
     verdict = client.score_item(item, metadata or {}, sources, prompt)
@@ -231,6 +281,8 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
     if any(not isinstance(c, dict) or str(c.get("file_id")) not in by_id for c in cited):
         return result
     status, score = verdict.get("status"), verdict.get("score")
+    if isinstance(score, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", score.strip()):
+        score = float(score)
     if item["item_id"] == "EHS-01" and "expiry_text" in item["manual_text"]:
         try:
             dates = _certificate_dates(verdict, {str(c["file_id"]): by_id[str(c["file_id"])] for c in cited})
@@ -260,6 +312,11 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
             for n in re.findall(r"(?<![\d.-])\d+(?:\.\d+)?(?![\d.])", by_id[str(c["file_id"])]["evidence_summary"]))
         if valid:
             score = Decimal(str(raw)) * Decimal("0.30")
+    if (limited and status == "scored" and valid and score <= 0 and score < item["max_score"]
+            and not any(_original_quote(by_id[str(c["file_id"])]["evidence_summary"], verdict.get("deduction_quote"))
+                        for c in cited)):
+        result["reason"] = "표본·부분 판독으로 감점 확정 보류 · " + str(verdict.get("reason") or "")
+        return result
     if status == "not_applicable" or (status == "scored" and valid):
         result.update(status=status, score=score if status == "scored" else None,
                       reason=str(verdict.get("reason") or ""), evidence=[by_id[str(c["file_id"])] for c in cited])

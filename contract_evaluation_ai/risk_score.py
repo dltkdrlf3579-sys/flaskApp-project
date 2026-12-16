@@ -3,7 +3,7 @@ from decimal import Decimal
 import json
 
 
-def apply_risk_score(result, item, client, limit, prompt=None):
+def apply_risk_score(result, item, client, limit, prompt=None, *, limited=False):
     earned = Decimal(0)
     applicable = 0
     missing = []
@@ -24,6 +24,8 @@ def apply_risk_score(result, item, client, limit, prompt=None):
         candidates = {str(i): f for i, f in enumerate(facts) if f["role"] != "reference"
                       and (not f.get("checks") or key in f["checks"])}
         instruction = f"{key} {name}\n{rule}\n{guidance}\n{prompt}"
+        if limited:
+            instruction += "\n표본·부분 판독이다. 근거 미발견만으로 감점하지 말고 불확실하면 review로 표시한다."
         sources = [dict(id=i, quote=f["evidence_summary"], file=f["file_name"], location=f["location"],
                         role=f["role"], work=f["work"], risk=f["risk"], measure=f["measure"])
                    for i, f in candidates.items()]
@@ -49,6 +51,9 @@ def apply_risk_score(result, item, client, limit, prompt=None):
             continue
         if not cited or not isinstance(reason, str) or not reason.strip() or grade not in ("pass","partial","fail","na"):
             missing.append(f"{key} {name} — 판정 및 근거 확인 필요")
+            continue
+        if limited and grade == "fail":
+            missing.append(f"{key} {name} — 표본·부분 판독으로 0점 확정 보류")
             continue
         if key == "R8" and grade == "pass":
             roles = {fact["role"] for fact in cited}

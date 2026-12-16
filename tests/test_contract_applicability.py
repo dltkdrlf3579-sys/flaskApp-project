@@ -90,6 +90,33 @@ def test_certificate_prints_only_cited_expiry(expiry, points, status):
     assert "2031-01-01" not in result["reason"]
 
 
+@pytest.mark.parametrize("score, expected", [(5, 5), (0, None)])
+def test_partial_read_keeps_supported_certificate_score(score, expected):
+    settings = _snapshot_settings(ConfigParser())
+    item = parse_active_manual_items(settings["manual_text"])[0]
+    quote = "A ISO45001 2025-01-01 ~ 2028-01-01"
+
+    class Model:
+        mode = "internal"
+
+        def read_facts(self, prompt, payload):
+            return {"facts": [dict(source="0", role="other", quote="없는 인용"),
+                              dict(source="0", role="other", quote=quote.replace("ISO45001", "ISO 45001"))]}
+
+        def score_item(self, item, metadata, sources, prompt):
+            assert len(sources) == 1 and sources[0]["evidence_summary"] == quote
+            return dict(item_id="EHS-01", status="scored", score=score, reason="기간 확인",
+                        evidence=[{"file_id": "0"}], certificates=[dict(
+                            system="ISO45001", file_id="0", expiry_text="2028-01-01")])
+
+    row = dict(file_id="1", file_name="첨부", location="1쪽", kind="image", unit_key="p1", text=quote)
+    result = evaluate_item(item, [row], Model(), settings, 16000, True,
+                           metadata={"assessment_date": "2026-12-09"})
+    assert result["score"] == expected
+    if expected:
+        assert "ISO45001 만료기한 : 2028-01-01" in result["reason"]
+
+
 def test_job_skips_subcontract_grading_and_displays_training_numbers(monkeypatch):
     from types import SimpleNamespace
     from contract_evaluation_ai import pipeline
@@ -97,23 +124,27 @@ def test_job_skips_subcontract_grading_and_displays_training_numbers(monkeypatch
     cfg = ConfigParser()
     settings = _snapshot_settings(cfg)
     settings.update(execution_mode="internal", selected_ids=["EHS-15", "EHS-16", "EHS-17"])
-    form = {"file_id": "1", "file_name": "첨부", "unit_key": "p2", "location": "2쪽"}
+    form = {"id": 1, "file_id": "1", "file_name": "첨부", "unit_key": "p2", "location": "2쪽"}
     declarations = {4: [("yes", (4, 9), form)], 5: [("no", (), form)]}
     calls, results = [], {}
     monkeypatch.setattr(pipeline, "load_contract_ai_config", lambda: cfg)
-    monkeypatch.setattr(pipeline, "load_run_inputs", lambda *a: ({}, [dict(form, file_sha256="a" * 64)], settings))
-    monkeypatch.setattr(pipeline, "prepare_document", lambda *a: dict(form, counts={"ok": 1}, extracted_char_count=50))
+    files = [dict(form, file_sha256="a" * 64),
+             dict(form, id=2, file_id="2", file_name="검진.xlsx", file_sha256="b" * 64)]
+    monkeypatch.setattr(pipeline, "load_run_inputs", lambda *a: ({}, files, settings))
+    monkeypatch.setattr(pipeline, "prepare_document", lambda reader, attachment, *a: dict(
+        attachment, counts={"ok": 1} if attachment["id"] == 1 else {"partial": 1}, extracted_char_count=50))
     monkeypatch.setattr(pipeline, "index_document", lambda *a: None)
     monkeypatch.setattr(pipeline, "_upsert_document_success", lambda *a: None)
     monkeypatch.setattr(pipeline, "create_text_extractor", lambda c: SimpleNamespace())
     monkeypatch.setattr(pipeline, "create_llm_client", lambda c: SimpleNamespace(mode="internal"))
     monkeypatch.setattr(pipeline, "image_call_reserver", lambda j: None)
-    monkeypatch.setattr(pipeline, "filename_candidates", lambda *a: {})
+    monkeypatch.setattr(pipeline, "filename_candidates", lambda *a: {"2": ["EHS-19"]})
     monkeypatch.setattr(pipeline, "_update_progress", lambda *a: None)
     monkeypatch.setattr(pipeline, "finish_run", lambda *a, **k: None)
     monkeypatch.setattr(pipeline, "read_declaration", lambda *a: calls.append("form") or declarations)
 
     def score(item, *args, metadata):
+        assert args[-1] is False  # unrelated partial medical worksheet
         assert "제4호, 제9호" in metadata["legal_scope"]
         calls.append(item["item_id"])
         return dict(item_id=item["item_id"], score=None, status="review_required", evidence=[], reason="교육대장 확인 필요")

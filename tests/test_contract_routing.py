@@ -130,7 +130,8 @@ def test_final_risk_sheet_from_evidence_to_weighted_score(grades, expected):
     assert result["score"] == (Decimal(expected) if expected is not None else None)
     assert result["status"] == ("scored" if expected is not None else "review_required")
     assert len(result["satisfied_requirements"]) + len(result["missing_requirements"]) == 10
-    assert evaluate_item(item, rows, Client(), settings, 16000, True)["score"] is None
+    limited = evaluate_item(item, rows, Client(), settings, 16000, True)
+    assert limited["score"] == (None if "fail" in grades.values() else result["score"])
     if not grades:
         for missing_unit in ("photo", "u8"):
             subset = [row for row in rows if row["unit_key"] != missing_unit]

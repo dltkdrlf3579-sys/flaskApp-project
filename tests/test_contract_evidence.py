@@ -74,6 +74,23 @@ def test_last_page_after_199_pages(tmp_path, reader):
     assert len(reader.analysis_client.calls) == 0
 
 
+def test_long_pdf_scans_text_for_key_pages_before_image_calls(tmp_path, reader):
+    from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
+
+    source = tmp_path / "long.pdf"
+    pages = [f"ordinary {n}" for n in range(100)]
+    pages[72] = "ISO 45001 valid until 2030-01-01"
+    make_pdf(source, pages)
+    attachment = dict(id=1, file_path=str(source), file_name=source.name)
+    doc = prepare_document(reader, attachment, "test", {}, lambda n: None)
+    assert doc["sampled"] and "13/100" in doc["warnings"][0]
+    assert len(reader.analysis_client.calls) == 13
+    assert {"1쪽", "73쪽", "100쪽"}.issubset(reader.analysis_client.calls)
+    assert any(r["location"] == "73쪽" and "ISO 45001" in r["text"] for r in evidence_records([doc]))
+    reused = prepare_document(reader, attachment, "test", {}, lambda n: None)
+    assert reused["reused"] and reused["sampled"]
+
+
 def test_saved_pdf_stream_recovers_path_open_failure(tmp_path, reader, monkeypatch):
     from pathlib import Path
     import pypdfium2
@@ -164,17 +181,14 @@ def test_workbook_rows_and_duplicate_image_locations(tmp_path, reader):
     again = list(reader.iter_units(path, "sample.xlsx", artifact_dir=store))
     assert all(u["status"] == "ok" for u in again if u["kind"] == "image")
     assert sum(call in {"Survey!D9", "Survey!D19"} for call in reader.analysis_client.calls) == 2
-    assert all(u.get("reference_only") for u in units if u["unit_key"].startswith("xl-print-"))
+    assert not any(u["unit_key"].startswith("xl-print") for u in units)
 
 
-def test_worker_recognizes_cells_only_workbook_named_pdf(tmp_path, reader):
-    from pathlib import Path
+def test_worker_recognizes_cells_only_workbook_named_pdf(tmp_path, reader, monkeypatch):
     from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
+    from contract_evaluation_ai.evidence_extraction import EvidenceReader
 
-    binary = os.getenv("EHS_TEST_SOFFICE") or shutil.which("soffice")
-    if not binary:
-        pytest.skip("requires LibreOffice")
-    reader.config.set("CONTRACT_TEXT_EXTRACTOR", "office_converter_path", binary)
+    monkeypatch.setattr(EvidenceReader, "_excel_pages", lambda *a: pytest.fail("unexpected Excel export"))
     path = tmp_path / "evidence.pdf"
     book = Workbook()
     book.active["B3"] = "first evidence"
@@ -183,12 +197,8 @@ def test_worker_recognizes_cells_only_workbook_named_pdf(tmp_path, reader):
     doc = prepare_document(reader, dict(id=1, file_name=path.name, file_path=str(path)),
                            "test", {}, lambda n: None)
     records = list(evidence_records([doc]))
-    images = [u for u in records if u["kind"] == "image"]
-    assert len(images) == 2 and len(reader.analysis_client.calls) == 2
-    assert all(u["file_name"] == path.name for u in images)
-    for u in images:
-        with Image.open(Path(doc["extracted_text_path"]).parent / "previews" / u["preview"]) as png:
-            assert png.format == "PNG"
+    assert not reader.analysis_client.calls and doc["counts"] == {"ok": 2}
+    assert any(u["location"] == "Second!A1:A1" for u in records)
     assert any(u["location"] == "Sheet!B3:B3" for u in records)
 
 
@@ -335,14 +345,14 @@ def test_image_pool_and_total_budget_across_two_documents(tmp_path, reader):
     assert "예산" in second[0]["warning"]
 
 
-def test_failed_excel_print_keeps_cells_and_located_pictures(tmp_path, reader, monkeypatch):
+def test_direct_excel_skips_print_and_keeps_cells_and_located_pictures(tmp_path, reader, monkeypatch):
     from contract_evaluation_ai import office_evidence, windows_render
     from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
 
     def unavailable(*args):
-        raise RuntimeError("office_converter_path")
+        pytest.fail("unexpected LibreOffice call")
     def export_failed(*args):
-        raise RuntimeError("HRESULT 0x800A03EC")
+        pytest.fail("unexpected Excel call")
     monkeypatch.setattr(office_evidence, "office_to_pdf", unavailable)
     monkeypatch.setattr(windows_render, "excel_to_pdf", export_failed)
     image = tmp_path / "evidence.png"
@@ -356,8 +366,23 @@ def test_failed_excel_print_keeps_cells_and_located_pictures(tmp_path, reader, m
     rows = list(evidence_records([doc]))
     assert any("cell evidence" in r["text"] for r in rows)
     assert any(r["location"] == "Sheet!D5" and "readable image" in r["text"] for r in rows)
-    assert doc["counts"]["partial"] == 1
-    assert "0x800A03EC" in doc["warnings"][0] and "office_converter_path" in doc["warnings"][0]
+    assert doc["counts"] == {"ok": 2} and not doc["warnings"]
+
+
+@pytest.mark.parametrize("reason, expected", [
+    ("우하단 직인 글자와 상단 연번 흐림", "ok"),
+    ("직인과 만료일이 겹쳐 날짜 판독 불가", "partial"),
+])
+def test_certificate_ignores_only_incidental_print(tmp_path, monkeypatch, reason, expected):
+    from contract_evaluation_ai.clients import InternalContractLlmClient
+
+    client = InternalContractLlmClient.__new__(InternalContractLlmClient)
+    text = "A ISO 45001 유효기간 2025-05-05 ~ 2028-05-04"
+    monkeypatch.setattr(client, "_invoke_json", lambda *a: dict(text=text, unreadable=True, unreadable_reason=reason))
+    png = tmp_path / "test.png"
+    Image.new("RGB", (10, 10)).save(png)
+    result = client.analyze(png, png.name, "image/png", {})
+    assert result["status"] == expected and result["markdown"] == text
 
 
 @pytest.mark.parametrize("unreadable,status,reason", [(False, "ok", ""), (True, "partial", ""),
