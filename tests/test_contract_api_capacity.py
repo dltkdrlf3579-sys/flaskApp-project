@@ -112,6 +112,56 @@ def run_store_config():
     return config
 
 
+def test_live_capacity_80_images_across_files(db, tmp_path, monkeypatch):
+    import json
+    import threading
+    from PIL import Image
+    from contract_evaluation_ai.api_capacity import llm_parallelism
+    from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor
+    from contract_evaluation_ai.evidence_extraction import EvidenceReader
+    from contract_evaluation_ai.pipeline import _completed_tasks
+
+    config = run_store_config()
+    config["CONTRACT_LLM"].update(mode="internal", base_url="http://localhost", model_name="test",
+        x_dep_ticket="test", send_system_name="test", user_id="test", user_type="test",
+        parallelism="80", calls_per_minute="25", max_attempts="1")
+    assert llm_parallelism(config) == 25
+    config["CONTRACT_LLM"].update(parallelism="100", calls_per_minute="100")
+    assert llm_parallelism(config) == 80
+    config["CONTRACT_TEXT_EXTRACTOR"].update(image_parallelism="10", max_api_calls_per_run="0")
+    client = InternalContractLlmClient(config)
+    extractor = HybridDocumentTextExtractor(config, client)
+    barrier = threading.Barrier(80, timeout=20)
+    lock = threading.Lock()
+    count = 0
+
+    def respond(*args, **kwargs):
+        nonlocal count
+        with lock:
+            count += 1
+        barrier.wait()
+        data = {"content": json.dumps({"text": "ok", "unreadable": False})}
+        return SimpleNamespace(status_code=200, json=lambda: {"choices": [{"message": data}]})
+
+    monkeypatch.setattr("contract_evaluation_ai.clients.requests.post", respond)
+    def images(self, path, name, fmt):
+        for i in range(10):
+            with Image.new("RGB", (4, 4), (i, 0, 0)) as image:
+                yield from self._read_image(image, str(i), name)
+    monkeypatch.setattr(EvidenceReader, "_source_units", images)
+    def process(index):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        return list(extractor.iter_units(folder / "file.png", str(index), artifact_dir=folder))
+    with ThreadPoolExecutor(max_workers=llm_parallelism(config)) as pool:
+        extractor.image_pool = pool
+        results = dict(_completed_tasks(range(8), 8, process))
+    assert count == 80 and client.capacity.active == 0
+    assert len(results) == 8
+    for i, units in results.items():
+        assert [(r["location"], r["status"]) for r in units] == [(str(i), "ok")] * 10
+
+
 @pytest.mark.parametrize("reason", ["length", "content_filter"])
 def test_truncated_valid_json_cannot_be_accepted(reason, monkeypatch):
     config = run_store_config()

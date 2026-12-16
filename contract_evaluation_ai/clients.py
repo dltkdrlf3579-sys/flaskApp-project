@@ -136,15 +136,21 @@ class InternalContractLlmClient:
             "글자와 숫자, 날짜, 표의 행·열과 선택된 체크 표시를 연결하여 전사한다. "
             "기본 인쇄 선택지와 실제 선택을 구분한다. 사진·서명·시험 채점 흔적 등 보이는 사실도 기록한다. "
             "흐린 글자를 추정하거나 점수를 매기지 않는다. "
-            'JSON {"text":"판독문","unreadable":false} 하나를 반환한다. '
-            "판독이 필요한 영역을 읽을 수 없으면 그 위치를 text에 적고 unreadable을 true로 한다."
+            'JSON {"text":"판독문","unreadable":false,"unreadable_reason":""} 하나를 반환한다. '
+            "제출 내용 중 읽을 수 없는 부분이 있으면 unreadable을 true로 하고 unreadable_reason에 "
+            "위치와 원인만 짧게 적는다(예: 하단 표의 교육일자 숫자가 흐림). 개인정보는 사유에 쓰지 않는다. "
+            "빈칸이나 장식, 사진에 글자가 없는 것 자체는 판독 실패가 아니다. 읽힌 부분만 text에 적는다."
         )
         content = [{"type": "text", "text": "첨부한 이미지 한 장을 판독하세요."},
                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded}"}}]
         answer = self._invoke_json(instruction, content, context.get("_before_attempt"))
         if not isinstance(answer.get("text"), str) or type(answer.get("unreadable")) is not bool:
             raise ValueError("생성형 AI 이미지 판독 응답 형식을 확인하세요.")
-        return {"markdown": answer["text"], "status": "partial" if answer["unreadable"] else "ok"}
+        result = {"markdown": answer["text"], "status": "partial" if answer["unreadable"] else "ok"}
+        reason = answer.get("unreadable_reason")
+        if answer["unreadable"] and isinstance(reason, str) and reason.strip():
+            result["unreadable_reason"] = " ".join(reason.split())[:160]
+        return result
 
     def route_sources(self, instruction: str, sources_json: str) -> dict[str, Any]:
         return self._invoke_json(instruction, sources_json)

@@ -14,6 +14,7 @@ from xml.etree import ElementTree
 from PIL import Image
 
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
+from .run_store import RunOwnershipLost
 
 
 def stream_sha256(stream):
@@ -172,6 +173,8 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
                     save(stream, unit)
                     if index % 25 == 0:
                         on_progress(index)
+            except RunOwnershipLost:
+                raise
             except Exception as exc:
                 if not counts:
                     raise

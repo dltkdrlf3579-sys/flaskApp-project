@@ -29,7 +29,20 @@ try {
     $book = $excel.Workbooks.Open($env:EHS_RENDER_SOURCE, 0, $true, [Type]::Missing, '', '')
     if ($book.FileFormat -notin @(51, 61)) { throw 'Unexpected workbook format' }
     $stage = 'export'
-    $book.ExportAsFixedFormat(0, $env:EHS_RENDER_OUTPUT)
+    try {
+        $book.ExportAsFixedFormat(0, $env:EHS_RENDER_OUTPUT)
+        if (-not [IO.File]::Exists($env:EHS_RENDER_OUTPUT) -or
+            ([IO.FileInfo]::new($env:EHS_RENDER_OUTPUT)).Length -eq 0) {
+            throw 'Empty export'
+        }
+    } catch {
+        # A bad saved print area can prevent Excel from publishing the entire workbook.
+        # Use a fresh target so a partial PDF from the failed export is never accepted.
+        $stage = 'export-all'
+        $retry = [IO.Path]::ChangeExtension($env:EHS_RENDER_OUTPUT, 'all.pdf')
+        $book.ExportAsFixedFormat(0, $retry, 0, $false, $true)
+        [IO.File]::Copy($retry, $env:EHS_RENDER_OUTPUT, $true)
+    }
 } finally {
     if ($null -ne $book) { $book.Close($false) }
     if ($null -ne $excel) { $excel.Quit() }
@@ -113,7 +126,8 @@ def _run(script, reader, path, output, work, config):
         if match:
             stage, raw_code = match.groups()
             code = int(raw_code) & 0xffffffff
-            label = {"start": "실행", "open": "저장본 열기", "export": "인쇄 PDF 내보내기"}.get(stage, stage)
+            label = {"start": "실행", "open": "저장본 열기", "export": "인쇄 PDF 내보내기",
+                     "export-all": "PDF 내보내기 및 인쇄 영역 무시 재시도"}.get(stage, stage)
             if reader == "Microsoft Excel" and code == 0x80040154:
                 raise RuntimeError("워커 계정에서 Microsoft Excel을 실행할 수 없습니다 (Excel COM 미등록).")
             raise RuntimeError(f"{reader} {label} 실패 (HRESULT 0x{code:08X})")

@@ -19,8 +19,9 @@ def office_to_pdf(path, work, config, ext):
               shutil.which("soffice") or shutil.which("libreoffice"))
     if not binary and os.name == "nt":
         candidates = []
-        if root := os.environ.get("ProgramFiles"):
-            candidates.append(Path(root) / "LibreOffice/program/soffice.com")
+        for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+            if root := os.environ.get(key):
+                candidates.extend(Path(root) / "LibreOffice/program" / exe for exe in ("soffice.com", "soffice.exe"))
         if root := os.environ.get("LOCALAPPDATA"):
             candidates.append(Path(root) / "flask-portal/tools/LibreOffice-25.8.0.4/program/soffice.com")
         binary = next((str(p) for p in candidates if p.is_file()), None)

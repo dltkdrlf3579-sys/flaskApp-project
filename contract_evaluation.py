@@ -612,11 +612,30 @@ def delete_contract_evaluations():
             return jsonify(success=False, message="다른 등록자의 게시글을 삭제할 권한이 없습니다."), 403
         if {row["evaluation_id"]: row["edit_revision"] for row in rows} != revisions:
             return jsonify(success=False, message="목록이 변경됐습니다. 새로고침 후 다시 확인해 주세요."), 409
-        if conn.execute(
-            """SELECT id FROM contract_evaluation_jobs WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb))
-               AND status IN ('queued','running') LIMIT 1""", (ids,),
-        ).fetchone():
-            return jsonify(success=False, message="채점 대기·진행 중인 게시글이 있습니다. 완료 후 삭제해 주세요."), 409
+        # Progress writes take the job lock before the post lock. Never wait in reverse order.
+        try:
+            active = conn.execute(
+                """SELECT id FROM contract_evaluation_jobs
+                   WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb))
+                   AND status IN ('queued','running') ORDER BY id FOR UPDATE NOWAIT""", (ids,),
+            ).fetchall()
+        except Exception as exc:
+            if (getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)) != "55P03":
+                raise
+            conn.rollback()
+            return jsonify(success=False, message="채점 상태를 저장 중입니다. 잠시 후 다시 삭제해 주세요."), 409
+        if active:
+            if request.args.get("stop_grading") != "1":
+                return jsonify(success=False, message="채점 중지와 삭제를 확인하려면 목록을 새로고침해 주세요."), 409
+            job_ids = [job["id"] for job in active]
+            conn.execute("""UPDATE contract_evaluation_jobs
+                            SET status='cancelled', stage='cancelled', worker_id=NULL,
+                                progress_message='게시글 삭제로 채점을 중지했습니다.',
+                                updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP
+                            WHERE id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)""", (job_ids,))
+            conn.execute("""UPDATE contract_evaluation_item_results SET status='cancelled'
+                            WHERE status='grading' AND job_id IN
+                            (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)""", (job_ids,))
         conn.execute("""UPDATE contract_evaluations SET is_deleted=1, status='cleanup_pending',
                         updated_at=CURRENT_TIMESTAMP WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)) AND is_deleted=0""", (ids,))
         conn.execute("""UPDATE attachments SET is_deleted=1
@@ -629,7 +648,7 @@ def delete_contract_evaluations():
     except Exception:
         logging.exception("계약평가 삭제 후 파일 정리 실패")
         pending = len(ids)
-    message = (f"게시글을 삭제했습니다. {pending}건의 파일 정리는 워커가 재시도합니다."
+    message = (f"게시글을 삭제했습니다. 작업 종료 또는 잠금 해제 후 {pending}건의 파일을 자동 정리합니다."
                if pending else "게시글과 첨부파일을 삭제했습니다.")
     return jsonify(success=True, pending=pending, message=message), 202 if pending else 200
 

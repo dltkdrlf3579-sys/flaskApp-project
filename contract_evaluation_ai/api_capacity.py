@@ -10,6 +10,12 @@ from urllib.parse import urlsplit
 from db_connection import get_db_connection
 
 from .settings import positive_int
+from .run_store import check_active_request
+
+
+def llm_parallelism(config):
+    return min(80, positive_int(config, "CONTRACT_LLM", "parallelism", 1),
+               positive_int(config, "CONTRACT_LLM", "calls_per_minute", 25))
 
 
 class SharedApiCapacity:
@@ -33,7 +39,7 @@ class SharedApiCapacity:
         if not group:
             group = f"{parts.scheme.lower()}://{host}:{port}{parts.path.rstrip('/')}"
         image = section == "CONTRACT_TEXT_EXTRACTOR"
-        parallelism = positive_int(config, section, "image_parallelism" if image else "parallelism", 4 if image else 1)
+        parallelism = positive_int(config, section, "image_parallelism", 4) if image else llm_parallelism(config)
         return cls(group, parallelism, positive_int(config, section, "calls_per_minute", 10 if image else 25))
 
     @contextmanager
@@ -43,7 +49,7 @@ class SharedApiCapacity:
                 slot, delay = self._reserve(before_request)
                 if slot is not None:
                     break
-                self.condition.wait(timeout=delay)
+                self.condition.wait(timeout=min(delay, 3.0))
         try:
             yield
         finally:
@@ -64,6 +70,7 @@ class SharedApiCapacity:
         conn = self.connection
         locked_slot = None
         try:
+            check_active_request(conn)
             # Serialize only admission for this group. No transaction stays open during HTTP.
             conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (self.quota_key,))
             conn.execute(

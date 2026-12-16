@@ -34,6 +34,16 @@ def run_claim(job_id, claim_id):
         _active_claim.reset(token)
 
 
+def check_active_request(conn):
+    """Do not start another HTTP request for a cancelled or reassigned run."""
+    claim = _active_claim.get()
+    if claim and not conn.execute(
+        "SELECT 1 FROM contract_evaluation_jobs WHERE id=%s AND worker_id=%s AND status='running'",
+        claim,
+    ).fetchone():
+        raise RunOwnershipLost("평가가 중지되었거나 다른 워커에 할당되었습니다.")
+
+
 def job_write_connection(job_id):
     """Lock the owned run for the full duration of the caller's transaction."""
     claim = _active_claim.get()

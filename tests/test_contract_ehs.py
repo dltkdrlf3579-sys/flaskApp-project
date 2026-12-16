@@ -186,6 +186,7 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         for section in ("CONTRACT_TEXT_EXTRACTOR", "CONTRACT_LLM"):
             config.set(section, "mode", "mock")
         config.set("CONTRACT_EVALUATION_AI", "enabled", "true")
+        config.set("CONTRACT_LLM", "parallelism", "8")
         monkeypatch.setattr(worker, "load_contract_ai_config", lambda: config)
         from contract_evaluation_ai import pipeline
         monkeypatch.setattr(pipeline, "load_contract_ai_config", lambda: config)
@@ -453,6 +454,45 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         recreated = client.post(base, data={"title":"재등록", "business_number":"012-34-56789",
                                 "files": (BytesIO(originals[0]), "첨부00.xlsx")})
         assert recreated.status_code == 201 and recreated.json["evaluation_id"] not in (evaluation, mixed_id)
+        stop_url = base + "?stop_grading=1"
+        queued = recreated.json["evaluation_id"]
+        assert client.delete(stop_url, json={queued: 1}).status_code == 200
+        assert worker._claim_next_job() is None
+
+        running = client.post(base, data={"title":"실행 중 삭제", "business_number":"012-34-56789",
+                              "files": (BytesIO(originals[0]), "단일.xlsx")}).json
+        active_id = running["evaluation_id"]
+        from contract_evaluation_ai import run_store
+        from contract_evaluation_ai.api_capacity import SharedApiCapacity
+        removed = []
+        def cancel_before_document_saved(job_id, key):
+            assert key == active_id
+            _, inputs, snapshot = run_store.load_run_inputs(job_id, key)
+            source = PROJECT_ROOT / inputs[0]["file_path"]
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            fingerprint = assessment_documents.artifact_key(
+                key, inputs[0]["id"], inputs[0]["file_name"], digest, "xlsx",
+                snapshot["runtime"]["CONTRACT_TEXT_EXTRACTOR"])
+            folder = source.parent / "extracted" / fingerprint
+            folder.mkdir(parents=True)
+            (folder / "partial.jsonl").touch()
+            assert client.delete(stop_url, json={key: 2}).status_code == 409
+            assert client.delete(stop_url, json={key: 1}).status_code == 202
+            assert client.get(f"/contract-evaluation/{key}").status_code == 404
+            assert source.is_file() and folder.is_dir()
+            with pytest.raises(run_store.RunOwnershipLost):
+                with SharedApiCapacity("stopped", 1, 1).acquire():
+                    pytest.fail("cancelled worker started an API request")
+            removed.extend([source, folder])
+            run_store.finish_run(job_id, key, "completed")
+        monkeypatch.setattr(worker, "run_contract_evaluation_job", cancel_before_document_saved)
+        worker._execute_claim(worker._claim_next_job())
+        assert removed and not any(p.exists() for p in removed)
+        with get_db_connection() as database:
+            assert database.execute("SELECT status FROM contract_evaluation_jobs WHERE id=%s",
+                                    (running["job_id"],)).fetchone()["status"] == "cancelled"
+            assert not database.execute("SELECT 1 FROM contract_evaluation_notification_outbox WHERE job_id=%s",
+                                        (running["job_id"],)).fetchone()
     finally:
         control.execute(f'DROP SCHEMA "{schema}" CASCADE')
         control.commit()

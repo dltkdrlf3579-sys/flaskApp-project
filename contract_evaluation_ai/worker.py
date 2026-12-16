@@ -133,6 +133,27 @@ def _claim_next_job():
 
 
 def _execute_claim(job):
+    # Keep a session lock without an open transaction while rendering and calling the API.
+    with get_db_connection() as lease:
+        lease.execute("SELECT pg_advisory_lock_shared(hashtextextended('ce-files:' || %s, 0))",
+                      (job["evaluation_id"],))
+        owned = lease.execute(
+            "SELECT 1 FROM contract_evaluation_jobs WHERE id=%s AND status='running' AND worker_id=%s",
+            (job["id"], job["worker_id"]),
+        ).fetchone()
+        lease.commit()
+        if not owned:
+            return
+        try:
+            _process_claim(job)
+        except RunOwnershipLost:
+            logging.info("계약평가 중지 또는 실행 소유권 변경: %s", job["id"])
+    settings = storage_settings(load_contract_ai_config())
+    cleanup_deleted_evaluations(settings, [job["evaluation_id"]])
+    cleanup_removed_attachments(settings, job["evaluation_id"])
+
+
+def _process_claim(job):
     job_id = job["id"]
     evaluation_id = job["evaluation_id"]
     claim_id = job["worker_id"]
@@ -147,13 +168,12 @@ def _execute_claim(job):
             try:
                 run_contract_evaluation_job(job_id, evaluation_id)
             except RunOwnershipLost:
-                logging.info("계약평가 실행 소유권 변경: %s", job_id)
+                raise
             except Exception as exc:
                 logging.exception("계약평가 회차 실패: %s", job_id)
                 finish_run(job_id, evaluation_id, "failed", error=str(exc))
     finally:
         stop.set()
-    cleanup_removed_attachments(storage_settings(load_contract_ai_config()), evaluation_id)
 
 
 def _renew_claim(job_id, claim_id, stop):

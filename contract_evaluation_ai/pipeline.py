@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
+from threading import Lock
 from typing import Any
 
+from .api_capacity import llm_parallelism
 from .assessment_documents import prepare_document
 from .applicability import ITEM_ROWS, item_scope, read_declaration
 from .clients import create_llm_client, create_text_extractor
@@ -14,6 +18,29 @@ from .run_store import (
     RunOwnershipLost, runtime_settings,
 )
 from .settings import load_contract_ai_config, positive_int
+
+
+def _completed_tasks(values, workers, process):
+    """Limit outstanding work and copy the worker claim separately for each thread."""
+    if workers == 1:
+        for index, value in enumerate(values):
+            yield index, process(value)
+        return
+    remaining = iter(enumerate(values))
+    pending = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while len(pending) < workers:
+                entry = next(remaining, None)
+                if entry is None:
+                    break
+                index, value = entry
+                pending[pool.submit(copy_context().run, process, value)] = index
+            if not pending:
+                return
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for task in done:
+                yield pending.pop(task), task.result()
 
 
 def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
@@ -30,16 +57,22 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     extractor = create_text_extractor(config)
     extractor.reserve_run_call = image_call_reserver(job_id)
     client = create_llm_client(config)
-    documents = []
-    partial = False
+    concurrency = llm_parallelism(config)
+    file_workers = min(concurrency, 8, positive_int(config, "CONTRACT_TEXT_EXTRACTOR", "file_parallelism", 8))
+    progress_lock = Lock()
+    completed = 0
     total = len(attachments)
     limit = positive_int(config, "CONTRACT_LLM", "max_input_bytes", 16000)
     _update_progress(job_id, evaluation_id, "classifying", 0, total, "파일명으로 체크시트 후보 항목을 찾고 있습니다.")
     hints = filename_candidates(client, attachments, settings.get("routing_prompt"), limit)
-    for index, attachment in enumerate(attachments):
+    def process_file(attachment):
+        def report(stage, detail):
+            with progress_lock:
+                _update_progress(job_id, evaluation_id, stage, completed, total,
+                                 f"처리 완료 {completed}/{total} · {attachment['file_name']} · {detail}")
+
         def progress(units):
-            _update_progress(job_id, evaluation_id, "extracting", index, total,
-                             f"파일 {index+1}/{total} · {attachment['file_name']} · {units}개 영역 판독")
+            report("extracting", f"{units}개 영역 판독")
         progress(0)
         try:
             doc = prepare_document(extractor, attachment, evaluation_id,
@@ -60,16 +93,26 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         except RunOwnershipLost:
             raise
         except Exception as exc:
-            partial = True
             logging.exception("계약평가 첨부 판독 실패: %s", attachment["id"])
             _upsert_document_failure(job_id, evaluation_id, attachment, str(exc))
-            continue
-        _update_progress(job_id, evaluation_id, "classifying", index, total,
-                         f"파일 {index+1}/{total} · {attachment['file_name']} · 본문 대조 준비")
+            return None
+        report("classifying", "본문 대조 준비")
         index_document(client, doc, hints.get(doc["file_id"], []), items, settings, limit)
         _upsert_document_success(job_id, evaluation_id, doc)
-        documents.append(doc)
-        partial |= set(doc["counts"]) != {"ok"}
+        return doc
+
+    # A single image pool for the run, not one pool of 80 per file.
+    ordered = [None] * total
+    with ThreadPoolExecutor(max_workers=concurrency) as image_pool:
+        extractor.image_pool = image_pool
+        for index, doc in _completed_tasks(attachments, file_workers, process_file):
+            ordered[index] = doc
+            with progress_lock:
+                completed += 1
+                _update_progress(job_id, evaluation_id, "extracting", completed, total,
+                                 f"첨부 처리 완료 {completed}/{total} · {attachments[index]['file_name']}")
+    documents = [doc for doc in ordered if doc is not None]
+    partial = len(documents) != total or any(set(doc["counts"]) != {"ok"} for doc in documents)
     _update_progress(job_id, evaluation_id, "extracting", total, total, "첨부 판독 처리를 마쳤습니다.")
     usable = any(doc["extracted_char_count"] for doc in documents)
     mode = settings["execution_mode"]
@@ -87,8 +130,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                 raise
             logging.exception("계약평가 법적 대상 여부 확인서 판독 실패")
             declaration_error = " · 확인서 판독 실패"
-    for i, item in enumerate(items):
-        _update_progress(job_id, evaluation_id, "scoring", i, len(items), f"{item['item_name']} 근거 대조")
+    def score(item):
         scope = None
         try:
             scope = item_scope(item["item_id"], declarations) if use_scope and item["item_id"] in ITEM_ROWS else None
@@ -116,8 +158,14 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                           confidence=None)
         if mode != "internal":
             result.update(status="review_required", score=None)
+        return result
+
+    _update_progress(job_id, evaluation_id, "scoring", 0, len(items), "항목별 근거 대조 중")
+    for done, (index, result) in enumerate(_completed_tasks(items, concurrency, score), 1):
         review |= result["status"] == "review_required"
         _save_item_result(job_id, evaluation_id, result)
+        _update_progress(job_id, evaluation_id, "scoring", done, len(items),
+                         f"{items[index]['item_name']} 근거 대조 종료")
     status = "review_required" if review else "completed"
     if not documents or (not usable and mode == "internal"):
         status = "failed"

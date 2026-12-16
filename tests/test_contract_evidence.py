@@ -335,8 +335,34 @@ def test_image_pool_and_total_budget_across_two_documents(tmp_path, reader):
     assert "예산" in second[0]["warning"]
 
 
-@pytest.mark.parametrize("unreadable,status", [(False, "ok"), (True, "partial")])
-def test_use_grading_model_to_read_one_image(tmp_path, monkeypatch, unreadable, status):
+def test_failed_excel_print_keeps_cells_and_located_pictures(tmp_path, reader, monkeypatch):
+    from contract_evaluation_ai import office_evidence, windows_render
+    from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
+
+    def unavailable(*args):
+        raise RuntimeError("office_converter_path")
+    def export_failed(*args):
+        raise RuntimeError("HRESULT 0x800A03EC")
+    monkeypatch.setattr(office_evidence, "office_to_pdf", unavailable)
+    monkeypatch.setattr(windows_render, "excel_to_pdf", export_failed)
+    image = tmp_path / "evidence.png"
+    Image.new("RGB", (8, 8), "red").save(image)
+    path = tmp_path / "survey.xlsx"
+    book = Workbook()
+    book.active["B2"] = "cell evidence"
+    book.active.add_image(SheetImage(image), "D5")
+    book.save(path)
+    doc = prepare_document(reader, dict(id=1, file_name=path.name, file_path=str(path)), "test", {}, lambda n: None)
+    rows = list(evidence_records([doc]))
+    assert any("cell evidence" in r["text"] for r in rows)
+    assert any(r["location"] == "Sheet!D5" and "readable image" in r["text"] for r in rows)
+    assert doc["counts"]["partial"] == 1
+    assert "0x800A03EC" in doc["warnings"][0] and "office_converter_path" in doc["warnings"][0]
+
+
+@pytest.mark.parametrize("unreadable,status,reason", [(False, "ok", ""), (True, "partial", ""),
+                                                     (True, "partial", "하단 날짜 흐림")])
+def test_use_grading_model_to_read_one_image(tmp_path, monkeypatch, unreadable, status, reason):
     import base64
     import json
     from contextlib import nullcontext
@@ -364,11 +390,14 @@ def test_use_grading_model_to_read_one_image(tmp_path, monkeypatch, unreadable, 
         assert prefix == "data:image/png;base64"
         assert base64.b64decode(data, validate=True).startswith(bytes.fromhex("89504e470d0a1a0a"))
         return SimpleNamespace(status_code=200, json=lambda: {"choices": [{"finish_reason": "stop",
-            "message": {"content": json.dumps({"text": "original evidence", "unreadable": unreadable})}}]})
+            "message": {"content": json.dumps({"text": "original evidence", "unreadable": unreadable,
+                                               "unreadable_reason": reason})}}]})
 
     monkeypatch.setattr("requests.post", post)
     unit, = extractor.iter_units(png, png.name)
     assert unit["text"] == "original evidence" and unit["status"] == status
+    if unreadable:
+        assert (reason or "세부 위치") in unit["warning"]
     assert calls == ["http://localhost/v1/chat/completions"]
 
 

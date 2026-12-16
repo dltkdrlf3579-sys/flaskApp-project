@@ -21,8 +21,13 @@ def _remove_evaluation_files(conn, evaluation_id, settings, attachment_id=None):
                                OR (%s::bigint IS NOT NULL AND other.id <> a.id AND COALESCE(other.is_deleted,0)=0)))
                     AS shared
            FROM attachments a
-           LEFT JOIN contract_evaluation_documents d ON d.attachment_id=a.id AND d.evaluation_id=a.item_key
-           LEFT JOIN contract_evaluation_run_settings s ON s.job_id=d.job_id
+           LEFT JOIN LATERAL (
+               SELECT job_id FROM contract_evaluation_job_inputs WHERE attachment_id=a.id
+               UNION SELECT job_id FROM contract_evaluation_documents
+                     WHERE attachment_id=a.id AND evaluation_id=a.item_key
+           ) runs ON true
+           LEFT JOIN contract_evaluation_documents d ON d.attachment_id=a.id AND d.job_id=runs.job_id
+           LEFT JOIN contract_evaluation_run_settings s ON s.job_id=runs.job_id
            WHERE a.board_type='contract_evaluation' AND a.item_key=%s
              AND (%s::bigint IS NULL OR (a.id=%s AND a.is_deleted=2))""",
         (attachment_id, evaluation_id, attachment_id, attachment_id),
@@ -46,7 +51,7 @@ def _remove_evaluation_files(conn, evaluation_id, settings, attachment_id=None):
                 raise ValueError("판독 폴더 경로 확인 필요")
             folders.add(folder)
         elif row["options"] is not None and source.is_file():
-            # A failed native open can leave an empty manifest without a stored path.
+            # Cancellation may precede the first document row, leaving a partial manifest.
             digest = row["file_sha256"]
             if not digest:
                 with source.open("rb") as stream:
@@ -108,6 +113,12 @@ def cleanup_deleted_evaluations(settings, ids=None):
         ).fetchall()
         for row in rows:
             key = row["evaluation_id"]
+            # Workers hold a shared session lock until all rendering and HTTP threads exit.
+            if not conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('ce-files:' || %s, 0)) AS ready",
+                (key,),
+            ).fetchone()["ready"]:
+                continue
             try:
                 _remove_evaluation_files(conn, key, settings)
             except (OSError, ValueError):

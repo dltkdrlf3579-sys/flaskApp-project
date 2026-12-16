@@ -12,20 +12,24 @@ import subprocess
 import tempfile
 import threading
 import zipfile
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import copy_context
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps
 
 from .document_extraction import _xlsx_media_locations
+from .api_capacity import llm_parallelism
 from .run_store import RunOwnershipLost
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
 EVIDENCE_VERSION = "ehs-units-4-sheet-pages"
+_office_slots = threading.BoundedSemaphore(2)
+_excel_slot = threading.Lock()
 
 
 @dataclass
@@ -85,7 +89,9 @@ def _quality_warning(result):
         return "이미지 판독문이 중간에 잘렸습니다."
     if (status in {"partial", "unreadable", "review_required"} or
             result.get("unreadable_regions") or result.get("needs_review") is True):
-        return "판독기가 읽을 수 없는 영역 또는 확인 필요 상태를 반환했습니다."
+        if result.get("unreadable_reason"):
+            return f"AI 판독 불가 영역 · {result['unreadable_reason']}"
+        return "AI가 읽을 수 없는 영역을 표시했습니다. 세부 위치는 응답에 없습니다."
     for field in ("data", "result", "output"):
         nested = _quality_warning(result.get(field))
         if nested:
@@ -105,28 +111,55 @@ class EvidenceReader:
         self.image_side = positive_int(self.config, SECTION, "image_tile_side", 2400)
         self.calls = 0
         self.max_run_calls = max(0, self.config.getint(SECTION, "max_api_calls_per_run", fallback=0))
-        self.parallelism = positive_int(self.config, SECTION, "image_parallelism", 4)
-        self.digest_locks = [threading.Lock() for _ in range(128)]
+        self.parallelism = min(80, positive_int(self.config, SECTION, "image_parallelism",
+                                                max(4, llm_parallelism(self.config))))
+        self.digest_locks = {}
+        self.digest_guard = threading.Lock()
         self.source_name = ""
         client = extractor.analysis_client
         identity = [EVIDENCE_VERSION, client.mode, getattr(client, "url", ""), getattr(client, "model", ""),
                     getattr(client, "temperature", None)]
         self.cache_tag = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
 
+    @contextmanager
+    def _pool(self, pending):
+        shared = getattr(self.extractor, "image_pool", None)
+        if shared is None:
+            with ThreadPoolExecutor(max_workers=self.parallelism) as pool:
+                yield pool
+            return
+        try:
+            yield shared
+        finally:
+            # A closed generator must not leave threads reading its temporary files.
+            remaining = [unit for unit in pending if isinstance(unit, Future)]
+            for future in remaining:
+                future.cancel()
+            if remaining:
+                wait(remaining)
+
     def read(self, path, name, source_format=None):
         # Keep at most a pool-sized window of prepared work and preserve source order.
         # A failed document iterator can still have valid earlier units in the window.
         pending = deque()
         error = None
-        with ThreadPoolExecutor(max_workers=self.parallelism) as pool:
+        in_flight = 0
+        with self._pool(pending) as pool:
             try:
                 for unit in self._source_units(path, name, source_format):
                     if isinstance(unit, ImageRequest):
-                        pending.append(pool.submit(self._decode_image, unit))
+                        pending.append(pool.submit(copy_context().run, self._decode_image, unit))
+                        in_flight += 1
                     else:
                         pending.append(unit)
-                    if len(pending) >= self.parallelism:
-                        yield from self._completed(pending.popleft())
+                    # Native text interleaved with PDF images consumes no API slots.
+                    while pending and (in_flight >= self.parallelism or len(pending) >= 2*self.parallelism
+                                       or not isinstance(pending[0], Future)):
+                        first = pending.popleft()
+                        in_flight -= int(isinstance(first, Future))
+                        yield from self._completed(first)
+            except RunOwnershipLost:
+                raise
             except Exception as exc:
                 error = exc
             while pending:
@@ -244,7 +277,9 @@ class EvidenceReader:
             raise ImageBudgetReached("회차 이미지 호출 예산을 소진해 미판독 상태입니다.")
 
     def _decode_image(self, request):
-        lock = self.digest_locks[int(request.digest[:4], 16) % len(self.digest_locks)]
+        # Only identical images must serialize for cache reuse.
+        with self.digest_guard:
+            lock = self.digest_locks.setdefault(request.digest, threading.Lock())
         try:
             with lock:
                 units = list(self._image_result(request))
@@ -372,7 +407,8 @@ class EvidenceReader:
             slide_paths = slide_order(archive) if ext == ".pptx" else []
             order = list(range(1, len(slide_paths) + 1))
             try:
-                converted = office_to_pdf(path, self.temp_dir, self.config, ext)
+                with _office_slots:
+                    converted = office_to_pdf(path, self.temp_dir, self.config, ext)
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 converted = None
                 yield _unit("office-layout", "문서 전체", "render", status="partial",
@@ -415,16 +451,19 @@ class EvidenceReader:
         from .windows_render import excel_to_pdf
 
         if native:
-            converted = excel_to_pdf(path, self.temp_dir, self.config)
+            with _excel_slot:
+                converted = excel_to_pdf(path, self.temp_dir, self.config)
         else:
             try:
-                converted = office_to_pdf(path, self.temp_dir, self.config, ".xlsx")
+                with _office_slots:
+                    converted = office_to_pdf(path, self.temp_dir, self.config, ".xlsx")
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as first:
                 try:
-                    converted = excel_to_pdf(path, self.temp_dir, self.config)
+                    with _excel_slot:
+                        converted = excel_to_pdf(path, self.temp_dir, self.config)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as second:
                     yield _unit("xl-print", "통합문서", "render", status="partial",
-                                warning=f"시트 인쇄 변환 실패. {first} / {second}")
+                                warning=f"시트 전체 이미지 생성 실패. {second} / {first} · 직접 추출한 셀과 그림은 유지합니다.")
                     return
         yield from self._pdf(converted, read_page_images=True, sheet_sections=sections)
 
