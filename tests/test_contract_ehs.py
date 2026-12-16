@@ -158,7 +158,7 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         monkeypatch.setenv("PGOPTIONS", "-c search_path=" + schema)
         with get_db_connection() as database:
             assert database.execute("SELECT current_schema() AS s").fetchone()["s"] == schema
-            for prefix in ("004", "006", "007", "012", "013", "014", "015"):
+            for prefix in ("004", "006", "007", "012", "013", "014", "015", "017"):
                 script, = (PROJECT_ROOT / "migrations").glob(prefix + "_*.sql")
                 database.execute(script.read_text(encoding="utf-8"))
             database.execute("CREATE TABLE partners_cache (business_number TEXT PRIMARY KEY, company_name TEXT, is_deleted INTEGER)")
@@ -443,10 +443,44 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
             assert client.delete(base, json={mixed_id: 1}).status_code == 202
         assert original_pptx.exists()
         assert client.get(f"/contract-evaluation/{mixed_id}").status_code == 404
-        worker.cleanup_deleted_evaluations(upload_settings)
+        with get_db_connection() as database:
+            cleanup = database.execute("SELECT * FROM contract_evaluation_cleanup WHERE evaluation_id=%s",
+                                       (mixed_id,)).fetchone()
+            assert cleanup["resolved_at"] is None and "PermissionError" in cleanup["last_error"]
+            other = database.execute("SELECT file_path FROM attachments WHERE item_key=%s AND file_name=%s",
+                                     (mixed_id, "정상.xlsx")).fetchone()
+            assert not (PROJECT_ROOT / other["file_path"]).exists()
+        # Simulate restarting the independent worker with an old cleanup_pending post.
+        class OneTick:
+            done = False
+            def is_set(self):
+                return self.done
+            def wait(self, seconds):
+                assert seconds == 60
+                self.done = True
+        worker._cleanup_loop(stop=OneTick())
         assert not original_pptx.exists()
+        with get_db_connection() as database:
+            assert database.execute("SELECT resolved_at FROM contract_evaluation_cleanup WHERE evaluation_id=%s",
+                                    (mixed_id,)).fetchone()["resolved_at"]
         assert all((PROJECT_ROOT / row["file_path"]).is_file() for row in files)
-        assert client.delete(base, json={evaluation: 4}).status_code == 200
+        # A filesystem that reports success without removing a file must not complete deletion.
+        stuck = PROJECT_ROOT / files[0]["file_path"]
+        stuck_folder = next(Path(r["extracted_text_path"]).parent for r in renders
+                            if Path(r["extracted_text_path"]).parent.exists())
+        import shutil
+        real_rmtree = shutil.rmtree
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", lambda p, **kw: None if p == stuck else real_unlink(p, **kw))
+            patch.setattr(shutil, "rmtree", lambda p: None if p == stuck_folder else real_rmtree(p))
+            assert client.delete(base, json={evaluation: 4}).status_code == 202
+        assert stuck.is_file() and stuck_folder.is_dir()
+        assert all(not (PROJECT_ROOT / row["file_path"]).exists() for row in files[1:])
+        with get_db_connection() as database:
+            error = database.execute("SELECT last_error FROM contract_evaluation_cleanup WHERE evaluation_id=%s AND attachment_id=0",
+                                     (evaluation,)).fetchone()["last_error"]
+            assert "판독 폴더 삭제" in error and "원본 삭제" in error
+        worker.cleanup_deleted_evaluations(upload_settings)
         assert client.delete(base, json={evaluation: 4}).status_code == 200
         assert all(not (PROJECT_ROOT / row["file_path"]).exists() for row in files)
         assert all(not Path(row["extracted_text_path"]).parent.exists() for row in renders)
@@ -458,6 +492,20 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         queued = recreated.json["evaluation_id"]
         assert client.delete(stop_url, json={queued: 1}).status_code == 200
         assert worker._claim_next_job() is None
+
+        # Logging failures (e.g. a missing INSERT grant after migration) must not
+        # abort the rest of the transaction after successful filesystem changes.
+        from contract_evaluation_ai import pending_uploads
+        with get_db_connection() as database:
+            database.execute("ALTER TABLE contract_evaluation_cleanup RENAME TO cleanup_offline")
+            pending_uploads._record_cleanup(database, queued, ["test"])
+            database.execute("ALTER TABLE cleanup_offline RENAME TO contract_evaluation_cleanup")
+            with monkeypatch.context() as patch:
+                def broken_log(conn, *args):
+                    conn.execute("SELECT 1/0")
+                patch.setattr(pending_uploads, "_write_cleanup_log", broken_log)
+                pending_uploads._record_cleanup(database, queued, ["test"])
+            assert database.execute("SELECT 1 AS ok").fetchone()["ok"] == 1
 
         running = client.post(base, data={"title":"실행 중 삭제", "business_number":"012-34-56789",
                               "files": (BytesIO(originals[0]), "단일.xlsx")}).json

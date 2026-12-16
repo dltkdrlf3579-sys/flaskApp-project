@@ -18,6 +18,7 @@ from .settings import load_contract_ai_config, positive_int, storage_settings
 _worker_lock = threading.Lock()
 _worker_thread: threading.Thread | None = None
 _notification_thread: threading.Thread | None = None
+_cleanup_thread: threading.Thread | None = None
 
 
 def queue_contract_evaluation_job(evaluation_id, requested_by, request_key=None, expected_revision=None, *, connection=None, item_ids=None):
@@ -28,7 +29,7 @@ def queue_contract_evaluation_job(evaluation_id, requested_by, request_key=None,
 
 
 def start_contract_evaluation_worker() -> bool:
-    global _worker_thread, _notification_thread
+    global _worker_thread, _notification_thread, _cleanup_thread
     config = load_contract_ai_config()
     if config.get("CONTRACT_EVALUATION_AI", "worker_mode", fallback="embedded").strip().lower() != "embedded":
         return False
@@ -36,6 +37,11 @@ def start_contract_evaluation_worker() -> bool:
                for key in ("enabled", "worker_enabled")):
         return False
     with _worker_lock:
+        if _cleanup_thread is None or not _cleanup_thread.is_alive():
+            _cleanup_thread = threading.Thread(
+                target=_cleanup_loop, name="contract-evaluation-cleanup", daemon=True,
+            )
+            _cleanup_thread.start()
         if _notification_thread is None or not _notification_thread.is_alive():
             _notification_thread = threading.Thread(
                 target=notification_loop, name="contract-evaluation-notifications", daemon=True,
@@ -49,9 +55,35 @@ def start_contract_evaluation_worker() -> bool:
     return True
 
 
+def _cleanup_loop(worker_mode="embedded", stop=None):
+    """Retry committed deletes immediately on boot and independently of long grading runs."""
+    stop = stop or threading.Event()
+    next_upload_cleanup = 0.0
+    while not stop.is_set():
+        try:
+            config = load_contract_ai_config()
+            section = "CONTRACT_EVALUATION_AI"
+            if config.get(section, "worker_mode", fallback="embedded").strip().lower() != worker_mode:
+                return
+            if not all(config.getboolean(section, key, fallback=False) for key in ("enabled", "worker_enabled")):
+                return
+            settings = storage_settings(config)
+            for cleanup in (cleanup_deleted_evaluations, cleanup_removed_attachments):
+                try:
+                    cleanup(settings)
+                except Exception:
+                    logging.exception("계약평가 파일 정리 실패: %s", cleanup.__name__)
+            if time.monotonic() >= next_upload_cleanup:
+                next_upload_cleanup = time.monotonic() + 600
+                with get_db_connection() as conn:
+                    cleanup_pending_uploads(conn)
+        except Exception:
+            logging.exception("계약평가 정리 워커 처리 오류")
+        stop.wait(60)
+
+
 def _worker_loop(worker_mode="embedded"):
     next_recovery = 0.0
-    next_upload_cleanup = 0.0
     while True:
         try:
             config = load_contract_ai_config()
@@ -63,15 +95,6 @@ def _worker_loop(worker_mode="embedded"):
             if time.monotonic() >= next_recovery:
                 _recover_stale_jobs(config)
                 next_recovery = time.monotonic() + 30
-            if time.monotonic() >= next_upload_cleanup:
-                next_upload_cleanup = time.monotonic() + 600
-                try:
-                    with get_db_connection() as conn:
-                        cleanup_pending_uploads(conn)
-                    cleanup_deleted_evaluations(storage_settings(config))
-                    cleanup_removed_attachments(storage_settings(config))
-                except Exception:
-                    logging.exception("계약평가 임시 첨부 정리 실패")
             job = _claim_next_job()
             if job:
                 _execute_claim(job)
@@ -107,6 +130,8 @@ def run_external_worker():
                 logging.exception("계약평가 서비스 워커 생존 신호 저장 실패")
 
     publish_heartbeat()
+    threading.Thread(target=_cleanup_loop, args=("external", stop),
+                     name="contract-evaluation-cleanup", daemon=True).start()
     threading.Thread(target=service_heartbeat, name="contract-service-heartbeat", daemon=True).start()
     threading.Thread(target=notification_loop, args=("external",),
                      name="contract-evaluation-notifications", daemon=True).start()

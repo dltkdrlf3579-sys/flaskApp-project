@@ -2,10 +2,68 @@
 import logging
 import re
 import shutil
+from itertools import groupby
 
 from db_connection import get_db_connection
 from .assessment_documents import artifact_key, stream_sha256
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
+
+
+def _linked(path):
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def _verify_absent(path):
+    # Unlike exists(), lstat does not silently treat permission failures as absence.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("삭제 후 파일 또는 폴더가 남아 있음")
+
+
+def _failure(attachment_id, stage, exc):
+    if isinstance(exc, OSError):
+        code = getattr(exc, "winerror", None) or exc.errno
+        reason = f"{type(exc).__name__} (OS {code})"
+    else:
+        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+    return f"첨부 {attachment_id} · {stage} · {reason}"
+
+
+def _record_cleanup(conn, key, errors, attachment_id=0):
+    if errors:
+        logging.warning("계약평가 파일 정리 재시도 예정 (%s): %s", key, errors)
+    # Allow rolling deployment before the optional diagnostics migration is applied.
+    if not conn.execute("SELECT to_regclass('contract_evaluation_cleanup') AS tbl").fetchone()["tbl"]:
+        return
+    # A missing grant on the diagnostics table must not undo the cleanup status.
+    conn.execute("SAVEPOINT cleanup_log")
+    try:
+        _write_cleanup_log(conn, key, errors, attachment_id)
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT cleanup_log")
+        logging.exception("계약평가 파일 정리 이력 저장 실패 (%s)", key)
+    finally:
+        conn.execute("RELEASE SAVEPOINT cleanup_log")
+
+
+def _write_cleanup_log(conn, key, errors, attachment_id):
+    if errors:
+        conn.execute(
+            """INSERT INTO contract_evaluation_cleanup(evaluation_id, attachment_id, last_error)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (evaluation_id, attachment_id) DO UPDATE
+               SET failures=contract_evaluation_cleanup.failures+1, last_error=EXCLUDED.last_error,
+                   last_failed_at=clock_timestamp(), resolved_at=NULL""",
+            (key, attachment_id, "\n".join(errors)[:8000]),
+        )
+    else:
+        conn.execute(
+            """UPDATE contract_evaluation_cleanup SET resolved_at=clock_timestamp()
+               WHERE evaluation_id=%s AND (%s=0 OR attachment_id=%s) AND resolved_at IS NULL""",
+            (key, attachment_id, attachment_id),
+        )
 
 
 def _remove_evaluation_files(conn, evaluation_id, settings, attachment_id=None):
@@ -29,46 +87,77 @@ def _remove_evaluation_files(conn, evaluation_id, settings, attachment_id=None):
            LEFT JOIN contract_evaluation_documents d ON d.attachment_id=a.id AND d.job_id=runs.job_id
            LEFT JOIN contract_evaluation_run_settings s ON s.job_id=runs.job_id
            WHERE a.board_type='contract_evaluation' AND a.item_key=%s
-             AND (%s::bigint IS NULL OR (a.id=%s AND a.is_deleted=2))""",
+             AND (%s::bigint IS NULL OR (a.id=%s AND a.is_deleted=2))
+           ORDER BY a.id""",
         (attachment_id, evaluation_id, attachment_id, attachment_id),
     ).fetchall()
-    originals = set()
+    if not rows:
+        return ["등록된 첨부 경로가 없어 삭제 여부를 확인할 수 없습니다."]
+    errors = []
+    for ident, group in groupby(rows, key=lambda row: row["id"]):
+        try:
+            _remove_attachment(list(group), evaluation_id, settings, allowed, errors)
+        except (OSError, ValueError, RuntimeError) as exc:
+            errors.append(_failure(ident, "저장 경로 및 판독 정보 확인", exc))
+    return errors
+
+
+def _remove_attachment(rows, evaluation_id, settings, allowed, errors):
+    first = rows[0]
+    source = PROJECT_ROOT / first["file_path"]
+    parent = source.parent.resolve()
+    if (parent not in allowed or _linked(source)
+            or not re.fullmatch(r"[a-f0-9]{32}(?:_.+)?[.][a-zA-Z0-9]+", source.name)
+            or source.suffix.lower()[1:] not in ALLOWED_EXTENSIONS):
+        raise ValueError("첨부 저장 경로 확인 필요")
+    if parent == settings.get("vm_folder") and not parent.is_dir():
+        raise ValueError("VM 저장 폴더 접근 불가")
+    roots = {parent / "extracted"}
+    if settings.get("render_folder"):
+        roots.add(settings["render_folder"])
+    if any(_linked(root) for root in roots):
+        raise ValueError("판독 폴더 연결 경로 확인 필요")
     folders = set()
+    digest = first["file_sha256"]
+    original_needed = False
     for row in rows:
-        source = PROJECT_ROOT / row["file_path"]
-        if (source.parent.resolve() not in allowed or source.is_symlink()
-                or not re.fullmatch(r"[a-f0-9]{32}(?:_.+)?[.][a-zA-Z0-9]+", source.name)
-                or source.suffix.lower()[1:] not in ALLOWED_EXTENSIONS):
-            raise ValueError("첨부 저장 경로 확인 필요")
-        if not row["shared"]:
-            originals.add(source)
-        roots = {source.parent.resolve() / "extracted"}
-        if settings.get("render_folder"):
-            roots.add(settings["render_folder"])
         if row["extracted_text_path"]:
             folder = (PROJECT_ROOT / row["extracted_text_path"]).parent
             if folder.parent.resolve() not in roots or not re.fullmatch("[a-f0-9]{64}", folder.name):
                 raise ValueError("판독 폴더 경로 확인 필요")
             folders.add(folder)
-        elif row["options"] is not None and source.is_file():
+        elif row["options"] is not None:
             # Cancellation may precede the first document row, leaving a partial manifest.
-            digest = row["file_sha256"]
             if not digest:
-                with source.open("rb") as stream:
-                    digest = stream_sha256(stream)
+                try:
+                    with source.open("rb") as stream:
+                        digest = stream_sha256(stream)
+                    original_needed = True
+                except FileNotFoundError:
+                    continue
             for kind in (*ALLOWED_EXTENSIONS, "pdf-native", "xlsx-native"):
                 key = artifact_key(evaluation_id, row["id"], row["file_name"], digest, kind, row["options"])
                 folders.update(base / key for base in roots if base.resolve() == base)
-    for folder in folders:
-        if folder.is_symlink() or folder.resolve().parent != folder.parent.resolve():
-            raise ValueError("판독 폴더 연결 경로 확인 필요")
+    failed = False
+    for folder in sorted(folders):
         try:
-            shutil.rmtree(folder)
-        except FileNotFoundError:
-            if folder.exists():
-                raise
-    for source in originals:
-        source.unlink(missing_ok=True)
+            if _linked(folder) or folder.resolve().parent != folder.parent.resolve():
+                raise ValueError("판독 폴더 연결 경로 확인 필요")
+            try:
+                shutil.rmtree(folder)
+            except FileNotFoundError:
+                pass
+            _verify_absent(folder)
+        except (OSError, ValueError, RuntimeError) as exc:
+            failed = True
+            errors.append(_failure(first["id"], "판독 폴더 삭제", exc))
+    # An unfinished run may require the original to reconstruct its artifact key on retry.
+    if not first["shared"] and not (failed and original_needed):
+        try:
+            source.unlink(missing_ok=True)
+            _verify_absent(source)
+        except (OSError, ValueError) as exc:
+            errors.append(_failure(first["id"], "원본 삭제", exc))
 
 
 def cleanup_removed_attachments(settings, evaluation_id=None):
@@ -91,10 +180,9 @@ def cleanup_removed_attachments(settings, evaluation_id=None):
                 (evaluation_id, evaluation_id),
             ).fetchall()
             for row in rows:
-                try:
-                    _remove_evaluation_files(conn, row["item_key"], settings, row["id"])
-                except (OSError, ValueError):
-                    logging.exception("계약평가 첨부 삭제 재시도 예정 (%s)", row["id"])
+                errors = _remove_evaluation_files(conn, row["item_key"], settings, row["id"])
+                _record_cleanup(conn, row["item_key"], errors, row["id"])
+                if errors:
                     continue
                 conn.execute("UPDATE attachments SET is_deleted=1 WHERE id=%s AND is_deleted=2", (row["id"],))
     except Exception:
@@ -118,11 +206,11 @@ def cleanup_deleted_evaluations(settings, ids=None):
                 "SELECT pg_try_advisory_xact_lock(hashtextextended('ce-files:' || %s, 0)) AS ready",
                 (key,),
             ).fetchone()["ready"]:
+                _record_cleanup(conn, key, ["채점 워커가 파일을 사용 중입니다."])
                 continue
-            try:
-                _remove_evaluation_files(conn, key, settings)
-            except (OSError, ValueError):
-                logging.exception("계약평가 파일 삭제 재시도 예정 (%s)", key)
+            errors = _remove_evaluation_files(conn, key, settings)
+            _record_cleanup(conn, key, errors)
+            if errors:
                 continue
             conn.execute("UPDATE contract_evaluations SET status='deleted' WHERE evaluation_id=%s", (key,))
         if ids:
