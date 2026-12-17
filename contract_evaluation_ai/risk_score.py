@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .aggregation import decide, resolve, wire, size, IncompleteReduction
+from .packets import ordered_packets
 from .run_store import RunOwnershipLost
 
 
@@ -52,21 +53,24 @@ def _assign_unmarked(facts, rows, client, limit):
                     or any(not isinstance(c, str) or c not in names for c in checks)):
                 return
             updates[key] = tuple(sorted(set(checks)))
-        if updates.keys() == allowed:
-            for key, checks in updates.items():
-                facts[int(key)]["checks"] = checks
+        return updates if updates.keys() == allowed else None
 
-    batch = []
-    for i in pending:
-        row = dict(id=str(i), role=facts[i]["role"], quote=facts[i]["evidence_summary"])
-        if size([row]) > available:
-            continue  # An uncertain citation remains available to every check.
-        if batch and (len(batch) >= 32 or size(batch + [row]) > available):
-            classify(batch)
-            batch = []
-        batch.append(row)
-    if batch:
-        classify(batch)
+    def batches():
+        batch = []
+        for i in pending:
+            row = dict(id=str(i), role=facts[i]["role"], quote=facts[i]["evidence_summary"])
+            if size([row]) > available:
+                continue  # An uncertain citation remains available to every check.
+            if batch and (len(batch) >= 32 or size(batch + [row]) > available):
+                yield batch
+                batch = []
+            batch.append(row)
+        if batch:
+            yield batch
+
+    for updates in ordered_packets(client, batches(), classify):
+        for key, checks in (updates or {}).items():
+            facts[int(key)]["checks"] = checks
 
 
 def _judge(row, facts, client, guidance, prompt, limited, limit, cache, r10_scope):

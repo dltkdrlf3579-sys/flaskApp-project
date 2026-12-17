@@ -14,6 +14,7 @@ from .certificates import EXAMPLE, SYSTEM, certificate_result, supports_expiry
 from .aggregation import IncompleteReduction, decide, overflow, resolve, size
 from .cross_checks import TRAINING, EVENT_PROMPT, training_events, training_report, inspection_reason
 from .run_store import RunOwnershipLost
+from .packets import ordered_packets
 from . import criteria
 from . import general_exam
 from .quick_checks import short_result, certificate_page
@@ -57,7 +58,7 @@ def _certificate_dates(verdict, cited, packets):
     return sorted(set(dates))
 
 
-def _pack(records, byte_limit):
+def _pack(records, byte_limit, *, project=None):
     """Budget includes serialized metadata and separators; split long units, never drop tails."""
     batch = []
     used = 2
@@ -65,7 +66,8 @@ def _pack(records, byte_limit):
         pending = [record]
         while pending:
             current = pending.pop()
-            size = len(_wire(current).encode("utf-8")) + 1
+            sent = project(current, len(batch)) if project else current
+            size = len(_wire(sent).encode("utf-8")) + 1
             if size + 2 > byte_limit:
                 text = current["text"]
                 mid = len(text) // 2
@@ -94,11 +96,14 @@ def _split_at(records):
     return len(records) // 2
 
 
+def _fact_input(row, i):
+    return {"source": str(i), "text": row["text"], "location": row["location"],
+            "file_id": row["file_id"], "context": row.get("context", ""),
+            "kind": row["kind"], "reference_only": row.get("reference_only", False)}
+
+
 def _model_facts(client, instruction, batch):
-    payload = [{"source": str(i), "text": row["text"], "location": row["location"],
-                "file_id": row["file_id"], "context": row.get("context", ""),
-                "kind": row["kind"], "reference_only": row.get("reference_only", False)}
-               for i, row in enumerate(batch)]
+    payload = [_fact_input(row, i) for i, row in enumerate(batch)]
     if client.mode == "mock":
         # A literal search demonstrates retrieval, without manufacturing an AI observation.
         facts = []
@@ -289,13 +294,42 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
     return result
 
 
+def _extraction_guide(item):
+    """Extract observations only. Full rules stay in the decision and risk stages."""
+    text = item["manual_text"]
+    front, marker, instructions = text.partition("#### AI 채점 지시")
+    if not marker or not instructions.strip() or not front.startswith("### [EHS-"):
+        return text
+    lines = [front.splitlines()[0]]
+    if item.get("risk_rows"):
+        # Retain the actual definitions that distinguish the ten subchecks.
+        lines.extend(line for line in front.splitlines() if re.match(r"^- R\d+ \|", line))
+    elif item["item_id"] not in criteria.CHECKS:
+        return text
+    lines.append(instructions.strip())
+    return "\n".join(lines)
+
+
+def _distinct_units(records):
+    # Never deduplicate people, dates, or repeated forms at different locations.
+    from hashlib import sha256
+    seen = set()
+    for row in records:
+        fingerprint = (row["file_id"], row.get("unit_key"), row["location"], row["kind"],
+                       row.get("reference_only", False), row.get("context"),
+                       sha256(row["text"].encode("utf-8")).digest())
+        if fingerprint not in seen:
+            seen.add(fingerprint)
+            yield row
+
+
 def _extract(item, records, client, settings, byte_limit, metadata, facts, issues, scanned):
     marker = "## 근거 단위 대조"
     instruction = settings["classification_prompt"].rpartition(marker)[2]
-    instruction += "\n" + item["manual_text"]
-    instruction += focus(item["item_id"], settings.get("classification_prompt", ""))
     planned = (settings.get("_item_first") and client.mode == "internal"
                and settings.get("execution_mode") == "internal" and not item.get("evidence_only"))
+    instruction += "\n" + (_extraction_guide(item) if planned else item["manual_text"])
+    instruction += focus(item["item_id"], settings.get("classification_prompt", ""))
     if planned:
         instruction += criteria.instruction(item["item_id"], prompt_section(settings["classification_prompt"], "met"))
     instruction += ("\n이 항목의 핵심 문구·값만 짧게 원문 인용한다. 반복되는 같은 사실은 대표 근거만 남긴다. "
@@ -324,13 +358,27 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
     budget = byte_limit - len(instruction.encode("utf-8")) - 512
     if budget < 512:
         raise ValueError("요청 한도보다 평가 기준이 큽니다.")
-    for batch in _pack(records, budget):
+    def read_one(batch):
+        try:
+            return batch, _model_facts(client, instruction, batch), None
+        except RunOwnershipLost:
+            raise
+        except Exception as error:
+            return batch, None, error
+
+    short = planned and item["item_id"] in {"EHS-02", "EHS-03", "EHS-05", "EHS-21"}
+    # File paths and hashes remain local. Only budget for actual prompt data.
+    batches = (_pack(_distinct_units(records), budget, project=_fact_input)
+               if planned else _pack(records, budget))
+    for batch, response, failure in ordered_packets(client, batches, read_one, first_alone=short):
         scanned.update(row["file_id"] for row in batch)
         pending = [batch]
         while pending:
             part = pending.pop()
             try:
-                answer = _model_facts(client, instruction, part)
+                if part is batch and failure is not None:
+                    raise failure
+                answer = response if part is batch else _model_facts(client, instruction, part)
                 if not isinstance(answer, dict) or not isinstance(answer.get("facts"), list):
                     raise ValueError("근거 배열 누락")
                 for candidate in answer["facts"]:
@@ -353,7 +401,7 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                     if key not in seen:
                         seen.add(key)
                         facts.append(fact)
-                if planned and not issues and item["item_id"] in {"EHS-02", "EHS-03", "EHS-05", "EHS-21"}:
+                if short and not issues:
                     early = criteria.proven_result(item, facts)
                     if early:
                         return early

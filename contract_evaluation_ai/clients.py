@@ -12,6 +12,7 @@ from typing import Any
 import requests
 
 from .api_capacity import SharedApiCapacity
+from .run_store import wait_for_retry
 from .key_fields import incidental_blur
 from .document_extraction import create_document_text_extractor
 from .settings import nonnegative_float, positive_int
@@ -107,6 +108,9 @@ class InternalContractLlmClient:
         self.model = _required(config, "CONTRACT_LLM", "model_name")
         self.temperature = config.getfloat("CONTRACT_LLM", "temperature", fallback=0.0)
         self.timeout = config.getfloat("CONTRACT_LLM", "timeout_seconds", fallback=180.0)
+        self.text_timeout = config.getfloat("CONTRACT_LLM", "text_timeout_seconds", fallback=self.timeout)
+        if self.text_timeout <= 0:
+            self.text_timeout = self.timeout
         # Keep the existing internal gateway proxy default. An empty option selects direct routing.
         self.proxy = config.get("CONTRACT_LLM", "openai_proxy", fallback=base_url).strip()
         self.headers = _build_default_headers(config)
@@ -219,16 +223,23 @@ class InternalContractLlmClient:
         # Share the per-request limit across transport retries and JSON corrections.
         prompt = user_prompt
         corrections = 0
+        metrics = getattr(self, "request_times", None)
         for attempt in range(1, self.max_attempts + 1):
+            if metrics and attempt > 1:
+                metrics.add("retries")
             try:
                 text = self._invoke_text(system_prompt, prompt, before_request)
             except Exception as exc:
                 if attempt >= self.max_attempts or not _is_retryable_error(exc):
                     raise
-                time.sleep(self.retry_wait_seconds)
+                with metrics.during("backoff") if metrics else nullcontext():
+                    wait_for_retry(self.retry_wait_seconds, time.sleep)
                 continue
             try:
-                return parse_json_object(text)
+                answer = parse_json_object(text)
+                if metrics and attempt > 1:
+                    metrics.add("recovered")
+                return answer
             except ValueError:
                 if attempt >= self.max_attempts or corrections >= self.json_parse_retries:
                     raise
@@ -248,7 +259,8 @@ class InternalContractLlmClient:
                 response = requests.post(self.url, headers=self.headers,
                                          json=dict(model=self.model, temperature=self.temperature, messages=messages),
                                          proxies={"http": self.proxy, "https": self.proxy, "all": ""},
-                                         timeout=self.timeout, allow_redirects=False)
+                                         timeout=self.text_timeout if kind == "text" else self.timeout,
+                                         allow_redirects=False)
         if response.status_code != 200:
             message = f"사내 LLM HTTP {response.status_code}"
             if response.status_code == 400 and any(token in response.text.lower() for token in

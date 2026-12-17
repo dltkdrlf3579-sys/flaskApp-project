@@ -1,7 +1,7 @@
 """PostgreSQL-backed admission for actual outbound requests across portal workers."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import logging
 import threading
@@ -44,12 +44,15 @@ class SharedApiCapacity:
 
     @contextmanager
     def acquire(self, before_request=None):
-        with self.condition:
+        metrics = getattr(self, "metrics", None)
+        with metrics.during("waiting") if metrics else nullcontext(), self.condition:
             while True:
                 slot, delay = self._reserve(before_request)
                 if slot is not None:
                     break
-                self.condition.wait(timeout=min(delay, 3.0))
+                key = "rate_wait" if self.rate_limited else "slot_wait"
+                with metrics.during(key) if metrics else nullcontext():
+                    self.condition.wait(timeout=min(delay, 3.0))
         try:
             yield
         finally:
@@ -65,6 +68,7 @@ class SharedApiCapacity:
                     self.condition.notify(1)
 
     def _reserve(self, before_request=None):
+        self.rate_limited = False
         if self.connection is None:
             self.connection = get_db_connection()
         conn = self.connection
@@ -85,6 +89,7 @@ class SharedApiCapacity:
                 (self.quota_key,),
             ).fetchone()
             if window["requests"] >= self.calls_per_minute:
+                self.rate_limited = True
                 conn.commit()
                 return None, max(0.05, float(window["wait"] or 0))
             # Inspect the shared lock table to exclude slots already owned by this session as well.

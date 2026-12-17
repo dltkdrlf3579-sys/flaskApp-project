@@ -5,13 +5,15 @@ from time import monotonic
 from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
+from contextlib import nullcontext
 from threading import Lock
 from typing import Any
 
 from .api_capacity import llm_parallelism
 from .assessment_documents import prepare_document
 from .applicability import ITEM_ROWS, RISK_SUBCONTRACT, item_scope, read_declaration
-from .clients import create_llm_client, create_text_extractor
+from .clients import InternalContractLlmClient, create_llm_client, create_text_extractor
+from .packets import PacketPool
 from .evidence import evaluate_item
 from .manual import parse_active_manual_items
 from .item_plan import DocumentBank, dispatch, incomplete_for
@@ -20,7 +22,7 @@ from .timing import RequestTimes
 from .key_fields import image_instructions
 from .routing import filename_candidates, index_document, item_records, routing_summary
 from .run_store import (
-    finish_run, image_call_reserver, job_write_connection, load_run_inputs,
+    check_cancelled, finish_run, image_call_reserver, job_write_connection, load_run_inputs,
     RunOwnershipLost, runtime_settings,
 )
 from .settings import load_contract_ai_config, positive_int
@@ -64,7 +66,9 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     extractor.reserve_run_call = image_call_reserver(job_id)
     client = create_llm_client(config)
     concurrency = llm_parallelism(config)
-    file_workers = min(concurrency, 8, positive_int(config, "CONTRACT_TEXT_EXTRACTOR", "file_parallelism", 8))
+    # Document preparation also does local I/O. Throttle HTTP separately at admission.
+    file_workers = min(80, positive_int(config, "CONTRACT_TEXT_EXTRACTOR", "file_parallelism", concurrency))
+    packet_width = min(concurrency, positive_int(config, "CONTRACT_LLM", "packet_parallelism", concurrency))
     progress_lock = Lock()
     completed = 0
     total = len(attachments)
@@ -74,17 +78,26 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     hints = {str(a["id"]): sorted(guide_ids(a["file_name"])) for a in attachments}
     selective = settings["execution_mode"] == "internal" and client.mode == "internal"
     completed_items = 0
-    timing = RequestTimes()
+    timing = RequestTimes(concurrency, file_workers, len(items))
     if selective:
         extractor.item_first = True
+        extractor.request_times = timing
         extractor.assessment_date = metadata.get("assessment_date")
-        client.request_times = timing
+        for gateway in (client, getattr(extractor, "analysis_client", None)):
+            if gateway is not None:
+                gateway.request_times = timing
+                if getattr(gateway, "capacity", None) is not None:
+                    gateway.capacity.metrics = timing
         if getattr(extractor, "analysis_client", None):
-            extractor.analysis_client.request_times = timing
             extractor.analysis_client.image_instructions = image_instructions(settings["classification_prompt"])
 
     def process_file(attachment):
+        with timing.during("files"):
+            return read_file(attachment)
+
+    def read_file(attachment):
         nonlocal completed
+        check_cancelled()
         file_started = monotonic()
         def report(stage, detail):
             with progress_lock:
@@ -229,10 +242,16 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
 
     # Item coordinators wait only for their own documents. Separate executor
     # pools prevent a blocked item from taking a file or image execution slot.
-    with (ThreadPoolExecutor(max_workers=concurrency) as images,
+    monitor = selective and isinstance(client, InternalContractLlmClient)
+    with (timing.reporting(job_id) if monitor else nullcontext(),
+          PacketPool(concurrency, timing) as packets,
+          ThreadPoolExecutor(max_workers=concurrency) as images,
           ThreadPoolExecutor(max_workers=file_workers) as files,
           ThreadPoolExecutor(max_workers=2) as lookup):
         extractor.image_pool = images
+        if selective:
+            client.packet_pool = packets
+            client.packet_parallelism = packet_width
         def names():
             ambiguous = [a for a in attachments if str(a["id"]) in bank.anonymous]
             return dispatch(lookup, filename_candidates, client, ambiguous, settings.get("routing_prompt"), limit)
@@ -243,6 +262,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         for index, result in _completed_tasks(items, max(1, len(items)) if selective else concurrency, score):
             review |= result["status"] == "review_required"
             _save_item_result(job_id, evaluation_id, result)
+            timing.add("completed")
             with progress_lock:
                 completed_items += 1
                 _update_progress(job_id, evaluation_id, "scoring", completed_items, len(items),

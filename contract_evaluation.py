@@ -383,7 +383,9 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
             """SELECT j.id, j.attempt, j.input_revision, j.status, j.stage, j.execution_mode, j.progress_current,
                       j.progress_total, j.progress_message, j.error_message, o.status AS notification_status,
                       s.evaluation->>'company_name' AS company_name, s.evaluation->>'business_number' AS business_number,
-                      s.settings->'retained' AS retained
+                      s.settings->'retained' AS retained,
+                      to_jsonb(j)->'api_metrics' AS api_metrics,
+                      EXTRACT(EPOCH FROM clock_timestamp())::bigint AS sampled_now
                FROM contract_evaluation_jobs j LEFT JOIN contract_evaluation_notification_outbox o ON o.job_id=j.id
                LEFT JOIN contract_evaluation_run_settings s ON s.job_id=j.id
                WHERE j.id = %s AND j.evaluation_id = %s""",
@@ -464,6 +466,10 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
     if job:
         job_status = str(job.get("stage") or job.get("status") or "queued")
         job["status_label"] = STATUS_LABELS.get(job_status, job_status)
+        metrics = job.get("api_metrics")
+        if isinstance(metrics, dict):
+            metrics["age"] = max(0, job["sampled_now"] - metrics.get("sampled_at", 0))
+        job.pop("sampled_now", None)
     included_ids = {row["id"] for row in inputs}
     documents_by_id = {row["attachment_id"]: row for row in document_rows}
     same_company = not job or not job["input_revision"] or job["business_number"] == evaluation["business_number"]

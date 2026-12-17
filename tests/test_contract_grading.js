@@ -21,7 +21,10 @@ item = dict(item_id="EHS-09", item_name="Risk", score=1, status="scored", max_sc
             evidence=[dict(file_id=3, unit_key="page1"), dict(file_id=3)],
             satisfied_requirements=["Review"])
 args = dict(evaluation=dict(evaluation_id="CE-test", revision=1, edit_revision=1),
-            job=dict(id=1, status="running", attempt=1, retained={}),
+            job=dict(id=1, status="running", attempt=1, retained={}, api_metrics=dict(
+                age=1, active=7, limit=80, peak=20, image=2, text=5, waiting=13, queued=4, files=8,
+                completed=8, total=21, elapsed=1214, avg_image=12.3, avg_text=125.5, timeout=3,
+                retries=3, recovered=2, calls={"text":41,"image":117}, rate_wait=0, slot_wait=4, backoff=0)),
             evidence_inputs={1:[dict(id=3, download_url="/original", file_name="example.pdf")]},
             attachments=[], item_results=[item, dict(item_id="EHS-16", max_score=3, score=None, status="not_applicable")])
 pages = {}
@@ -168,13 +171,20 @@ test('grading polls preserve details and evidence opens without replacing the ev
             const evidence = page.locator('[data-detail-key="EHS-09:evidence"]');
             const risk = page.locator('[data-detail-key="EHS-09:risk"]');
             const previous = await evidence.elementHandle();
+            const activity = page.locator('[data-detail-key="calls-1"]');
+            assert.match(await page.locator('.grading-activity').innerText(), /7 \/ 80/);
+            await activity.locator('summary').click();
             await evidence.locator('summary').click();
             await risk.locator('summary').click();
             await previous.waitForElementState('hidden');
+            assert(await activity.evaluate(e => e.open));
+            assert.match(await activity.innerText(), /125\.5초/);
             assert(await evidence.evaluate(e => e.open));
             assert(await risk.evaluate(e => e.open));
             await risk.locator('summary').click();
             await page.waitForSelector('#grading-panel[data-active="0"]');
+            assert(await activity.evaluate(e => e.open));
+            assert.match(await page.locator('.grading-activity').innerText(), /최대 동시 호출 20건/);
             assert.equal(await page.locator('.separate-check').count(), 4);
             for (const n of [12, 22, 24, 25]) {
                 const row = page.locator('[data-item-id="EHS-' + n + '"]');

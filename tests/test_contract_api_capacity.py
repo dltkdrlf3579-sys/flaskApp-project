@@ -75,6 +75,40 @@ with SharedApiCapacity(sys.argv[1], 1, 2).acquire():
             child.wait(timeout=10)
 
 
+def test_metrics_optional_migration_and_worker_ownership(db):
+    from contract_evaluation_ai.timing import RequestTimes
+    from time import monotonic
+    with get_db_connection() as conn:
+        conn.execute("INSERT INTO contract_evaluations(evaluation_id, contract_name) VALUES ('QA','Example')")
+        conn.execute(
+            """INSERT INTO attachments(board_type,item_key,file_name,file_path,file_sha256)
+               VALUES ('contract_evaluation','QA','example.pdf','example.pdf',%s)""", ("a" * 64,)
+        )
+    job, _ = run_store.create_run("QA", "tester", run_store_config())
+    job_id = job["id"]
+    first = worker._claim_next_job()
+    metrics = RequestTimes(80, 24, 21)
+    with run_store.run_claim(job_id, first["worker_id"]):
+        assert not metrics._save(job_id, initial=True)
+        with get_db_connection() as conn:
+            sql = (PROJECT_ROOT / "migrations/018_contract_evaluation_metrics.sql").read_text(encoding="utf-8")
+            conn.execute(sql)
+            conn.execute(sql)
+        with metrics.reporting(job_id):
+            with metrics.sending("text", monotonic()):
+                assert metrics._save(job_id)
+                with get_db_connection() as conn:
+                    row = conn.execute("SELECT to_jsonb(j)->'api_metrics' AS m FROM contract_evaluation_jobs j").fetchone()
+                    assert row["m"]["active"] == 1
+            metrics.add("completed")
+    with run_store.run_claim(job_id, "wrong"), pytest.raises(run_store.RunOwnershipLost):
+        metrics._save(job_id)
+    with get_db_connection() as conn:
+        stats = conn.execute("SELECT api_metrics FROM contract_evaluation_jobs").fetchone()["api_metrics"]
+        assert stats["active"] == 0 and stats["peak"] == stats["completed"] == 1
+        assert stats["calls"] == {"text": 1} and stats["limit"] == 80
+
+
 def test_image_budget_survives_reclaim_and_rejects_late_writer(db):
     config = run_store_config()
     with get_db_connection() as conn:

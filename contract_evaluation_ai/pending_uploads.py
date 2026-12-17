@@ -1,12 +1,19 @@
 """Clean up staged uploads and files owned by deleted contract evaluations."""
 import logging
+import os
 import re
 import shutil
+import stat
+import threading
 from itertools import groupby
+from pathlib import Path
 
 from .database import get_db_connection
 from .assessment_documents import artifact_key, stream_sha256
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
+
+
+cleanup_requested = threading.Event()
 
 
 def _linked(path):
@@ -20,6 +27,37 @@ def _verify_absent(path):
     except FileNotFoundError:
         return
     raise ValueError("삭제 후 파일 또는 폴더가 남아 있음")
+
+
+def _retry_readonly(operation, name, error):
+    """Windows refuses unlink on read-only files. Never modify a link, ACL or directory."""
+    if (os.name != "nt" or not isinstance(error, PermissionError)
+            or operation not in (os.remove, os.unlink)):
+        raise error
+    path = Path(name)
+    meta = path.lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1
+            or meta.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not meta.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+        raise error
+    path.chmod(stat.S_IWRITE)
+    try:
+        operation(name)
+    except OSError:
+        path.chmod(stat.S_IREAD)
+        raise
+
+
+def _delete_tree(folder):
+    try:
+        shutil.rmtree(folder)
+    except PermissionError:
+        if os.name != "nt" or _linked(folder):
+            raise
+        shutil.rmtree(folder, onerror=lambda op, path, exc: _retry_readonly(op, path, exc[1]))
+    except FileNotFoundError:
+        pass
+    _verify_absent(folder)
 
 
 def _failure(attachment_id, stage, exc):
@@ -143,18 +181,24 @@ def _remove_attachment(rows, evaluation_id, settings, allowed, errors):
         try:
             if _linked(folder) or folder.resolve().parent != folder.parent.resolve():
                 raise ValueError("판독 폴더 연결 경로 확인 필요")
-            try:
-                shutil.rmtree(folder)
-            except FileNotFoundError:
-                pass
-            _verify_absent(folder)
+            _delete_tree(folder)
         except (OSError, ValueError, RuntimeError) as exc:
             failed = True
             errors.append(_failure(first["id"], "판독 폴더 삭제", exc))
     # An unfinished run may require the original to reconstruct its artifact key on retry.
     if not first["shared"] and not (failed and original_needed):
         try:
-            source.unlink(missing_ok=True)
+            if first["file_sha256"]:
+                try:
+                    with source.open("rb") as stream:
+                        if stream_sha256(stream) != first["file_sha256"]:
+                            raise ValueError("등록된 원본과 내용이 달라 삭제 보류")
+                except FileNotFoundError:
+                    return
+            try:
+                source.unlink(missing_ok=True)
+            except PermissionError as exc:
+                _retry_readonly(os.unlink, source, exc)
             _verify_absent(source)
         except (OSError, ValueError) as exc:
             errors.append(_failure(first["id"], "원본 삭제", exc))
@@ -190,6 +234,43 @@ def cleanup_removed_attachments(settings, evaluation_id=None):
         logging.exception("계약평가 삭제 첨부 정리 실패, 워커에서 재시도 예정")
 
 
+def _clean_post(conn, key, settings):
+    # Workers hold a shared session lock until rendering and HTTP threads exit.
+    if not conn.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('ce-files:' || %s, 0)) AS ready",
+        (key,),
+    ).fetchone()["ready"]:
+        errors = ["평가 워커가 파일을 사용 중입니다."]
+    else:
+        errors = _remove_evaluation_files(conn, key, settings)
+    _record_cleanup(conn, key, errors)
+    status = "cleanup_pending" if errors else "deleted"
+    conn.execute("""UPDATE contract_evaluations SET status=%s
+                    WHERE evaluation_id=%s AND is_deleted=1 AND status<>%s""", (status, key, status))
+    return bool(errors)
+
+
+def recheck_deleted_batch(settings, before=None, limit=5):
+    """Revisit old completed deletes once per worker start, never walk the storage root."""
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            """SELECT e.id, e.evaluation_id FROM contract_evaluations e
+               WHERE e.is_deleted=1 AND e.status='deleted'
+                 AND (%s::bigint IS NULL OR e.id < %s)
+                 AND EXISTS (SELECT FROM attachments a WHERE a.board_type='contract_evaluation'
+                             AND a.item_key=e.evaluation_id AND a.is_deleted=1)
+                 AND NOT EXISTS (SELECT FROM attachments a WHERE a.board_type='contract_evaluation'
+                                 AND a.item_key=e.evaluation_id AND a.is_deleted IS DISTINCT FROM 1)
+                 AND NOT EXISTS (SELECT FROM contract_evaluation_jobs j WHERE j.evaluation_id=e.evaluation_id
+                                 AND j.status IN ('queued','running'))
+               ORDER BY e.id DESC LIMIT %s FOR UPDATE OF e SKIP LOCKED""",
+            (before, before, limit),
+        ).fetchall()
+        for row in rows:
+            _clean_post(conn, row["evaluation_id"], settings)
+        return rows[-1]["id"] if len(rows) == limit else 0
+
+
 def cleanup_deleted_evaluations(settings, ids=None):
     # Commit the deletion request first. Locked files can then be retried even after restart.
     with get_db_connection() as conn:
@@ -199,25 +280,15 @@ def cleanup_deleted_evaluations(settings, ids=None):
                  AND (%s::jsonb IS NULL OR evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)))
                ORDER BY evaluation_id FOR UPDATE SKIP LOCKED""", (ids, ids),
         ).fetchall()
-        for row in rows:
-            key = row["evaluation_id"]
-            # Workers hold a shared session lock until all rendering and HTTP threads exit.
-            if not conn.execute(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended('ce-files:' || %s, 0)) AS ready",
-                (key,),
-            ).fetchone()["ready"]:
-                _record_cleanup(conn, key, ["평가 워커가 파일을 사용 중입니다."])
-                continue
-            errors = _remove_evaluation_files(conn, key, settings)
-            _record_cleanup(conn, key, errors)
-            if errors:
-                continue
-            conn.execute("UPDATE contract_evaluations SET status='deleted' WHERE evaluation_id=%s", (key,))
+        pending = sum(_clean_post(conn, row["evaluation_id"], settings) for row in rows)
         if ids:
-            return conn.execute(
+            pending = conn.execute(
                 """SELECT count(*) AS n FROM contract_evaluations
                    WHERE evaluation_id IN (SELECT jsonb_array_elements_text(%s::jsonb)) AND status='cleanup_pending'""", (ids,),
             ).fetchone()["n"]
+    if ids and pending:
+        cleanup_requested.set()
+    return pending
 
 
 def cleanup_pending_uploads(conn, *, ids=None, owner=None):

@@ -11,6 +11,7 @@ from uuid import uuid4
 from .assessment_documents import evidence_records
 from .evidence import _pack, _wire
 from .guide import SEPARATE, guide_ids, supplementary_ids
+from .packets import ordered_packets
 from .run_store import RunOwnershipLost
 
 
@@ -43,30 +44,37 @@ def _route(client, instruction, rows, limit):
         return {}, False
     routes = {}
     complete = True
-    for packed in _pack(rows, budget):
-        remaining = iter(packed)
-        while batch := list(islice(remaining, 32)):
-            payload = [dict(row, source=str(i)) for i, row in enumerate(batch)]
-            matches = None
-            try:
-                matches = _matches(client.route_sources(instruction, _wire(payload)), len(batch))
-            except RunOwnershipLost:
-                raise
-            except Exception as exc:
-                if getattr(exc, "status_code", None) in (401, 403):
-                    raise RuntimeError("사내 분류 API 인증 설정을 확인하세요.") from exc
-                logging.warning("계약평가 분류 응답 실패 (%s), 가이드와 보조 후보로 대조합니다.", type(exc).__name__)
-            complete &= matches is not None
-            for i, row in enumerate(batch):
-                key = row["source"]
-                ids = matches[str(i)] if matches is not None else set()
-                # _pack can split a long unit. Any uncertain fragment reopens the whole unit.
-                if key not in routes:
-                    routes[key] = ids
-                elif not ids or not routes[key]:
-                    routes[key] = set()
-                else:
-                    routes[key].update(ids)
+
+    def batches():
+        for packed in _pack(rows, budget):
+            remaining = iter(packed)
+            while batch := list(islice(remaining, 32)):
+                yield batch
+
+    def classify(batch):
+        payload = [dict(row, source=str(i)) for i, row in enumerate(batch)]
+        try:
+            return batch, _matches(client.route_sources(instruction, _wire(payload)), len(batch))
+        except RunOwnershipLost:
+            raise
+        except Exception as exc:
+            if getattr(exc, "status_code", None) in (401, 403):
+                raise RuntimeError("사내 분류 API 인증 설정을 확인하세요.") from exc
+            logging.warning("계약평가 분류 응답 실패 (%s), 가이드와 보조 후보로 대조합니다.", type(exc).__name__)
+            return batch, None
+
+    for batch, matches in ordered_packets(client, batches(), classify):
+        complete &= matches is not None
+        for i, row in enumerate(batch):
+            key = row["source"]
+            ids = matches[str(i)] if matches is not None else set()
+            # _pack can split a long unit. Any uncertain fragment reopens the whole unit.
+            if key not in routes:
+                routes[key] = ids
+            elif not ids or not routes[key]:
+                routes[key] = set()
+            else:
+                routes[key].update(ids)
     return {key: sorted(ids) for key, ids in routes.items()}, complete
 
 

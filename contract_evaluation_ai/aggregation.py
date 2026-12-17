@@ -7,6 +7,7 @@ import json
 from requests.exceptions import Timeout
 
 from .run_store import RunOwnershipLost
+from .packets import ordered_packets
 
 
 def wire(value):
@@ -145,15 +146,19 @@ def decide(client, rows, *, budget, limit, focus, final, risk=False):
         failed = None
         # Restart only this level if the gateway rejects the configured size.
         try:
-            for batch in _parts(packets, batch_limit, field):
-                serial += 1
+            def merge_one(entry, cap=cap):
+                number, batch = entry
                 try:
-                    reduced.append(_merge(client, task, batch, cap, serial, key, field))
+                    return number, [_merge(client, task, batch, cap, number, key, field)], None
                 except IncompleteReduction as exc:
                     # Preserve the original rows and IDs of this batch. Other
                     # summaries may have freed enough room for them verbatim.
-                    failed = exc
-                    reduced.extend(batch)
+                    return number, batch, exc
+
+            batches = enumerate(_parts(packets, batch_limit, field), serial + 1)
+            for serial, combined, error in ordered_packets(client, batches, merge_one):
+                failed = error or failed
+                reduced.extend(combined)
         except Exception as exc:
             if not overflow(exc):
                 raise

@@ -23,24 +23,45 @@ class RunOwnershipLost(RuntimeError):
 
 
 _active_claim = ContextVar("contract_evaluation_claim", default=None)
+_cancelled = ContextVar("contract_evaluation_cancelled", default=None)
 
 
 @contextmanager
-def run_claim(job_id, claim_id):
+def run_claim(job_id, claim_id, stop=None):
     token = _active_claim.set((job_id, claim_id))
+    stopped = _cancelled.set(stop)
     try:
         yield
     finally:
+        _cancelled.reset(stopped)
         _active_claim.reset(token)
+
+
+def check_cancelled():
+    stop = _cancelled.get()
+    if stop is not None and stop.is_set():
+        raise RunOwnershipLost("중지된 평가의 남은 판독을 취소했습니다.")
+
+
+def wait_for_retry(seconds, sleep):
+    stop = _cancelled.get()
+    if stop is None:
+        sleep(seconds)
+    elif stop.wait(seconds):
+        raise RunOwnershipLost("중지된 평가의 재시도를 취소했습니다.")
 
 
 def check_active_request(conn):
     """Do not start another HTTP request for a cancelled or reassigned run."""
+    check_cancelled()
     claim = _active_claim.get()
     if claim and not conn.execute(
         "SELECT 1 FROM contract_evaluation_jobs WHERE id=%s AND worker_id=%s AND status='running'",
         claim,
     ).fetchone():
+        stop = _cancelled.get()
+        if stop is not None:
+            stop.set()
         raise RunOwnershipLost("평가가 중지되었거나 다른 워커에 할당되었습니다.")
 
 

@@ -9,7 +9,8 @@ from db.rows import row_to_dict
 from .database import get_db_connection
 
 from .pipeline import run_contract_evaluation_job
-from .pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads, cleanup_removed_attachments
+from .pending_uploads import (cleanup_deleted_evaluations, cleanup_pending_uploads,
+                              cleanup_removed_attachments, cleanup_requested, recheck_deleted_batch)
 from .run_notifications import notification_loop
 from .run_store import RunOwnershipLost, create_run, finish_run, run_claim
 from .settings import load_contract_ai_config, positive_int, storage_settings
@@ -57,9 +58,14 @@ def start_contract_evaluation_worker() -> bool:
 
 def _cleanup_loop(worker_mode="embedded", stop=None):
     """Retry committed deletes immediately on boot and independently of long grading runs."""
+    wake = cleanup_requested if stop is None else stop
     stop = stop or threading.Event()
     next_upload_cleanup = 0.0
+    history_cursor = None
+    retry_delay = 5
     while not stop.is_set():
+        cleanup_requested.clear()
+        pending = False
         try:
             config = load_contract_ai_config()
             section = "CONTRACT_EVALUATION_AI"
@@ -68,18 +74,25 @@ def _cleanup_loop(worker_mode="embedded", stop=None):
             if not all(config.getboolean(section, key, fallback=False) for key in ("enabled", "worker_enabled")):
                 return
             settings = storage_settings(config)
-            for cleanup in (cleanup_deleted_evaluations, cleanup_removed_attachments):
+            try:
+                pending = cleanup_deleted_evaluations(settings)
+            except Exception:
+                pending = True
+                logging.exception("계약평가 게시글 정리 실패")
+            cleanup_removed_attachments(settings)
+            if history_cursor != 0:
                 try:
-                    cleanup(settings)
+                    history_cursor = recheck_deleted_batch(settings, history_cursor)
                 except Exception:
-                    logging.exception("계약평가 파일 정리 실패: %s", cleanup.__name__)
+                    logging.exception("계약평가 이전 삭제 건 재확인 실패")
             if time.monotonic() >= next_upload_cleanup:
                 next_upload_cleanup = time.monotonic() + 600
                 with get_db_connection() as conn:
                     cleanup_pending_uploads(conn)
         except Exception:
             logging.exception("계약평가 정리 워커 처리 오류")
-        stop.wait(60)
+        wake.wait(retry_delay if pending else 60)
+        retry_delay = min(60, retry_delay * 2) if pending else 5
 
 
 def _worker_loop(worker_mode="embedded"):
@@ -158,6 +171,21 @@ def _claim_next_job():
 
 
 def _execute_claim(job):
+    try:
+        _with_file_lease(job)
+    finally:
+        # The lease must be closed before retrying even on cancellation,
+        # an early return or a failure to save a result.
+        try:
+            settings = storage_settings(load_contract_ai_config())
+            cleanup_deleted_evaluations(settings, [job["evaluation_id"]])
+            cleanup_removed_attachments(settings, job["evaluation_id"])
+        except Exception:
+            cleanup_requested.set()
+            logging.exception("계약평가 종료 후 정리 실패, 자동 재시도 예정")
+
+
+def _with_file_lease(job):
     # Keep a session lock without an open transaction while rendering and calling the API.
     with get_db_connection() as lease:
         lease.execute("SELECT pg_advisory_lock_shared(hashtextextended('ce-files:' || %s, 0))",
@@ -173,9 +201,6 @@ def _execute_claim(job):
             _process_claim(job)
         except RunOwnershipLost:
             logging.info("계약평가 중지 또는 실행 소유권 변경: %s", job["id"])
-    settings = storage_settings(load_contract_ai_config())
-    cleanup_deleted_evaluations(settings, [job["evaluation_id"]])
-    cleanup_removed_attachments(settings, job["evaluation_id"])
 
 
 def _process_claim(job):
@@ -189,7 +214,7 @@ def _process_claim(job):
     )
     heartbeat.start()
     try:
-        with run_claim(job_id, claim_id):
+        with run_claim(job_id, claim_id, stop):
             try:
                 run_contract_evaluation_job(job_id, evaluation_id)
             except RunOwnershipLost:
@@ -211,6 +236,7 @@ def _renew_claim(job_id, claim_id, stop):
                     (job_id, claim_id),
                 ).rowcount
                 if not changed:
+                    stop.set()
                     return
         except Exception:
             logging.exception("계약평가 워커 생존 신호 저장 실패: %s", job_id)

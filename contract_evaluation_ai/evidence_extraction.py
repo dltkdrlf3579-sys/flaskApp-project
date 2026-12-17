@@ -29,7 +29,7 @@ from .certificates import period
 from .guide import guide_ids
 from .quick_checks import SINGLE, single_proof, eligible, training_cues
 from .item_plan import is_combined, form_name
-from .run_store import RunOwnershipLost
+from .run_store import RunOwnershipLost, check_cancelled
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
@@ -227,7 +227,8 @@ class EvidenceReader:
                 return
             if routes == {"EHS-13"}:
                 self.target = "EHS-13"
-        window = min(4, self.parallelism) if self.target == "EHS-13" else self.parallelism
+        maximum = min(4, self.parallelism) if self.target == "EHS-13" else self.parallelism
+        timing = getattr(self.extractor, "request_times", None)
         cues = set()
         # Keep at most a pool-sized window of prepared work and preserve source order.
         # A failed document iterator can still have valid earlier units in the window.
@@ -237,12 +238,14 @@ class EvidenceReader:
         with self._pool(pending) as pool:
             try:
                 for unit in self._source_units(path, name, source_format):
+                    check_cancelled()
                     if isinstance(unit, ImageRequest):
                         pending.append(pool.submit(copy_context().run, self._decode_image, unit))
                         in_flight += 1
                     else:
                         pending.append(unit)
                     # Native text interleaved with PDF images consumes no API slots.
+                    window = timing.image_window(maximum) if timing else maximum
                     while pending and (in_flight >= window or len(pending) >= 2*window
                                        or not isinstance(pending[0], Future)):
                         first = pending.popleft()
@@ -280,6 +283,7 @@ class EvidenceReader:
         day = getattr(self.extractor, "assessment_date", None)
         with closing(self._source_units(path, name, source_format)) as units:
             for unit in units:
+                check_cancelled()
                 rows = self._decode_image(unit) if isinstance(unit, ImageRequest) else [unit]
                 for row in rows:
                     yield row
@@ -418,6 +422,7 @@ class EvidenceReader:
             lock = self.digest_locks.setdefault(request.digest, threading.Lock())
         try:
             with lock:
+                check_cancelled()
                 units = list(self._image_result(request))
                 if request.reference_only:
                     for unit in units:
@@ -489,6 +494,7 @@ class EvidenceReader:
                             warning="렌더링된 쪽수와 원본 슬라이드 수가 달라 쪽 위치를 대조해야 합니다.")
                 slides = False
             for index in range(total):
+                check_cancelled()
                 number = slide_numbers[index] if slides and slide_numbers else index + 1
                 key = f"page-{number}"
                 location = f"슬라이드 {number}" if slides else f"{number}쪽"

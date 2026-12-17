@@ -17,6 +17,45 @@ from contract_evaluation_ai.settings import PROJECT_ROOT
 from db_connection import get_db_connection
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only attribute")
+def test_cleanup_windows_read_only_and_changed_file(tmp_path):
+    import stat
+    from contract_evaluation_ai.pending_uploads import _remove_attachment
+    root = tmp_path.resolve()
+    original = root / (uuid4().hex + "_sample.pdf")
+    folder = root / "extracted" / ("a" * 64)
+    folder.mkdir(parents=True)
+    preview = folder / "preview.png"
+    preview.write_bytes(b"image")
+    preview.chmod(stat.S_IREAD)
+    original.write_bytes(b"changed")
+    row = dict(id=1, file_path=str(original), file_sha256=hashlib.sha256(b"original").hexdigest(),
+               extracted_text_path=str(folder / "test.jsonl"), shared=False)
+    errors = []
+    _remove_attachment([row], "E", {}, {root}, errors)
+    assert errors and original.exists() and not folder.exists()
+    original.write_bytes(b"original")
+    original.chmod(stat.S_IREAD)
+    errors.clear()
+    _remove_attachment([row], "E", {}, {root}, errors)
+    assert not errors and not original.exists()
+
+
+def test_cancellation_stops_new_pages_across_threads():
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+    from threading import Event
+    from contract_evaluation_ai.run_store import run_claim, check_cancelled, RunOwnershipLost
+    event = Event()
+    with run_claim(1, "worker", event), ThreadPoolExecutor(1) as pool:
+        ctx = copy_context()
+        pool.submit(ctx.run, check_cancelled).result()
+        event.set()
+        with pytest.raises(RunOwnershipLost):
+            pool.submit(ctx.run, check_cancelled).result()
+    check_cancelled()
+
+
 @pytest.mark.parametrize("large", [False, True], ids=["memory", "disk"])
 def test_pdf_upload_with_legacy_spooled_stream(large, tmp_path):
     import tempfile
@@ -450,6 +489,7 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
                                         WHERE evaluation_id=%s AND extracted_text_path IS NOT NULL""", (evaluation,)).fetchall()
         assert renders and files
         path = original_pptx
+        original_bytes = path.read_bytes()
         with monkeypatch.context() as patch:
             patch.setattr(Path, "unlink", locked)
             assert client.delete(base, json={mixed_id: 1}).status_code == 202
@@ -497,6 +537,22 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         assert all(not (PROJECT_ROOT / row["file_path"]).exists() for row in files)
         assert all(not Path(row["extracted_text_path"]).parent.exists() for row in renders)
         assert client.get(endpoint + f"/attachments/{old_ids[-1]}/download?job_id={first}").status_code == 404
+        # Old releases could leave both kinds of files behind after marking a post deleted.
+        # Simulate delayed reappearance of a preview and a temporarily locked original.
+        stuck_folder.mkdir(parents=True)
+        (stuck_folder / "late.png").write_bytes(b"preview")
+        original_pptx.write_bytes(original_bytes)
+        unowned = original_pptx.parent / (uuid4().hex + "_unrelated.pdf")
+        unowned.write_bytes(b"keep")
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", locked)
+            assert worker.recheck_deleted_batch(upload_settings, limit=50) == 0
+        assert not stuck_folder.exists() and original_pptx.exists()
+        with get_db_connection() as database:
+            assert database.execute("SELECT status FROM contract_evaluations WHERE evaluation_id=%s",
+                                    (mixed_id,)).fetchone()["status"] == "cleanup_pending"
+        assert worker.cleanup_deleted_evaluations(upload_settings) == 0
+        assert not original_pptx.exists() and unowned.read_bytes() == b"keep"
         recreated = client.post(base, data={"title":"재등록", "business_number":"012-34-56789",
                                 "files": (BytesIO(originals[0]), "첨부00.xlsx")})
         assert recreated.status_code == 201 and recreated.json["evaluation_id"] not in (evaluation, mixed_id)
