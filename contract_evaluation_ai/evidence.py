@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import logging
 import json
 import re
 from decimal import Decimal
@@ -9,9 +10,9 @@ from datetime import date
 
 from .risk_score import apply_risk_score
 from .key_fields import focus
+from .certificates import EXAMPLE, SYSTEM, certificate_result, supports_expiry
 from .aggregation import IncompleteReduction, decide, overflow, resolve, size
-from .cross_checks import (TRAINING, EVENT_PROMPT, training_events, training_report,
-                           certificate_conflict, inspection_reason)
+from .cross_checks import TRAINING, EVENT_PROMPT, training_events, training_report, inspection_reason
 from .run_store import RunOwnershipLost
 
 
@@ -37,8 +38,7 @@ def _certificate_dates(verdict, cited, packets):
         if system == "KOSHAMS":
             system = "KOSHA-MS"
         if system not in ("ISO45001", "KOSHA-MS") or key not in cited or not any(
-                _original_quote(f["evidence_summary"], raw) and
-                system.replace("-", "") in re.sub(r"[\s-]", "", f["evidence_summary"]).upper()
+                isinstance(raw, str) and supports_expiry(f["evidence_summary"], raw, system)
                 for f in packets[key]):
             raise ValueError
         parts = re.fullmatch(r"\s*(\d{4})\s*[년./-]\s*(\d{1,2})\s*[월./-]\s*(\d{1,2})\s*[일.]?\s*", raw)
@@ -77,6 +77,18 @@ def _pack(records, byte_limit):
             used += size
     if batch:
         yield batch
+
+
+def _split_at(records):
+    # Isolate one very large page without losing the shorter pages beside it.
+    weights = [size(r) for r in records]
+    half = sum(weights) / 2
+    used = 0
+    for index, weight in enumerate(weights):
+        if used + weight >= half:
+            return max(1, min(len(records)-1, index + int(used + weight / 2 <= half)))
+        used += weight
+    return len(records) // 2
 
 
 def _model_facts(client, instruction, batch):
@@ -180,6 +192,60 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
         return dict(item_id=item["item_id"], item_name=item["item_name"], max_score=item["max_score"],
                     score=None, status="review_required", reason="모의 실행 · 사내 AI 판독 대기", evidence=[],
                     satisfied_requirements=[], missing_requirements=[], confidence=None)
+    key = item["item_id"]
+    extra = settings.get("_supplement")
+    certificate = (key == "EHS-01" and "expiry_text" in item["manual_text"] and
+                   client.mode == "internal" and not item.get("evidence_only") and
+                   settings.get("execution_mode") != "mixed")
+    if certificate:
+        # All candidate certificate pages are cheap to check locally, including
+        # renewals. Do not send the registered name to the adjudicator.
+        metadata = {"assessment_date": (metadata or {}).get("assessment_date")}
+        rows = []
+        direct = None
+        for group in (records, extra):
+            if group is None:
+                continue
+            rows.extend(r for r in (group() if callable(group) else group)
+                        if not (r.get("reference_only") or EXAMPLE.search(r["text"])
+                                or EXAMPLE.search(r["file_name"]) or "(참조)" in r["location"]))
+            direct = certificate_result(item, rows, metadata["assessment_date"], incomplete)
+            if direct and direct["score"] == 5:
+                return direct
+        if direct:
+            return direct
+        extra = None
+        records = rows
+
+    facts, issues, scanned = [], [], set()
+    for phase, source in enumerate((records, extra)):
+        if phase and not source:
+            break
+        before = len(facts), len(issues), len(scanned)
+        _extract(item, source() if phase else source, client, settings, byte_limit, metadata,
+                 facts, issues, scanned)
+        if phase and before == (len(facts), len(issues), len(scanned)):
+            break
+        if not phase and extra and not facts:
+            # Do not issue a premature zero or run R1–R10 without primary evidence.
+            _extract(item, extra(), client, settings, byte_limit, metadata, facts, issues, scanned)
+            extra = None
+        result = _judge(item, list(facts), list(issues), scanned, client, settings,
+                        byte_limit, incomplete, metadata)
+        if certificate and not issues and not incomplete and not facts and 0 in item["allowed_scores"]:
+            if not rows and settings.get("_inventory_complete"):
+                result.update(status="scored", score=0, missing_requirements=[],
+                              reason="ISO45001·KOSHA-MS 인증서 미제출")
+            elif rows:
+                result["reason"] = "인증규격·만료일을 확인할 수 없습니다."
+        if (not extra or result["status"] == "not_applicable" or item.get("evidence_only")
+                or client.mode != "internal" or settings.get("execution_mode") == "mixed"
+                or (result["status"] == "scored" and result["score"] == item["max_score"])):
+            break
+    return result
+
+
+def _extract(item, records, client, settings, byte_limit, metadata, facts, issues, scanned):
     marker = "## 근거 단위 대조"
     instruction = settings["classification_prompt"].rpartition(marker)[2]
     instruction += "\n" + item["manual_text"]
@@ -195,30 +261,27 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
     if item["item_id"] == "EHS-10":
         instruction += " 조직도·선임·위임장·점검일지는 직책과 실제 성명·일자·위임범위를 따로 인용한다."
     if item["item_id"] == "EHS-01":
-        instruction += " 인증조직명, 사업자번호, 인증규격과 유효기간(시작일·만료일)이 함께 나온 원문을 우선 인용한다."
+        instruction += " 실제 인증서의 규격과 유효기간(시작일·만료일)을 인용한다. 상호·사업자번호는 필수값이 아니다."
     if metadata and metadata.get("legal_scope"):
         instruction += "\n" + metadata["legal_scope"] + ". 대상 역할·작업의 이행 증빙만 대조한다."
     if item.get("risk_rows"):
         instruction += ("\n모든 R1~R10의 교육·조직·대책·현장이행·적용제외 사실을 빠짐없이 추출한다. "
                         "각 사실의 checks 배열에 관련된 R번호를 모두 기입한다. 불확실하면 빈 배열이다. "
                         "미리 작성된 평가등급이나 총점, 양식 예시를 실행 근거로 쓰지 않는다.")
-    facts = []
-    issues = []
-    failed_parts = 0
-    seen = set()
+    seen = {tuple(f.values()) for f in facts}
     # Conservative UTF-8 byte bound, with protocol/response reserve outside the input budget.
     budget = byte_limit - len(instruction.encode("utf-8")) - 512
     if budget < 512:
         raise ValueError("요청 한도보다 평가 기준이 큽니다.")
-    scanned = set()
     for batch in _pack(records, budget):
         scanned.update(row["file_id"] for row in batch)
         pending = [batch]
+        splits_left = 6
         while pending:
             part = pending.pop()
             try:
                 answer = _model_facts(client, instruction, part)
-                if not isinstance(answer.get("facts"), list):
+                if not isinstance(answer, dict) or not isinstance(answer.get("facts"), list):
                     raise ValueError("근거 배열 누락")
                 for candidate in answer["facts"]:
                     try:
@@ -242,19 +305,30 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
                 raise
             except Exception as exc:
                 code = getattr(exc, "status_code", None)
-                if overflow(exc) and len(part) > 1:
-                    mid = len(part) // 2
+                if code in (401, 403):
+                    raise RuntimeError("사내 평가 API 인증 설정을 확인하세요.") from exc
+                # Transport retries have already run. Isolate a bad source without
+                # recursively retrying every page during a service outage.
+                shrink = overflow(exc)
+                if len(part) > 1 and (shrink or (splits_left and code not in (400, 429))):
+                    if not shrink:
+                        splits_left -= 1
+                    mid = _split_at(part)
                     pending.extend([part[mid:], part[:mid]])
-                elif overflow(exc) and len(part[0]["text"]) > 64:
+                elif shrink and len(part[0]["text"]) > 64:
                     row = part[0]
                     mid = len(row["text"]) // 2
                     pending.extend([[dict(row, text=row["text"][mid:])], [dict(row, text=row["text"][:mid])]])
                 else:
-                    if code in (401, 403):
-                        raise RuntimeError("사내 채점 API 인증 설정을 확인하세요.") from exc
-                    failed_parts += 1
+                    cause = f"HTTP {code}" if code else type(exc).__name__
+                    logging.warning("계약평가 %s 근거 추출 실패 (%s), 첨부 ID %s, %d개 단위",
+                                    item["item_id"], cause, part[0]["file_id"], len(part))
                     location = part[0]["file_name"] + " " + part[0]["location"]
-                    issues.append(f"{location} 외 {len(part)-1}개 단위 — 근거 추출 응답 확인 필요")
+                    issues.append(f"{location} 등 {len(part)}개 단위 · 근거 추출 응답 실패 ({cause})")
+
+
+def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplete, metadata):
+    training = item["item_id"] in TRAINING
     pending_notes = _assess_links(facts) if item["item_id"] == "EHS-09" and not item.get("risk_rows") else []
     limited = incomplete or bool(issues)
     candidate_count = sum(f["role"] != "reference" for f in facts)
@@ -271,20 +345,22 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
                 satisfied_requirements=[], missing_requirements=pending_notes + issues, confidence=None)
     if item.get("evidence_only") or client.mode == "mock" or settings.get("execution_mode") == "mixed":
         return result
-    if failed_parts:
-        result["reason"] = f"근거 추출 {failed_parts}개 묶음 응답 실패 · 확인한 원문 {candidate_count}건 보존"
-        return result
     if not candidate_count and not (item.get("risk_rows") and settings.get("_r10_scope")):
-        if (item["item_id"] == "EHS-11" and not limited and scanned and client.mode == "internal"
-                and settings.get("_full_search_files") == len(scanned) and 0 in item["allowed_scores"]):
+        if issues:
+            result["reason"] = "판독 가능한 근거 부족 · " + issues[0]
+        if (item["item_id"] == "EHS-11" and not limited and client.mode == "internal"
+                and (settings.get("_all_indexed") or (scanned and settings.get("_full_search_files") == len(scanned)))
+                and 0 in item["allowed_scores"]):
             result.update(status="scored", score=0, missing_requirements=[],
-                          reason=f"첨부 {len(scanned)}개 전체 재탐색 · 최근 6개월 관리감독자 현장점검일지 미확인")
+                          reason=f"첨부 {settings['_full_search_files']}개 분류 및 점검 자료 재탐색 · 최근 6개월 관리감독자 현장점검일지 미확인")
         return result
     if item.get("risk_rows"):
-        return apply_risk_score(result, item, client, byte_limit, settings.get("risk_scoring_prompt"),
+        decision = apply_risk_score(result, item, client, byte_limit, settings.get("risk_scoring_prompt"),
                                 limited=limited, progress=settings.get("_risk_progress"),
                                 r10_scope=settings.get("_r10_scope"),
                                 workers=settings.get("_risk_workers", 1), cache=settings.get("_risk_cache"))
+        decision["missing_requirements"].extend(issues)
+        return decision
     sources = []
     seen_quotes = set()
     for i, fact in enumerate(facts):
@@ -304,7 +380,7 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
         prompt += (" 조직도상 안전보건관리책임자 organization_person과 실제 점검자 inspector_person을 "
                    "JSON 최상위에 원문대로 반환한다. 총괄 직책, 위임자, 결재자를 임의로 같은 사람으로 보지 않는다.")
     if item["item_id"] == "EHS-01":
-        prompt += " 인증조직과 인증기관을 구분한다. 상호의 법인표기·공백은 무시한다. 상호가 모호해도 만료일은 반환한다."
+        prompt += " 인증조직 상호의 오독·불일치는 보류나 감점 사유가 아니다. 인증서의 규격과 유효기간으로만 판정한다."
     report, conflict = training_report(facts) if training else ("", False)
     if report:
         prompt += "\n" + report + ". 불완전한 명단으로 전원 이수 또는 미이수를 추정하지 않는다."
@@ -331,6 +407,8 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
         result["reason"] = str(exc)
         result["missing_requirements"].append(str(exc))
         return result
+    if cited:
+        result["evidence"] = cited
     if conflict:
         result["reason"] = report + " · 상충하는 이수 기록 확인 필요"
         return result
@@ -348,15 +426,18 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
         if dates:
             expiry = " · ".join(f"{system} 만료기한 : {end.isoformat()}" for system, end in dates)
             reason = expiry + (" · " + reason if reason else "")
-        mismatch = certificate_conflict(facts, cited, metadata or {})
-        if mismatch:
-            result["reason"] = (expiry + " · " if dates else "") + mismatch
-            return result
-        if status == "scored" and score == 5:
-            as_of = (metadata or {}).get("assessment_date")
-            if not dates or (as_of and all(end.isoformat() < as_of for _, end in dates)):
-                result["reason"] = (expiry + " · " if dates else "") + "유효한 인증서의 만료기한 확인 필요"
+        as_of = (metadata or {}).get("assessment_date")
+        if dates and as_of and set(item["allowed_scores"]) == {0, 5}:
+            current = any(end.isoformat() >= str(as_of)[:10] for _, end in dates)
+            if not current and limited:
+                result["reason"] = expiry + " · 일부 자료 미판독으로 갱신 여부 확인 필요"
                 return result
+            status, score = "scored", 5 if current else 0
+            reason = expiry + (" · 인증기간 내" if current else " · 인증기간 만료")
+        elif status == "scored" and not dates and (
+                score == 5 or any(SYSTEM.search(f["evidence_summary"]) for f in cited)):
+            result["reason"] = "인증서의 만료일 원문 확인 필요"
+            return result
         verdict["reason"] = reason
     if item["item_id"] == "EHS-10":
         valid_relation, note = inspection_reason(verdict, facts, cited, score if type(score) in (int, float) else 0)

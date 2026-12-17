@@ -92,6 +92,19 @@ def test_long_pdf_scans_text_for_key_pages_before_image_calls(tmp_path, reader):
     assert reused["reused"] and reused["sampled"]
 
 
+def test_searchable_certificate_keeps_preview_without_an_image_call(tmp_path, reader):
+    from pathlib import Path
+    from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
+    source = tmp_path / "certificate.pdf"
+    make_pdf(source, ["ISO 45001 valid until 2030-01-01"])
+    doc = prepare_document(reader, dict(id=1, file_path=str(source), file_name=source.name),
+                           "test", {}, lambda n: None)
+    record, = evidence_records([doc])
+    assert record["text"] == "ISO 45001 valid until 2030-01-01"
+    assert not reader.analysis_client.calls
+    assert (Path(doc["extracted_text_path"]).parent / "previews" / record["preview"]).is_file()
+
+
 def test_saved_pdf_stream_recovers_path_open_failure(tmp_path, reader, monkeypatch):
     from pathlib import Path
     import pypdfium2
@@ -372,6 +385,8 @@ def test_direct_excel_skips_print_and_keeps_cells_and_located_pictures(tmp_path,
 
 @pytest.mark.parametrize("reason, expected", [
     ("우하단 직인 글자와 상단 연번 흐림", "ok"),
+    ("인증조직 상호 일부 흐림", "ok"),
+    ("업체명과 만료일 모두 흐림", "partial"),
     ("직인과 만료일이 겹쳐 날짜 판독 불가", "partial"),
 ])
 def test_certificate_ignores_only_incidental_print(tmp_path, monkeypatch, reason, expected):

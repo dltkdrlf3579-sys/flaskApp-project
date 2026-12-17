@@ -58,32 +58,6 @@ def training_report(facts):
     return report, bool(conflicts)
 
 
-def organization(value):
-    return re.sub(r"^(?:주식회사|\(주\))|(?:주식회사|\(주\))$", "", compact(value)).casefold()
-
-
-def certificate_holder(text):
-    return re.search(r"인증\s*조직(?:명)?\s*[:：]\s*([^\n|,;]+?)(?=\s+(?:ISO|KOSHA|인증|주소|사업자|유효)|[\n|,;]|$)", text, re.I)
-
-
-def certificate_conflict(facts, cited, metadata):
-    """Compare only explicitly labelled fields on the cited certificate page."""
-    company = organization(metadata.get("company_name") or "")
-    number = re.sub(r"\D", "", metadata.get("business_number") or "")
-    pages = {(f["file_id"], f["location"].partition(" · 영역")[0]) for f in cited}
-    for f in facts:
-        if f["role"] == "reference" or (f["file_id"], f["location"].partition(" · 영역")[0]) not in pages:
-            continue
-        text = f["evidence_summary"]
-        match = certificate_holder(text)
-        reg = re.search(r"사업자(?:등록)?번호\s*[:：]?\s*(\d{3}-?\d{2}-?\d{5})", text)
-        if reg and number and reg[1].replace("-", "") != number:
-            return "인증조직 사업자번호 원본 대조 필요"
-        if match and company and organization(match[1]) != company and not (reg and number):
-            return "인증조직 상호 원본 대조 필요"
-    return ""
-
-
 def inspection_reason(verdict, facts, cited, score):
     """Return only server-written explanations, never names invented in prose."""
     quotes = [compact(f["evidence_summary"]) for f in cited]

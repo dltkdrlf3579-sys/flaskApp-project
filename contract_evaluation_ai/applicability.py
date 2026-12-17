@@ -1,4 +1,5 @@
 """Read the supplier's declaration once and share its cited decisions across items."""
+import logging
 import re
 
 from .assessment_documents import evidence_records
@@ -57,32 +58,35 @@ def _training_numbers(text):
 
 def _read_batches(client, instruction, batches):
     for group in batches:
-        pending = [group]
+        pending = [(group, 0)]
         while pending:
-            batch = pending.pop()
+            batch, depth = pending.pop()
             payload = [dict(id=str(i), text=r["text"], location=r["location"], file=r["file_name"])
                        for i, r in enumerate(batch)]
             try:
                 response = client.read_facts(instruction, _wire(payload))
+                if not isinstance(response, dict) or not isinstance(response.get("rows"), list):
+                    raise ValueError("확인서의 대상 여부 응답 누락")
             except RunOwnershipLost:
                 raise
             except Exception as exc:
-                if not overflow(exc):
+                code = getattr(exc, "status_code", None)
+                if code in (401, 403):
                     raise
-                if len(batch) > 1:
+                if len(batch) > 1 and (overflow(exc) or (depth < 2 and code not in (400, 429))):
                     mid = len(batch) // 2
-                    pending.extend([batch[mid:], batch[:mid]])
-                else:
+                    pending.extend([(batch[mid:], depth+1), (batch[:mid], depth+1)])
+                elif overflow(exc) and len(batch[0]["text"]) > 64:
                     row = batch[0]
                     text = row["text"]
-                    if len(text) <= 64:
-                        raise
                     mid = text.rfind("\n", len(text) // 4, 3 * len(text) // 4)
                     mid = mid if mid > 0 else len(text) // 2
-                    pending.extend([[dict(row, text=text[mid:])], [dict(row, text=text[:mid])]])
+                    pending.extend([([dict(row, text=text[mid:])], depth+1),
+                                    ([dict(row, text=text[:mid])], depth+1)])
+                else:
+                    logging.warning("계약평가 확인서 일부 응답 실패 (%s), 첨부 ID %s",
+                                    type(exc).__name__, batch[0]["file_id"])
                 continue
-            if not isinstance(response, dict) or not isinstance(response.get("rows"), list):
-                raise ValueError("확인서의 대상 여부 응답 누락")
             yield batch, payload, response
 
 

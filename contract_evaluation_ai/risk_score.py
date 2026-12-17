@@ -146,7 +146,7 @@ def _judge(row, facts, client, guidance, prompt, limited, limit, cache, r10_scop
         return None, str(exc), []
     except Exception as exc:
         if getattr(exc, "status_code", None) in (401, 403) or "인증 설정" in str(exc):
-            raise RuntimeError("사내 채점 API 인증 설정을 확인하세요.") from exc
+            raise RuntimeError("사내 평가 API 인증 설정을 확인하세요.") from exc
         return None, "세부 판정 응답 확인 필요", []
 
 
@@ -201,6 +201,9 @@ def apply_risk_score(result, item, client, limit, prompt=None, *, limited=False,
     if missing or not applicable:
         result["reason"] = "위험성평가 세부항목 확인 필요" if missing else "전체 N/A · 환산 가능한 배점 없음"
         return result
+    cited_ids = {id(fact) for _, _, sources in decisions.values() for fact in sources}
+    result["evidence"] = [fact for fact in facts if id(fact) in cited_ids or
+                          fact.get("condition") == "R10 · 법적 대상 여부 확인서"]
     raw = earned * 100 / applicable
     score = earned * 15 / applicable
     result.update(status="scored", score=score.normalize(),

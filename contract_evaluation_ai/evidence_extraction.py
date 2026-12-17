@@ -22,7 +22,8 @@ from PIL import Image, ImageOps
 
 from .document_extraction import _xlsx_media_locations
 from .api_capacity import llm_parallelism
-from .cross_checks import certificate_holder, organization
+from .certificates import period
+from .guide import guide_ids
 from .run_store import RunOwnershipLost
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
@@ -60,7 +61,6 @@ class ImageRequest:
     location: str
     preview: str
     reference_only: bool = False
-    native_holder: str = ""
 
 
 class ImageBudgetReached(RuntimeError):
@@ -317,30 +317,6 @@ class EvidenceReader:
         finally:
             request.path.unlink(missing_ok=True)
 
-    def _recheck_holder(self, request, text, context):
-        first = certificate_holder(text)
-        company = organization(getattr(self.extractor, "company_name", ""))
-        if (request.reference_only or not first or not company or organization(first[1]) == company
-                or self.extractor.analysis_client.mode != "internal"):
-            return text
-        # Never prime the reader with the application name or the first OCR guess.
-        try:
-            reply = self.extractor.analysis_client.analyze(
-                request.path, f"{request.key}.png", "image/png", dict(context, certificate_recheck=True))
-            second = certificate_holder(_analysis_text(reply))
-            if self.persistent and second:
-                _atomic_write(self.output / f".holder-{request.digest}.txt",
-                              (text + "\n\n" + _analysis_text(reply)).encode("utf-8"))
-            if (second and not _quality_warning(reply) and request.native_holder
-                    and organization(second[1]) == organization(request.native_holder) == company):
-                return text[:first.start(1)] + second[1] + text[first.end(1):]
-        except RunOwnershipLost:
-            raise
-        except Exception:
-            # Original read and mismatch are still available for human review.
-            return text
-        return text
-
     def _image_result(self, request):
         cache = self.output / f".ocr-{self.cache_tag}-{request.digest}.txt"
         failure = ""
@@ -362,8 +338,6 @@ class EvidenceReader:
                 )
                 text = _analysis_text(result)
                 failure = _quality_warning(result)
-                if text:
-                    text = self._recheck_holder(request, text, context)
                 if getattr(self.extractor.analysis_client, "mode", "") == "mock":
                     text = ""
                     failure = "모의 판독입니다. 실제 이미지 내용은 사내 API 확인이 필요합니다."
@@ -443,6 +417,13 @@ class EvidenceReader:
                                 hits[term] = hits.get(term, 0) + 1
                         visual = (not skip_image and read_page_images) or not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
                         visual = visual or pdfium.raw.FPDFPage_GetAnnotCount(page.raw) > 0
+                        # Keep the preview. A searchable, single-purpose certificate
+                        # already has the two fields needed for grading.
+                        if (visual and read_page_images and total == 1 and not slides and
+                                sheet_sections is None and period(native) and
+                                guide_ids(native) == {"EHS-01"} and
+                                not pdfium.raw.FPDFPage_GetAnnotCount(page.raw)):
+                            visual = False
                         image = None
                         if visual or (self.persistent and not skip_image):
                             image = render_page_image(page)
@@ -467,8 +448,6 @@ class EvidenceReader:
                         for unit in self._image(self.output / preview if preview else raster, f"{key}-visual", location):
                             if isinstance(unit, ImageRequest):
                                 unit.reference_only = reference
-                                holder = certificate_holder(native)
-                                unit.native_holder = holder[1] if holder else ""
                             yield unit
                     if image:
                         raster.unlink(missing_ok=True)

@@ -89,7 +89,7 @@ def _merge(client, task, batch, cap, number, key, field):
             raise
         except Exception as exc:
             if getattr(exc, "status_code", None) in (401, 403):
-                raise RuntimeError("사내 채점 API 인증 설정을 확인하세요.") from exc
+                raise RuntimeError("사내 평가 API 인증 설정을 확인하세요.") from exc
             if overflow(exc):
                 raise
             raise IncompleteReduction(f"근거 묶음 {number}의 API 응답을 받지 못했습니다.") from exc
@@ -132,21 +132,30 @@ def decide(client, rows, *, budget, limit, focus, final, risk=False):
                     raise
                 budget = length // 2
         if budget < 256 or map_budget < 512:
-            raise IncompleteReduction("채점 지시와 최소 근거를 담을 입력 한도가 부족합니다.")
+            raise IncompleteReduction("평가 지시와 최소 근거를 담을 입력 한도가 부족합니다.")
         batch_limit = min(map_budget, max(2048, budget))
         cap = min(1500, budget // 2 - 64, batch_limit // 4 - 64)
         reduced = []
+        failed = None
         # Restart only this level if the gateway rejects the configured size.
         try:
             for batch in _parts(packets, batch_limit, field):
                 serial += 1
-                reduced.append(_merge(client, task, batch, cap, serial, key, field))
+                try:
+                    reduced.append(_merge(client, task, batch, cap, serial, key, field))
+                except IncompleteReduction as exc:
+                    # Preserve the original rows and IDs of this batch. Other
+                    # summaries may have freed enough room for them verbatim.
+                    failed = exc
+                    reduced.extend(batch)
         except Exception as exc:
             if not overflow(exc):
                 raise
             map_budget = batch_limit // 2
             continue
         if size([p.row for p in reduced]) >= length:
+            if failed:
+                raise failed
             raise IncompleteReduction("근거 통합 응답이 요청한 분량보다 깁니다.")
         packets = reduced
 

@@ -181,10 +181,11 @@ def test_full_search_only_zero_and_misroute(sheet, tmp_path):
     m = Model()
     m.failure = "empty"
     manifest = tmp_path / "manifest"
-    manifest.write_text(wire(dict(row(1, "기타 서류"), status="ok")), encoding="utf-8")
+    manifest.write_text(wire(dict(row(1, "기타 순찰 서류"), status="ok")), encoding="utf-8")
     doc = dict(file_name="파일", file_id="1", extracted_text_path=manifest,
-               unit_routes={"page-1-body-0": ["EHS-03"]})
-    rows = list(item_records([doc], "EHS-11"))
+               unit_routes={"page-1-body-0": ["EHS-03"]}, secondary_routes={"page-1-body-0": ["EHS-11"]})
+    assert not list(item_records([doc], "EHS-11"))
+    rows = list(item_records([doc], "EHS-11", secondary=True))
     assert len(rows) == 1
     assert grade(sheet, 11, m, rows, _full_search_files=1)["score"] == 0
     assert grade(sheet, 11, m, rows, True, _full_search_files=1)["score"] is None
@@ -200,7 +201,7 @@ def test_identity_and_delegation_fail_closed(sheet):
     doc = row(1, "인증조직: (주)예시 ISO45001 2028-10-28")
     assert grade(sheet, 1, Model(), [doc])["score"] == 5
     mismatch = grade(sheet, 1, Model(), [doc, dict(doc, text="인증조직: 예서(주) ISO45001 2028-10-28")])
-    assert mismatch["score"] is None and "2028-10-28" in mismatch["reason"]
+    assert mismatch["score"] == 5 and "2028-10-28" in mismatch["reason"]
 
 
 def test_many_unassigned_risk_records_classified_once(sheet):
@@ -263,7 +264,7 @@ def test_training_roster_missing_last_person_and_separate_sessions():
     assert "이수 미확인 1건" in report and "중복 제거 후 22건" in report and not conflict
 
 
-def test_extraction_batch_failure_keeps_other_evidence_and_does_not_grade(sheet):
+def test_extraction_batch_failure_grades_supported_evidence(sheet):
     class Partial(Model):
         def read_facts(self, instruction, payload):
             if "중단" in payload:
@@ -273,8 +274,31 @@ def test_extraction_batch_failure_keeps_other_evidence_and_does_not_grade(sheet)
     m = Partial()
     rows = [row(i, "계획" * 50) for i in range(100)] + [row(100, "중단")]
     result = grade(sheet, 3, m, rows)
-    assert result["score"] is None and result["evidence"] and not m.grades
-    assert "묶음 응답 실패" in result["reason"]
+    assert result["score"] == 1 and result["evidence"] and m.grades == 1
+    assert "TimeoutError" in result["missing_requirements"][0]
+    assert "중단" not in m.last
+
+
+@pytest.mark.parametrize("number", sorted(set(range(1, 26)) - {12, 22, 24, 25}))
+def test_isolated_failure_does_not_block_an_active_row(sheet, number):
+    class Partial(Model):
+        def read_facts(self, instruction, payload):
+            if "실패영역" in payload:
+                raise TimeoutError()
+            return super().read_facts(instruction, payload)
+
+    model = Partial()
+    good = {
+        1: "인증조직: 예서 ISO45001 2028-10-28",
+        10: "조직도 안전보건관리책임자 가상인 현장점검일지 가상인",
+    }
+    rows = risk_records() if number == 9 else [row(1, good.get(number, "필수 사실 확인"))]
+    result = grade(sheet, number, model, rows + [row(3, "실패영역")])
+    assert result["status"] == "scored", result
+    assert result["score"] == sheet[1][number]["max_score"]
+    assert "TimeoutError" in result["missing_requirements"][0]
+    assert not any("실패영역" in e["evidence_summary"] for e in result["evidence"])
+    assert len(model.risk) == 10 if number == 9 else model.grades == 1
 
 
 def test_grading_retry_respects_original_response_ids(sheet):
@@ -284,26 +308,12 @@ def test_grading_retry_respects_original_response_ids(sheet):
     assert m.reduced and result["score"] is None and "근거 ID" in result["reason"]
 
 
-def test_certificate_reread_unprimed_requires_native_support(tmp_path):
-    from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor
-    from contract_evaluation_ai.evidence_extraction import EvidenceReader, ImageRequest
-
-    class Gateway:
-        mode = "internal"
-
-        def analyze(self, path, name, mime, context):
-            assert context["certificate_recheck"] and "예시" not in str(context)
-            return {"text": "인증조직: 예시(주)"}
-
-    extractor = HybridDocumentTextExtractor(ConfigParser(), Gateway())
-    extractor.company_name = "(주)예시"
-    reader = EvidenceReader(extractor, tmp_path, tmp_path)
-    request = ImageRequest(tmp_path / "page.png", "test", "1", "1쪽", "preview.png")
-    original = "인증조직: 예서(주) ISO45001 2028-10-28"
-    assert reader._recheck_holder(request, original, {}) == original
-    request.native_holder = "주식회사 예시"
-    assert reader._recheck_holder(request, original, {}) == original.replace("예서", "예시")
-    assert original in (tmp_path / ".holder-test.txt").read_text(encoding="utf-8")
+def test_certificate_holder_is_not_a_grading_gate(sheet):
+    model = Model()
+    model.verdict = dict(status="review_required", score=None, reason="상호 불일치")
+    result = grade(sheet, 1, model, [row(1, "인증조직: 예서(주) ISO45001 2028-10-28")])
+    assert result["score"] == 5 and "상호" not in result["reason"]
+    assert "company_name" not in model.last
 
 
 def risk_records():

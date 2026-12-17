@@ -5,10 +5,12 @@ from itertools import islice
 import json
 import logging
 from pathlib import Path
+import re
 from uuid import uuid4
 
 from .assessment_documents import evidence_records
 from .evidence import _pack, _wire
+from .guide import SEPARATE, guide_ids, supplementary_ids
 from .run_store import RunOwnershipLost
 
 
@@ -35,7 +37,7 @@ def _matches(answer, size):
 
 
 def _route(client, instruction, rows, limit):
-    # An empty set means this unit must remain available to every active item.
+    # Empty matches remain available for a second pass, never as universal proof.
     budget = limit - len(instruction.encode("utf-8")) - 512
     if budget < 512:
         return {}, False
@@ -53,7 +55,7 @@ def _route(client, instruction, rows, limit):
             except Exception as exc:
                 if getattr(exc, "status_code", None) in (401, 403):
                     raise RuntimeError("사내 분류 API 인증 설정을 확인하세요.") from exc
-                logging.warning("계약평가 분류 응답 실패 (%s), 전체 후보로 대조합니다.", type(exc).__name__)
+                logging.warning("계약평가 분류 응답 실패 (%s), 가이드와 보조 후보로 대조합니다.", type(exc).__name__)
             complete &= matches is not None
             for i, row in enumerate(batch):
                 key = row["source"]
@@ -69,39 +71,86 @@ def _route(client, instruction, rows, limit):
 
 
 def filename_candidates(client, attachments, prompt, limit):
-    if not prompt or client.mode == "mock":
-        return {}
-    rows = (dict(source=str(a["id"]), text=a["file_name"]) for a in attachments)
-    return _route(client, prompt + NAME_TASK, rows, limit)[0]
+    hints = {str(a["id"]): sorted(guide_ids(a["file_name"])) for a in attachments}
+    if prompt and client.mode != "mock":
+        rows = (dict(source=str(a["id"]), text=a["file_name"]) for a in attachments
+                if not hints[str(a["id"])])
+        hints.update(_route(client, prompt + NAME_TASK, rows, limit)[0])
+    return hints
 
 
 def index_document(client, doc, hints, items, settings, limit):
     prompt = settings.get("routing_prompt")
-    known = {item["item_id"] for item in items} & CATALOG
     doc["filename_candidates"] = hints
-    if not prompt or client.mode == "mock" or known.issubset(hints):
-        # All requested catalogue items will already read the actual contents directly.
+    if client.mode == "mock":
         return
     manifest = Path(doc["extracted_text_path"])
-    instruction = prompt + BODY_TASK + _wire(hints)
-    identity = ["routing-v2", instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
+    instruction = (prompt or "") + BODY_TASK + _wire(hints)
+    identity = ["guide-rev4-v4", instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
     cache = manifest.with_suffix("." + sha256(_wire(identity).encode()).hexdigest() + ".routes")
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
-        if isinstance(saved, dict) and all(isinstance(ids, list) and all(
-                isinstance(i, str) and i in CATALOG for i in ids) for ids in saved.values()):
-            doc["unit_routes"] = saved
+        if isinstance(saved, dict) and all(isinstance(saved.get(group), dict) and all(
+                isinstance(ids, list) and all(isinstance(i, str) and i in CATALOG for i in ids)
+                for ids in saved[group].values()) for group in ("primary", "secondary")):
+            doc.update(unit_routes=saved["primary"], secondary_routes=saved["secondary"])
             return
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         pass
-    rows = (dict(source=r["unit_key"], location=r["location"][:120], text=r["text"], context=r["context"])
-            for r in evidence_records([doc]))
-    routes, complete = _route(client, instruction, rows, limit)
-    doc["unit_routes"] = routes
+    routes, secondary = {}, {}
+    named = guide_ids(doc["file_name"])
+    order = []
+
+    def ambiguous():
+        for r in evidence_records([doc]):
+            key = r["unit_key"]
+            text = r["text"]
+            continuation = bool(r.get("context") or re.search(
+                r"서명란|서명지|참석자|참석명단|참여자|교육생|계속|[0-9]+[.)]\s*|합계|이수자", text[:160]))
+            order.append((key, continuation, r.get("reference_only", False)))
+            title = guide_ids(text[:160])
+            body = guide_ids(text)
+            if not key.startswith(("page-", "xl-print-")):
+                title |= guide_ids(r["location"].partition("!")[0])
+            # Recognise separate sections of a merged file, and inherit a known
+            # document title on continuation pages without a repeated heading.
+            primary = set(title or body or named)
+            if named and (not title or not (title - {"EHS-06", "EHS-07", "EHS-08"})):
+                primary |= named
+            secondary[key] = sorted((body | set(hints) | supplementary_ids(text + doc["file_name"])) - primary)
+            if primary or not prompt:
+                routes[key] = sorted(primary or hints)
+            else:
+                yield dict(source=key, location=r["location"][:120], text=text, context=r["context"])
+
+    if prompt:
+        inferred, complete = _route(client, instruction, ambiguous(), limit)
+        routes.update(inferred)
+    else:
+        for _ in ambiguous():
+            pass
+        complete = True
+    previous = []
+    for key, continuation, reference in order:
+        if reference:
+            previous = []
+            continue
+        if continuation and previous and (not routes[key] or routes[key] == sorted(named)):
+            routes[key] = previous
+        if not routes[key] and previous:
+            # Keep unlabelled follow-up records in the same file, particularly
+            # anonymous training rosters, inspection photos and later table rows.
+            if not secondary[key] or set(previous).intersection(secondary[key]):
+                routes[key] = previous
+            else:
+                secondary[key] = sorted(set(previous).union(secondary[key]))
+        routes[key] = routes[key] or hints
+        previous = routes[key]
+    doc.update(unit_routes=routes, secondary_routes=secondary)
     if complete:
         tmp = cache.with_suffix(f".{uuid4().hex}.tmp")
         try:
-            tmp.write_text(_wire(routes), encoding="utf-8")
+            tmp.write_text(_wire(dict(primary=routes, secondary=secondary)), encoding="utf-8")
             tmp.replace(cache)
         except OSError:
             logging.warning("계약평가 영역 분류 캐시 저장 실패")
@@ -116,13 +165,26 @@ def routing_summary(doc):
                 unclassified_units=sum(not ids for ids in routes.values()))
 
 
-def item_records(documents, item_id):
+def item_records(documents, item_id, *, secondary=False):
+    if item_id in SEPARATE:
+        return
     for doc in documents:
         routes = doc.get("unit_routes", {})
+        extra = doc.get("secondary_routes", {})
+        if (item_id in CATALOG and not secondary and item_id not in doc.get("filename_candidates", [])
+                and not any(item_id in ids for ids in routes.values())):
+            continue
+        if secondary and routes and not any(item_id in ids for ids in extra.values()) and (
+                item_id == "EHS-01" or all(ids or extra.get(k) for k, ids in routes.items())):
+            continue
         for row in evidence_records([doc]):
-            ids = routes.get(row["unit_key"])
-            if (item_id == "EHS-11" or item_id not in CATALOG or not ids or item_id in ids
-                    or item_id in doc.get("filename_candidates", [])
-                    or (item_id == "EHS-10" and ({"EHS-05", "EHS-06"}.intersection(ids)
-                        or any(t in row["text"] for t in ("위임", "대리서명", "대리점검"))))):
+            key = row["unit_key"]
+            ids = routes.get(key) or doc.get("filename_candidates", [])
+            direct = item_id not in CATALOG or item_id in ids
+            supplement = extra.get(key, [])
+            if not secondary and direct:
+                yield row
+            elif secondary and not direct and (
+                    item_id in supplement or
+                    (not ids and not supplement and item_id != "EHS-01")):
                 yield row

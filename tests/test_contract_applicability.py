@@ -63,8 +63,8 @@ def test_default_choices_other_forms_and_unspecified_training_number(tmp_path, n
 
 
 @pytest.mark.parametrize("expiry,points,status", [
-    ("2025년 5월 5일", 0, "scored"), ("2025년 5월 5일", 5, "review_required"),
-    ("2031-01-01", 5, "review_required"),
+    ("2025년 5월 5일", 0, "scored"), ("2025년 5월 5일", 5, "scored"),
+    ("2031-01-01", 5, "scored"),
 ])
 def test_certificate_prints_only_cited_expiry(expiry, points, status):
     settings = _snapshot_settings(ConfigParser())
@@ -86,11 +86,11 @@ def test_certificate_prints_only_cited_expiry(expiry, points, status):
     result = evaluate_item(item, [unit], Model(), settings, 16000, False,
                            metadata={"assessment_date": "2026-12-09"})
     assert result["status"] == status
-    assert ("ISO45001 만료기한 : 2025-05-05" in result["reason"]) == (expiry != "2031-01-01")
+    assert result["score"] == 0 and "ISO45001 만료기한 : 2025-05-05" in result["reason"]
     assert "2031-01-01" not in result["reason"]
 
 
-@pytest.mark.parametrize("score, expected", [(5, 5), (0, None)])
+@pytest.mark.parametrize("score, expected", [(5, 5), (0, 5)])
 def test_partial_read_keeps_supported_certificate_score(score, expected):
     settings = _snapshot_settings(ConfigParser())
     item = parse_active_manual_items(settings["manual_text"])[0]

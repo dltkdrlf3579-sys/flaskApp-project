@@ -56,7 +56,6 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     if "selected_ids" in settings:
         items = [item for item in items if item["item_id"] in settings["selected_ids"]]
     extractor = create_text_extractor(config)
-    extractor.company_name = metadata.get("company_name") or ""
     extractor.reserve_run_call = image_call_reserver(job_id)
     client = create_llm_client(config)
     concurrency = llm_parallelism(config)
@@ -88,7 +87,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                         (doc["file_sha256"], doc["file_size"], mime, attachment["id"], doc["file_sha256"]),
                     ).fetchone()
                     if not pinned:
-                        raise ValueError("첨부 원본이 변경되었습니다. 파일을 교체하고 재채점해 주세요.")
+                        raise ValueError("첨부 원본이 변경되었습니다. 파일을 교체하고 재평가해 주세요.")
                     conn.execute("""UPDATE contract_evaluation_job_inputs SET file_sha256=%s, mime_type=%s
                                     WHERE job_id=%s AND attachment_id=%s""",
                                  (doc["file_sha256"], mime, job_id, attachment["id"]))
@@ -163,14 +162,18 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                               satisfied_requirements=[], missing_requirements=[], confidence=None)
             else:
                 context = dict(metadata, legal_scope=scope[1]) if scope else metadata
-                options = settings
+                key = item["item_id"]
+                options = dict(settings, _supplement=lambda: item_records(documents, key, secondary=True),
+                               _inventory_complete=bool(documents) and usable)
                 limited = unknown or item["item_id"] in uncertain
                 if item["item_id"] == "EHS-11":
                     limited |= partial or any(doc.get("sampled") for doc in documents)
-                    options = dict(settings, _full_search_files=total)
+                    options["_full_search_files"] = total
+                    options["_all_indexed"] = bool(documents) and all(
+                        d.get("unit_routes") and d["extracted_char_count"] for d in documents)
                 if item.get("risk_rows"):
                     manifest = next((d.get("extracted_text_path") for d in documents if d.get("extracted_text_path")), None)
-                    options = dict(settings, _risk_progress=risk_progress, _risk_workers=concurrency,
+                    options.update(_risk_progress=risk_progress, _risk_workers=concurrency,
                                    _risk_cache=(Path(manifest).parent, job_id) if manifest else None)
                     if use_scope:
                         # Row 5 controls R10 only. Never skip the whole 15-point item.
@@ -179,7 +182,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                                        limited, metadata=context)
                 if scope:
                     if result["status"] == "not_applicable" and item["item_id"] not in ("EHS-16", "EHS-17"):
-                        result.update(status="review_required", score=None, reason="확인서의 대상 표시와 채점 응답이 상충합니다.")
+                        result.update(status="review_required", score=None, reason="확인서의 대상 표시와 평가 응답이 상충합니다.")
                     result["reason"] = scope[1] + " · " + result["reason"]
                     result["evidence"].extend(scope[2])
         except RunOwnershipLost:
