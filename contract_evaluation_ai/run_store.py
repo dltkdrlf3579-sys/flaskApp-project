@@ -145,7 +145,7 @@ def _check_existing_scope(conn, job_id, item_ids):
     settings = row["settings"] if row else {}
     all_ids = {item["item_id"] for item in parse_active_manual_items(settings.get("manual_text", ""))}
     if set(settings.get("selected_ids", all_ids)) != (all_ids if item_ids is None else set(item_ids)):
-        raise JobRevisionConflict("다른 항목으로 접수된 채점 요청입니다. 결과를 확인하고 다시 선택해 주세요.")
+        raise JobRevisionConflict("다른 항목으로 접수된 평가 요청입니다. 결과를 확인하고 다시 선택해 주세요.")
 
 
 def _prepare_item_rows(conn, job_id, evaluation_id, settings, item_ids, revision):
@@ -215,7 +215,7 @@ def create_run(evaluation_id, requested_by, config, request_key=None, expected_r
     if item_ids is not None and (not isinstance(item_ids, list) or not item_ids or
                                  not all(isinstance(value, str) and value.strip() for value in item_ids) or
                                  len(set(item_ids)) != len(item_ids)):
-        raise ValueError("채점할 항목을 하나 이상 선택해 주세요.")
+        raise ValueError("평가할 항목을 하나 이상 선택해 주세요.")
     if expected_revision is not None:
         try:
             expected_revision = int(expected_revision)

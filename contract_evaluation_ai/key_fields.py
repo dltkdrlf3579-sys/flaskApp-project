@@ -21,15 +21,25 @@ FIELDS = {
     "EHS-15": "특별교육 대상 작업과 호수별 이수자·시간, 작성 답안과 채점 흔적, 현장 맞춤 교안",
     "EHS-16": "계약 유형, 재위탁 여부, 선정 명단, 역량평가 실적·양식",
     "EHS-17": "계약 유형, 하도 운영, 협의체 회의록과 합동점검 각각의 실적",
-    "EHS-18": "일반검진 연도·출처, 대상·수검 인원 또는 수검률",
-    "EHS-19": "특수·배치 전 검진의 대상 작업·인원과 실시 기록",
+    "EHS-18": "올해와 전년도 각각의 공단 일반검진 대상 인원·수검완료 인원·기간, 공단 미반영 보완 근거",
+    "EHS-19": "병원 발급 특수·배치 전 건강진단 결과표의 실제 실시 사실. 개인 진단값은 제외",
     "EHS-20": "사고 유형, 시나리오, 훈련일·범위, 연락체계, 역할·절차·후속조치",
     "EHS-21": "비상연락망 구성, 역할·연락처 유무, 실제 오류 근거",
     "EHS-23": "연도별 업체 재해율 및 동종업종 평균, 사망재해 여부",
 }
 
 
-def focus(item_id):
+def prompt_section(template, name):
+    """Read one named section of the classification prompt saved with this job."""
+    section = template.partition("### " + name + "\n")[2]
+    return section.partition("\n##")[0].strip()
+
+
+def image_instructions(template):
+    return {name: prompt_section(template, name) for name in ("image", "declaration_recheck")}
+
+
+def focus(item_id, template=""):
     fields = FIELDS.get(item_id)
     if not fields:
         return ""
@@ -37,7 +47,10 @@ def focus(item_id):
     note += "\n우선 확인할 값: " + fields + ". 동일 요건은 여러 쪽의 원문에서 합쳐 확인한다."
     if item_id == "EHS-02":
         note += " 세 가지 의미가 있으면 문구가 달라도 인정한다."
-    if item_id in {"EHS-04", "EHS-09", "EHS-13", "EHS-14", "EHS-15", "EHS-18", "EHS-19", "EHS-20", "EHS-23"}:
+    extra = prompt_section(template, item_id)
+    if extra:
+        note += " " + extra
+    if item_id in {"EHS-04", "EHS-09", "EHS-14", "EHS-15", "EHS-18", "EHS-20", "EHS-23"}:
         note += " 요구되는 기간·인원·범위는 모두 대조한다. 일부 사례만으로 전체 충족을 추정하지 않는다."
     if item_id in {"EHS-06", "EHS-07", "EHS-08"}:
         note += (" 직책이 맞는 두 서류에서 이름만 흐리면 동일인으로 본다. 이름을 추정하지 않는다."

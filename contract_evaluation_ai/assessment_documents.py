@@ -141,7 +141,9 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
         try:
             saved = json.loads(marker.read_text(encoding="utf-8"))
             manifest = directory / Path(saved["manifest"]).name
-            if manifest.is_file() and manifest.stat().st_size == saved["size"]:
+            # Older sampled manifests can mark fully searchable pages as incomplete.
+            # Rebuild these only, keeping the per-image cache for genuine scans.
+            if not saved.get("sampled") and manifest.is_file() and manifest.stat().st_size == saved["size"]:
                 summary = saved
         except (OSError, KeyError, ValueError, TypeError):
             pass
@@ -189,7 +191,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
             raise ValueError(" · ".join(warnings) or "모든 페이지 또는 영역 판독에 실패했습니다.")
         summary = dict(manifest=manifest.name, counts=dict(counts), chars=chars,
                        size=manifest.stat().st_size, warnings=warnings, sampled=sampled)
-        if set(counts) == {"ok"}:
+        if set(counts) == {"ok"} and not sampled:
             tmp = directory / f"{key}.complete"
             tmp.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
             tmp.replace(marker)
@@ -200,7 +202,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
                 counts=summary["counts"], warnings=summary["warnings"], sampled=summary.get("sampled", False), reused=reused)
 
 
-def evidence_records(documents):
+def evidence_records(documents, *, include_empty_previews=False):
     for doc in documents:
         header, last, series = "", 0, None
         with Path(doc["extracted_text_path"]).open(encoding="utf-8") as stream:
@@ -215,18 +217,21 @@ def evidence_records(documents):
                     if section != series or number not in (last, last + 1) or unit["status"] == "failed":
                         header = ""
                     text = unit["text"]
-                    headings = ("항목", "목표", "계획", "기한", "실적", "담당", "성명", "교육일", "시간", "서명")
+                    headings = ("항목", "목표", "지표", "계획", "기한", "실적", "담당", "성명", "교육일", "시간", "서명")
                     title = next((s for s in text.splitlines()[:4] if sum(t in s for t in headings) >= 2), "")
                     if title:
                         header = unit["location"] + " " + title[:140]
-                    elif header and (re.search(r"\||\t|\d+\s*[%월]|^\s*\d+[.)]", text) or "계속" in text):
+                    elif header and (re.search(r"\||\t|\d+\s*[%월회건]|^\s*\d+[.)]|매일|매주|매월|반기별|분기별", text)
+                                     or "계속" in text):
                         context = header
                     elif number != last:
                         header = ""
                     last, series = number, section
-                if unit["status"] != "failed" and unit["text"].strip():
+                if unit["status"] != "failed" and (unit["text"].strip() or
+                                                     (include_empty_previews and unit.get("preview"))):
                     yield dict(source=unit["unit_key"], unit_key=unit["unit_key"], kind=unit["kind"],
                                context=context,
                                location=unit["location"], text=unit["text"], preview=unit.get("preview"),
                                reference_only=bool(unit.get("reference_only")),
-                               file_name=doc["file_name"], file_id=doc["file_id"])
+                               file_name=doc["file_name"], file_id=doc["file_id"],
+                               file_sha256=doc.get("file_sha256"))

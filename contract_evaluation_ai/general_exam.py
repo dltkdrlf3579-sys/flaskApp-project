@@ -1,0 +1,237 @@
+"""Worksheet 18: public insurer rosters. No identity matching or individual health fields."""
+from collections import defaultdict
+from datetime import date
+from decimal import Decimal
+import re
+
+from .guide import compact
+from .quick_checks import awarded, source
+from .certificates import EXAMPLE
+
+
+OFFICIAL = re.compile(r"건강보험공단|사업장건강검진대상자명단|국민건강보험edi")
+YEAR = re.compile(r"(?<!\d)(20\d{2})년")
+DATE = r"(20\d{2})[년./-](\d{1,2})[월./-](\d{1,2})(?!\d)일?"
+AS_OF = re.compile(r"기준(?:일자?|날짜)?[:：=|]*" + DATE)
+AS_OF_SUFFIX = re.compile(DATE + r"기준")
+ISSUED = re.compile(r"(?:발급|출력|작성|조회)일(?:자)?[:：=|]*" + DATE)
+NUMBER = r"[:：=|]*(\d{1,6})(?:명|인(?!원)|(?=$|[|,;]))"
+TOTAL = re.compile(r"(?:총검진대상자|총대상자?|검진대상자?|대상자|대상인원|총인원|대상|근로자수)(?:수|인원)?" + NUMBER)
+DONE = re.compile(r"(?<!미)(?:수검완료|수검인원|수검자|수검|검진완료|검진실시인원)(?:자|인원|수)?" + NUMBER)
+MARK = re.compile(r"수검완료|검진완료|미수검|미실시|대상아님|비대상|불명|판독불가")
+
+
+def _normal(value):
+    return re.sub(r"\s+|(?<=\d),(?=\d{3}(?!\d))", "", value)
+
+
+def _year(text):
+    text = re.sub(DATE, "", text)
+    years = set(YEAR.findall(re.sub(r"(?:발급|출력|작성)일(?:자)?[:：]*20\d{2}년", "", text)))
+    return int(next(iter(years))) if len(years) == 1 else None
+
+
+def _roster_date(text):
+    # Only a roster's dated header is relevant, never a person's exam date
+    # or the time at which a copy was uploaded.
+    for patterns in ((AS_OF, AS_OF_SUFFIX), (ISSUED,)):
+        dates = set()
+        for pattern in patterns:
+            for match in pattern.finditer(text):
+                try:
+                    dates.add(date(*map(int, match.groups())))
+                except ValueError:
+                    continue
+        if dates:
+            return max(dates)
+    return date.min
+
+
+def _pages(records):
+    # Prefer a single representation of a page. Never count native text and a
+    # transcription of the same table twice.
+    pages = defaultdict(lambda: defaultdict(list))
+    for r in records:
+        if not (r.get("reference_only") or "(참조)" in r["location"]
+                or EXAMPLE.search(r["text"]) or EXAMPLE.search(r["file_name"])):
+            pages[r["location"]][r["kind"]].append(r)
+    for variants in pages.values():
+        native = variants.get("text") or variants.get("cells") or []
+        raw = _normal("\n".join(r["text"] for r in native))
+        flattened = "암검진" in raw and not any(re.search(r"\||\t", r["text"]) for r in native)
+        if native and not flattened and (DONE.search(raw) or MARK.search(raw)):
+            yield native
+        elif native and (flattened or variants.get("image")):
+            # The picture may transcribe only status cells. Keep the original
+            # issuer, year and population, but never count ambiguous native
+            # marks (e.g. a cancer result in a neighbouring column).
+            yield [dict(r, header_only=True) for r in native] + variants.get("image", [])
+        else:
+            yield variants.get("image") or native
+
+
+def _marks(line, col):
+    if "암검진" in line and "일반검진" not in line:
+        return []
+    if col is not None and not re.search("일반(?:건강)?검진", line):
+        cells = re.split(r"[|\t]", line)
+        if len(cells) > col:
+            line = cells[col]
+        elif len(cells) > 1:
+            return []
+    # In an unstructured row followed by cancer columns, only a fully
+    # identified general-exam column or an explicit status list is usable.
+    line = re.split(r"암검진|위암|대장암|유방암|자궁경부암", _normal(line))[0]
+    if DONE.search(line) or "미반영" in line:
+        return []
+    if not re.search(r"일반검진|일반건강검진", line) and not re.fullmatch(
+            r"(?:수검완료|검진완료|미수검|미실시|대상아님|비대상|불명|판독불가|[,|;/])+", line):
+        return []
+    return MARK.findall(line)
+
+
+def _read_file(records, years, data, additions):
+    pages = list(_pages(records))
+    text = compact("\n".join(r["text"] for page in pages for r in page))
+    official = OFFICIAL.search(text)
+    if "일반" not in text and "일반" not in records[0]["file_name"]:
+        return
+    if not official and "공단미반영" not in text:
+        return
+    body = _normal("|".join(r["text"] for page in pages for r in page))
+    year = _year(body)
+    stamp = _roster_date(body)
+    col = None
+    for page in pages:
+        for row in page:
+            lines = re.split(r"[\r\n]+|(?=(?<!\d)20\d{2}년도?\s*(?:일반|대상))", row["text"])
+            for line in lines:
+                raw = _normal(line)
+                if not raw:
+                    continue
+                title = _year(raw)
+                if title and re.search(r"대상|일반|건강검진|공단|수검완료|^20\d\d년도?$", raw):
+                    if year != title:
+                        col = None
+                    year = title
+                if year not in years:
+                    continue
+                if "특수건강" in raw or "배치전" in raw:
+                    continue
+                if "공단미반영" in raw:
+                    count = DONE.search(raw)
+                    if (count and "병원" in raw and not re.search("암검진|미확인|예정|미첨부", raw)
+                            and re.search("결과확인|보완확인|결과첨부|추가인정", raw)):
+                        additions[year].append((int(count[1]), row))
+                    continue
+                if not official:
+                    continue  # A hospital supplement cannot supply the insurer's denominator.
+                summary = data[year][stamp]
+                field = re.split(r"암검진(?!대상자)|위암|대장암|유방암|자궁경부암", raw)[0]
+                for name, pattern in (("total", TOTAL), ("done", DONE)):
+                    if row.get("header_only") and name == "done":
+                        continue
+                    for found in pattern.finditer(field):
+                        value = int(found[1])
+                        summary[name].setdefault(value, row)
+                if row.get("header_only"):
+                    continue
+                fields = re.split(r"[|\t]", line)
+                heading = next((i for i,s in enumerate(fields)
+                                if re.fullmatch(r"일반(?:건강)?검진(?:실시여부)?", _normal(s))), None)
+                if heading is not None and len(fields) > 1:
+                    col = heading
+                marks = _marks(line, col)
+                if marks:
+                    summary["marks"].append((row, marks))
+
+
+def _summary():
+    return dict(total={}, done={}, marks=[])
+
+
+def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
+    """Annual totals first, otherwise the marked rows of an insurer roster."""
+    proof = []
+    def review(why):
+        return dict(item_id=item["item_id"], item_name=item["item_name"], max_score=item["max_score"],
+                    status="review_required", score=None, reason=why, evidence=proof,
+                    satisfied_requirements=[], missing_requirements=[why], confidence=None)
+
+    try:
+        current = date.fromisoformat(str(as_of)[:10]).year
+    except ValueError:
+        return review("일반검진 평가 기준일 확인 필요")
+    years = (current - 1, current)
+    docs = defaultdict(list)
+    for row in records:
+        docs[row.get("file_sha256") or row["file_id"]].append(row)
+    data, additions = defaultdict(lambda: defaultdict(_summary)), defaultdict(list)
+    for group in docs.values():
+        # Same original re-uploaded as another attachment is one file.
+        _read_file([r for r in group if r["file_id"] == group[0]["file_id"]], years, data, additions)
+    totals, done, stamps = {}, {}, {}
+    unknown = 0
+    for year in years:
+        snapshots = data[year]
+        available = [stamp for stamp, entry in snapshots.items() if any(entry.values())]
+        if not available:
+            continue
+        stamps[year] = max(available)
+        record = snapshots[stamps[year]]
+        if len(record["total"]) > 1 or len(record["done"]) > 1:
+            return review(f"{year}년 공단 일반검진 집계가 서로 달라 대상·완료 인원 확인 필요")
+        if record["total"]:
+            count, row = next(iter(record["total"].items()))
+            totals[year] = count
+            proof.append(source(row, "일반검진 대상", f"{year}년 대상 {count}명"))
+        if record["done"]:
+            n, row = next(iter(record["done"].items()))
+            done[year] = n
+            proof.append(source(row, "일반검진 완료", f"{year}년 수검완료 {n}건"))
+        elif record["marks"]:
+            marks = [m for _, values in record["marks"] for m in values]
+            invalid = sum(m in {"불명", "판독불가"} for m in marks)
+            unknown += invalid
+            population = len(marks) - sum(m in {"대상아님", "비대상"} for m in marks)
+            if year in totals:
+                unknown += max(0, totals[year] - population)
+            elif population and not invalid:
+                totals[year] = population
+            done[year] = sum(m in {"수검완료", "검진완료"} for m in marks)
+            cited = set()
+            for row, _ in record["marks"]:
+                if row["file_id"] not in cited:
+                    proof.append(source(row, "일반검진 실시여부", f"{year}년 수검완료 {done[year]}건"))
+                    cited.add(row["file_id"])
+        if year in done and year in totals and done[year] > totals[year]:
+            return review(f"{year}년 완료 인원이 해당 연도 대상 인원보다 많아 중복 자료 확인 필요")
+    if primary_only and (len(totals) < 2 or len(done) < 2):
+        return review("두 연도 공단 자료 추가 대조")
+    if not totals or not totals[max(totals)]:
+        return review("올해·전년도 공단 자료의 일반검진 대상 인원 확인 필요")
+    latest = max(totals)
+    base = totals[latest]
+    stamp = stamps[latest]
+    when = f" ({stamp.isoformat()})" if stamp != date.min else ""
+    basis = f"{latest}년 명단{when} 기준 {base}명"
+    completed = sum(done.values())
+    extra = []
+    for year, support in additions.items():
+        if len(support) != 1 or year not in done:
+            unknown += sum(n for n, _ in support)
+            continue
+        n, row = support[0]
+        if year in totals and n + done[year] > totals[year]:
+            return review(f"{year}년 공단 미반영 보완 인원 중복 확인 필요")
+        completed += n
+        extra.append(f"{year}년 병원 보완 {n}건")
+        proof.append(source(row, "공단 미반영 병원 보완", f"{year}년 추가 {n}명"))
+    passed = completed * 10 >= base * 9
+    if not passed and (len(done) < 2 or incomplete or (completed + unknown) * 10 >= base * 9):
+        return review(f"{basis} 중 수검완료 {completed}건 확인 · 추가 수검 내역에 따라 90% 판정이 달라질 수 있음")
+    counts = " + ".join([f"{y}년 {done[y]}건" for y in sorted(done)] + extra)
+    pct = Decimal(min(completed, base)) * 100 / base
+    cap = " (상한 적용)" if completed > base else ""
+    reason = f"{basis} · {counts} · 총 {completed}건 · 실시율 {pct:.2f}%{cap}"
+    return awarded(item, reason, proof, int(passed)) or review("평가표 허용 점수 확인 필요")

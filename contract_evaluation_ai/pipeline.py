@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from time import monotonic
 from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
@@ -13,6 +14,10 @@ from .applicability import ITEM_ROWS, RISK_SUBCONTRACT, item_scope, read_declara
 from .clients import create_llm_client, create_text_extractor
 from .evidence import evaluate_item
 from .manual import parse_active_manual_items
+from .item_plan import DocumentBank, dispatch, incomplete_for
+from .guide import guide_ids
+from .timing import RequestTimes
+from .key_fields import image_instructions
 from .routing import filename_candidates, index_document, item_records, routing_summary
 from .run_store import (
     finish_run, image_call_reserver, job_write_connection, load_run_inputs,
@@ -65,12 +70,27 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     total = len(attachments)
     limit = positive_int(config, "CONTRACT_LLM", "max_input_bytes", 16000)
     _update_progress(job_id, evaluation_id, "classifying", 0, total, "파일명으로 체크시트 후보 항목을 찾고 있습니다.")
-    hints = filename_candidates(client, attachments, settings.get("routing_prompt"), limit)
+    started = monotonic()
+    hints = {str(a["id"]): sorted(guide_ids(a["file_name"])) for a in attachments}
+    selective = settings["execution_mode"] == "internal" and client.mode == "internal"
+    completed_items = 0
+    timing = RequestTimes()
+    if selective:
+        extractor.item_first = True
+        extractor.assessment_date = metadata.get("assessment_date")
+        client.request_times = timing
+        if getattr(extractor, "analysis_client", None):
+            extractor.analysis_client.request_times = timing
+            extractor.analysis_client.image_instructions = image_instructions(settings["classification_prompt"])
+
     def process_file(attachment):
+        nonlocal completed
+        file_started = monotonic()
         def report(stage, detail):
             with progress_lock:
-                _update_progress(job_id, evaluation_id, stage, completed, total,
-                                 f"처리 완료 {completed}/{total} · {attachment['file_name']} · {detail}")
+                _update_progress(job_id, evaluation_id, "scoring" if completed_items else stage,
+                                 completed_items, len(items),
+                                 f"평가 {completed_items}/{len(items)} · 첨부 {completed}/{total} · {attachment['file_name']} · {detail}")
 
         def progress(units):
             report("extracting", f"{units}개 영역 판독")
@@ -97,121 +117,148 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             logging.exception("계약평가 첨부 판독 실패: %s", attachment["id"])
             _upsert_document_failure(job_id, evaluation_id, attachment, str(exc))
             return None
-        report("classifying", "본문 대조 준비")
-        index_document(client, doc, hints.get(doc["file_id"], []), items, settings, limit)
+        routing = hints.get(doc["file_id"], [])
+        if not routing and doc["file_id"] not in bank.forms:
+            routing = bank.inferred().get(doc["file_id"], [])
+        index_document(client, doc, routing, items, settings, limit)
         _upsert_document_success(job_id, evaluation_id, doc)
+        with progress_lock:
+            completed += 1
+        logging.info("계약평가 job=%s attachment=%s elapsed=%.2fs reused=%s stopped=%s",
+                     job_id, attachment["id"], monotonic()-file_started, doc.get("reused"), doc.get("sampled"))
         return doc
 
-    # A single image pool for the run, not one pool of 80 per file.
-    ordered = [None] * total
-    with ThreadPoolExecutor(max_workers=concurrency) as image_pool:
-        extractor.image_pool = image_pool
-        for index, doc in _completed_tasks(attachments, file_workers, process_file):
-            ordered[index] = doc
-            with progress_lock:
-                completed += 1
-                _update_progress(job_id, evaluation_id, "extracting", completed, total,
-                                 f"첨부 처리 완료 {completed}/{total} · {attachments[index]['file_name']}")
-    documents = [doc for doc in ordered if doc is not None]
-    partial = len(documents) != total or any(set(doc["counts"]) != {"ok"} for doc in documents)
-    # An unread file can hide evidence of compliance, but cannot invalidate a positive citation.
-    uncertain = set()
-    unknown = False
-    for attachment, doc in zip(attachments, ordered):
-        if doc is not None and set(doc["counts"]) == {"ok"} and not doc.get("sampled"):
-            continue
-        candidates = set(hints.get(str(attachment.get("id")), []))
-        if doc:
-            for ids in doc.get("unit_routes", {}).values():
-                candidates.update(ids)
-        uncertain.update(candidates)
-        unknown |= not candidates
-    _update_progress(job_id, evaluation_id, "extracting", total, total, "첨부 판독 처리를 마쳤습니다.")
-    usable = any(doc["extracted_char_count"] for doc in documents)
     mode = settings["execution_mode"]
-    review = partial or mode != "internal" or settings.get("retained_needs_review", False)
+    review = mode != "internal" or settings.get("retained_needs_review", False)
     scope_prompt = settings["classification_prompt"].partition("## 법적 대상 여부 선판정")[2].partition("## 근거 단위 대조")[0].strip()
-    declarations = {}
-    declaration_error = ""
-    use_scope = mode == "internal" and bool(scope_prompt)
-    if use_scope and any(item["item_id"] in ITEM_ROWS or item.get("risk_rows") for item in items):
-        _update_progress(job_id, evaluation_id, "classifying", total, total, "법적 대상 여부 확인서를 대조합니다.")
+    needs_form = selective and any(i["item_id"] in ITEM_ROWS or i.get("risk_rows") for i in items)
+
+    def declaration():
+        forms = bank.get(bank.form_files())
+        docs = [d for d in forms.values() if d]
         try:
-            declarations = read_declaration(documents, client, scope_prompt, limit, metadata)
+            check_sub = any(i.get("risk_rows") or 5 in ITEM_ROWS.get(i["item_id"], ()) for i in items)
+            rows = read_declaration(docs, client, scope_prompt, limit, metadata,
+                                    extractor if check_sub else None)
+            return rows, ""
         except RunOwnershipLost:
             raise
         except Exception as exc:
             if getattr(exc, "status_code", None) in (401, 403):
-                raise
+                raise RuntimeError("사내 평가 API 인증 설정을 확인하세요.") from exc
             logging.exception("계약평가 법적 대상 여부 확인서 판독 실패")
-            declaration_error = " · 확인서 판독 실패"
-    completed_items = 0
+            return {}, " · 확인서 판독 실패"
+
+    def scope_for(key):
+        rows, error = form_task.result()
+        state, reason, proof = item_scope(key, rows)
+        return state, reason + error, proof
 
     def risk_progress(key, count, maximum):
         with progress_lock:
             _update_progress(job_id, evaluation_id, "scoring", completed_items, len(items),
                              f"위험성평가 {count}/{maximum} · {key} 대조 종료")
 
+    def evaluate(item, scope):
+        key = item["item_id"]
+        context = dict(metadata, legal_scope=scope[1]) if scope else metadata
+        selected = bank.primary(key)
+        opened = bank.get(selected)
+        options = dict(settings, _item_first=selective)
+        documents = [doc for doc in opened.values() if doc]
+        limited = incomplete_for(key, opened, hints)
+        options["_full_search_files"] = total
+        options["_inventory_complete"] = False
+
+        def supplement():
+            # This branch is never opened when primary evidence already suffices.
+            extra = bank.extra(key, opened, exhaustive=key in {"EHS-01", "EHS-11", "EHS-23"})
+            more = bank.get(extra)
+            opened.update(more)
+            docs = [d for d in opened.values() if d]
+            options["_late_incomplete"] = incomplete_for(key, more, hints)
+            options["_inventory_complete"] = bool(docs) and not (limited or options["_late_incomplete"]) and all(
+                d.get("extracted_char_count") and d.get("unit_routes")
+                and all(ids or d.get("secondary_routes", {}).get(k) for k, ids in d["unit_routes"].items())
+                for d in docs) and len(docs) == len(opened)
+            options["_all_indexed"] = options["_inventory_complete"]
+            yield from item_records([d for d in more.values() if d], key)
+            yield from item_records(docs, key, secondary=True, include_unrouted=not selective or key == "EHS-09")
+
+        options["_supplement"] = supplement
+        if item.get("risk_rows"):
+            # Gather related files once. Never re-run the ten risk checks for a second pass.
+            manifest = next((d.get("extracted_text_path") for d in documents if d.get("extracted_text_path")), None)
+            options.update(_risk_progress=risk_progress, _risk_workers=concurrency,
+                           _risk_cache=(Path(manifest).parent, job_id) if manifest else None)
+            if needs_form:
+                options["_r10_scope"] = lambda: scope_for(RISK_SUBCONTRACT)
+        result = evaluate_item(item, item_records(documents, key), client, options, limit,
+                               limited, metadata=context)
+        if scope:
+            if result["status"] == "not_applicable" and key not in ("EHS-16", "EHS-17"):
+                result.update(status="review_required", score=None, reason="확인서의 대상 표시와 평가 응답이 상충합니다.")
+            result["reason"] = scope[1] + " · " + result["reason"]
+            result["evidence"].extend(scope[2])
+        return result
+
     def score(item):
         scope = None
         try:
-            scope = item_scope(item["item_id"], declarations) if use_scope and item["item_id"] in ITEM_ROWS else None
+            if needs_form and item["item_id"] in ITEM_ROWS:
+                scope = scope_for(item["item_id"])
             if scope and scope[0] != "applicable":
                 result = dict(item_id=item["item_id"], item_name=item["item_name"], max_score=item["max_score"],
-                              score=None, status=scope[0], evidence=scope[2], reason=scope[1] + declaration_error,
+                              score=None, status=scope[0], evidence=scope[2], reason=scope[1],
                               satisfied_requirements=[], missing_requirements=[], confidence=None)
             else:
-                context = dict(metadata, legal_scope=scope[1]) if scope else metadata
-                key = item["item_id"]
-                options = dict(settings, _supplement=lambda: item_records(documents, key, secondary=True),
-                               _inventory_complete=bool(documents) and usable)
-                limited = unknown or item["item_id"] in uncertain
-                if item["item_id"] == "EHS-11":
-                    limited |= partial or any(doc.get("sampled") for doc in documents)
-                    options["_full_search_files"] = total
-                    options["_all_indexed"] = bool(documents) and all(
-                        d.get("unit_routes") and d["extracted_char_count"] for d in documents)
-                if item.get("risk_rows"):
-                    manifest = next((d.get("extracted_text_path") for d in documents if d.get("extracted_text_path")), None)
-                    options.update(_risk_progress=risk_progress, _risk_workers=concurrency,
-                                   _risk_cache=(Path(manifest).parent, job_id) if manifest else None)
-                    if use_scope:
-                        # Row 5 controls R10 only. Never skip the whole 15-point item.
-                        options["_r10_scope"] = item_scope(RISK_SUBCONTRACT, declarations)
-                result = evaluate_item(item, item_records(documents, item["item_id"]), client, options, limit,
-                                       limited, metadata=context)
-                if scope:
-                    if result["status"] == "not_applicable" and item["item_id"] not in ("EHS-16", "EHS-17"):
-                        result.update(status="review_required", score=None, reason="확인서의 대상 표시와 평가 응답이 상충합니다.")
-                    result["reason"] = scope[1] + " · " + result["reason"]
-                    result["evidence"].extend(scope[2])
+                result = evaluate(item, scope)
         except RunOwnershipLost:
             raise
         except Exception as exc:
             logging.exception("계약평가 항목 대조 실패: %s", item["item_id"])
-            if isinstance(exc, RuntimeError) and "인증" in str(exc):
+            if getattr(exc, "status_code", None) in (401, 403) or "인증 설정" in str(exc):
                 raise
             result = dict(item_id=item["item_id"], item_name=item["item_name"], max_score=item["max_score"],
                           score=None, status="review_required", evidence=scope[2] if scope else [],
                           reason=(scope[1] + " · " if scope else "") + "항목 처리 실패 · 담당자 확인 필요",
-                          satisfied_requirements=[], missing_requirements=["근거 대조를 마치지 못했습니다."],
-                          confidence=None)
+                          satisfied_requirements=[], missing_requirements=["근거 대조를 마치지 못했습니다."], confidence=None)
         if mode != "internal":
             result.update(status="review_required", score=None)
         return result
 
-    _update_progress(job_id, evaluation_id, "scoring", 0, len(items), "항목별 근거 대조 중")
-    for done, (index, result) in enumerate(_completed_tasks(items, concurrency, score), 1):
-        review |= result["status"] == "review_required"
-        _save_item_result(job_id, evaluation_id, result)
-        with progress_lock:
-            completed_items = done
-            _update_progress(job_id, evaluation_id, "scoring", done, len(items),
-                             f"{items[index]['item_name']} 근거 대조 종료")
+    # Item coordinators wait only for their own documents. Separate executor
+    # pools prevent a blocked item from taking a file or image execution slot.
+    with (ThreadPoolExecutor(max_workers=concurrency) as images,
+          ThreadPoolExecutor(max_workers=file_workers) as files,
+          ThreadPoolExecutor(max_workers=2) as lookup):
+        extractor.image_pool = images
+        def names():
+            ambiguous = [a for a in attachments if str(a["id"]) in bank.anonymous]
+            return dispatch(lookup, filename_candidates, client, ambiguous, settings.get("routing_prompt"), limit)
+        bank = DocumentBank(attachments, files, process_file, names, selective=selective)
+        form_task = dispatch(lookup, declaration) if needs_form else None
+        if not selective:
+            bank.get(list(bank.files))
+        for index, result in _completed_tasks(items, max(1, len(items)) if selective else concurrency, score):
+            review |= result["status"] == "review_required"
+            _save_item_result(job_id, evaluation_id, result)
+            with progress_lock:
+                completed_items += 1
+                _update_progress(job_id, evaluation_id, "scoring", completed_items, len(items),
+                                 f"{items[index]['item_name']} 평가 완료 · 첨부 {completed}/{total}")
+            logging.info("계약평가 job=%s item=%s elapsed=%.2fs status=%s",
+                         job_id, result["item_id"], monotonic()-started, result["status"])
+    prepared = bank.ready()
+    usable = any(d and d["extracted_char_count"] for d in prepared.values())
+    review |= any(not d or set(d["counts"]) != {"ok"} for d in prepared.values())
     status = "review_required" if review else "completed"
-    if not documents or (not usable and mode == "internal"):
+    if not usable:
         status = "failed"
-    finish_run(job_id, evaluation_id, status, error="판독 가능한 자료가 없습니다." if status == "failed" else None)
+    logging.info("계약평가 job=%s elapsed=%.2fs prepared=%d/%d image_calls=%s api=%s", job_id,
+                 monotonic()-started, len(prepared), total, getattr(extractor, "run_image_calls", 0),
+                 timing.summary())
+    finish_run(job_id, evaluation_id, status, error="판독 가능한 자료가 없습니다." if not usable else None)
     return status
 
 
@@ -373,7 +420,7 @@ def _save_item_result(
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-evidence-v2",
+                "contract-ehs-item-first-v3",
             ),
         )
         conn.commit()

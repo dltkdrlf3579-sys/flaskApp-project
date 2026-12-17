@@ -153,7 +153,14 @@ def test_issue_date_and_wrong_expiry_never_award_points(manual):
 @pytest.mark.parametrize("number,count,failed", [(2, 12, 1), (4, 20, 2), (5, 12, 1)])
 @pytest.mark.parametrize("fault", ["시간초과", "응답누락"])
 def test_reported_failures(manual, number, count, failed, fault):
-    model = Stub()
+    class LengthLimited(Stub):
+        def read_facts(self, prompt, payload):
+            # Long records exceed the gateway limit when combined with other pages.
+            if len(json.loads(payload)) > 1 and len(payload.encode()) > 5900:
+                raise ValueError("maximum context length")
+            return super().read_facts(prompt, payload)
+
+    model = LengthLimited()
     rows = [unit(f"정상 {i}", i) for i in range(count)]
     rows += [unit(fault + "x"*5900, i+count) for i in range(failed)]
     result = grade(manual, number, rows, model)
@@ -164,14 +171,29 @@ def test_reported_failures(manual, number, count, failed, fault):
                for e in result["missing_requirements"])
 
 
-def test_split_bad_unit_and_no_unsupported_deduction(manual):
+def test_timeout_does_not_resubmit_parts_or_invent_a_score(manual):
     rows = [unit("서명"), unit("시간초과", 2), unit("실적", 3)]
-    result = grade(manual, 4, rows, Stub())
+    model = Stub()
+    result = grade(manual, 4, rows, model, _inventory_complete=True)
+    assert len(model.calls) == 1 and len(model.calls[0]) == 3
+    assert result["score"] is None and not model.scores
+    assert result["status"] == "review_required" and "ReadTimeout" in result["reason"]
+
+
+def test_split_bad_unit_and_no_unsupported_deduction(manual):
+    class SinglePage(Stub):
+        def read_facts(self, prompt, payload):
+            if len(json.loads(payload)) > 1:
+                raise ValueError("context_length")
+            return super().read_facts(prompt, payload)
+
+    rows = [unit("서명"), unit("시간초과", 2), unit("실적", 3)]
+    result = grade(manual, 4, rows, SinglePage())
     assert [e["location"] for e in result["evidence"]] == ["1쪽", "3쪽"]
     model = Stub()
     assert grade(manual, 4, [rows[1]], model)["score"] is None and not model.scores
 
-    class Zero(Stub):
+    class Zero(SinglePage):
         def score_item(self, *args):
             return dict(super().score_item(*args), score=0)
     assert grade(manual, 4, rows, Zero())["score"] is None

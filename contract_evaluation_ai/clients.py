@@ -5,6 +5,8 @@ import json
 import re
 import time
 import uuid
+from contextlib import nullcontext
+from time import monotonic
 from typing import Any
 
 import requests
@@ -155,6 +157,9 @@ class InternalContractLlmClient:
             "위치와 원인만 짧게 적는다(예: 하단 표의 교육일자 숫자가 흐림). 개인정보는 사유에 쓰지 않는다. "
             "빈칸이나 장식, 사진에 글자가 없는 것 자체는 판독 실패가 아니다. 읽힌 부분만 text에 적는다."
         )
+        sections = getattr(self, "image_instructions", {})
+        kind = "declaration_recheck" if context.get("source") == "declaration_recheck" else "image"
+        instruction = sections.get(kind) or instruction
         content = [{"type": "text", "text": "첨부한 이미지 한 장을 판독하세요. 위치 " + str(context.get("location", ""))},
                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded}"}}]
         answer = self._invoke_json(instruction, content, context.get("_before_attempt"))
@@ -211,38 +216,39 @@ class InternalContractLlmClient:
         return self._invoke_json("계약평가 항목별 채점 결과를 JSON 객체 하나로 반환하세요.", prompt)
 
     def _invoke_json(self, system_prompt: str, user_prompt, before_request=None) -> dict[str, Any]:
-        last_error: Exception | None = None
+        # Share the per-request limit across transport retries and JSON corrections.
+        prompt = user_prompt
+        corrections = 0
         for attempt in range(1, self.max_attempts + 1):
             try:
-                text = self._invoke_text(system_prompt, user_prompt, before_request)
-                try:
-                    return parse_json_object(text)
-                except ValueError as parse_error:
-                    last_error = parse_error
-                    for _ in range(self.json_parse_retries):
-                        correction = "이전 응답은 JSON 파싱에 실패했습니다. 설명 없이 JSON 객체 하나만 다시 반환하세요."
-                        retry_prompt = (user_prompt + "\n\n" + correction if isinstance(user_prompt, str)
-                                        else [*user_prompt, {"type": "text", "text": correction}])
-                        retry_text = self._invoke_text(system_prompt, retry_prompt, before_request)
-                        try:
-                            return parse_json_object(retry_text)
-                        except ValueError as retry_error:
-                            last_error = retry_error
-                    raise last_error
+                text = self._invoke_text(system_prompt, prompt, before_request)
             except Exception as exc:
-                last_error = exc
                 if attempt >= self.max_attempts or not _is_retryable_error(exc):
                     raise
                 time.sleep(self.retry_wait_seconds)
-        raise RuntimeError("사내 LLM 호출 재시도 한도를 초과했습니다.") from last_error
+                continue
+            try:
+                return parse_json_object(text)
+            except ValueError:
+                if attempt >= self.max_attempts or corrections >= self.json_parse_retries:
+                    raise
+                corrections += 1
+                correction = "이전 응답은 JSON 파싱에 실패했습니다. 설명 없이 JSON 객체 하나만 다시 반환하세요."
+                prompt = (user_prompt + "\n\n" + correction if isinstance(user_prompt, str)
+                          else [*user_prompt, {"type": "text", "text": correction}])
+        raise RuntimeError("사내 LLM 호출 재시도 한도를 초과했습니다.")
 
     def _invoke_text(self, system_prompt, user_prompt, before_request=None):
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+        metrics = getattr(self, "request_times", None)
+        kind = "image" if isinstance(user_prompt, list) else "text"
+        queued = monotonic()
         with self.capacity.acquire(before_request):
-            response = requests.post(self.url, headers=self.headers,
-                                     json=dict(model=self.model, temperature=self.temperature, messages=messages),
-                                     proxies={"http": self.proxy, "https": self.proxy, "all": ""},
-                                     timeout=self.timeout, allow_redirects=False)
+            with metrics.sending(kind, queued) if metrics else nullcontext():
+                response = requests.post(self.url, headers=self.headers,
+                                         json=dict(model=self.model, temperature=self.temperature, messages=messages),
+                                         proxies={"http": self.proxy, "https": self.proxy, "all": ""},
+                                         timeout=self.timeout, allow_redirects=False)
         if response.status_code != 200:
             message = f"사내 LLM HTTP {response.status_code}"
             if response.status_code == 400 and any(token in response.text.lower() for token in
@@ -340,6 +346,8 @@ def _render_prompt(template: str, values: dict[str, str]) -> str:
 
 
 def _is_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return True
     status_code = getattr(exc, "status_code", None)
     response = getattr(exc, "response", None)
     response_status = getattr(response, "status_code", None)

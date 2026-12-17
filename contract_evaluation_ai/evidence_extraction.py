@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +19,7 @@ from contextvars import copy_context
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from io import BytesIO
 
 from PIL import Image, ImageOps
 
@@ -24,33 +27,87 @@ from .document_extraction import _xlsx_media_locations
 from .api_capacity import llm_parallelism
 from .certificates import period
 from .guide import guide_ids
+from .quick_checks import SINGLE, single_proof, eligible, training_cues
+from .item_plan import is_combined, form_name
 from .run_store import RunOwnershipLost
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
-EVIDENCE_VERSION = "ehs-units-7-full-records"
+EVIDENCE_VERSION = "ehs-units-9-roster-date"
 _office_slots = threading.BoundedSemaphore(2)
 _excel_slot = threading.Lock()
 
-# Search the local text layer before spending image calls on long submissions.
-_KEY_TERMS = (
-    "iso45001", "kosha-ms", "koshams", "인증기간", "유효기간", "경영방침", "안전보건방침",
-    "이행계획", "경영책임자", "조직도", "선임", "지정서", "수료", "교육이수", "관리감독자",
-    "위험성평가", "고위험", "감소대책", "개선완료", "현장점검", "점검일지", "점검결과",
-    "신규채용", "신규입사", "정기교육", "특별교육", "특별안전", "시험지", "채점", "교육일지",
-    "재하도", "재위탁", "협의체", "합동점검", "건강검진", "건강진단", "비상대응", "비상연락",
-    "산업재해율", "대상여부확인", "검토결과", "비대상", "해당없음", "하도사", "협력사선정",
-    "안전관리자", "보건관리자", "안전보건관리책임자", "특별안전보건교육", "안전보건교육",
-    "대피훈련", "비상훈련", "완료사진", "개선후", "교육평가", "성과분석", "만료일",
-    "서명", "결재", "의무이행", "성과지표", "경영자검토", "tbm", "위탁선임", "이수증",
-    "재하도급", "역량평가", "회의록", "수검률", "배치전", "비상시", "재해율", "사망재해",
-)
+# Preserve visual verification when text alone cannot establish what was marked.
+_VISUAL_FIELDS = re.compile(
+    r"서명|날인|직인|결재|자필|체크박스|대상여부확인|비대상|시험지|답안|채점|"
+    r"완료사진|현장사진|개선전후|조직도|signature|checkbox|[☐☑☒✔✓✗□■○●◯√]", re.I)
+_DAMAGED_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd\ue000-\uf8ff]|\?{3,}|\(cid:\d+\)", re.I)
 
 
-def _sample_pages(total):
-    # Include covers, closing records and evenly spaced pages of image-only scans.
-    return {0, 1, 2, total - 2, total - 1} | {round((total - 1) * i / 8) for i in range(1, 8)}
+def _table_rule(obj, raw):
+    """Recognize simple straight rules and cell borders, never curves or check marks."""
+    count = raw.FPDFPath_CountSegments(obj.raw)
+    if count not in (2, 4, 5):
+        return False
+    matrix = obj.get_matrix()
+    points = []
+    x, y = ctypes.c_float(), ctypes.c_float()
+    for index in range(count):
+        segment = raw.FPDFPath_GetPathSegment(obj.raw, index)
+        expected = raw.FPDF_SEGMENT_LINETO if index else raw.FPDF_SEGMENT_MOVETO
+        if not segment or raw.FPDFPathSegment_GetType(segment) != expected:
+            return False
+        if not raw.FPDFPathSegment_GetPoint(segment, x, y):
+            return False
+        point = matrix.on_point(x.value, y.value)
+        points.append(tuple(round(v, 2) for v in point))
+    if any(a != c and b != d for (a, b), (c, d) in zip(points, points[1:])):
+        return False
+    xs, ys = map(set, zip(*points))
+    short, long = sorted((max(xs) - min(xs), max(ys) - min(ys)))
+    if long < 12:
+        return False
+    width = ctypes.c_float()
+    if not raw.FPDFPageObj_GetStrokeWidth(obj.raw, width) or width.value > 2:
+        return False
+    if count == 2:
+        return True
+    if (len(xs) != 2 or len(ys) != 2 or len(set(points[:4])) != 4 or
+            not (points[-1] == points[0] or raw.FPDFPathSegment_GetClose(segment))):
+        return False
+    if short <= 2:
+        return True  # Thin filled rectangle used as a rule by some Office exporters.
+    fill, stroke = ctypes.c_int(), ctypes.c_int()
+    return (long >= 36 and raw.FPDFPath_GetDrawMode(obj.raw, fill, stroke)
+            and fill.value == raw.FPDF_FILLMODE_NONE and bool(stroke.value))
+
+
+def _needs_image(page, native, *, certificate_page=False):
+    """Called under PDFIUM_LOCK. Unknown page content always takes the visual route."""
+    import pypdfium2.raw as raw
+
+    if (_DAMAGED_TEXT.search(native) or len(re.findall(r"[가-힣A-Za-z0-9]", native)) < 4
+            or _VISUAL_FIELDS.search("".join(native.split()))):
+        return True
+    try:
+        if raw.FPDFPage_GetAnnotCount(page.raw) != 0:
+            return True
+        if certificate_page and period(native) and guide_ids(native) == {"EHS-01"}:
+            return False
+        has_text = False
+        for obj in page.get_objects():
+            if obj.type == raw.FPDF_PAGEOBJ_TEXT:
+                if raw.FPDFTextObj_GetTextRenderMode(obj.raw) not in (
+                        raw.FPDF_TEXTRENDERMODE_FILL, raw.FPDF_TEXTRENDERMODE_STROKE,
+                        raw.FPDF_TEXTRENDERMODE_FILL_STROKE):
+                    return True
+                has_text = True
+            elif obj.type != raw.FPDF_PAGEOBJ_PATH or not _table_rule(obj, raw):
+                return True
+        return not has_text
+    except (AttributeError, RuntimeError, ValueError, OSError, ctypes.ArgumentError):
+        return True
 
 
 @dataclass
@@ -137,6 +194,8 @@ class EvidenceReader:
         self.digest_locks = {}
         self.digest_guard = threading.Lock()
         self.source_name = ""
+        self.item_first = getattr(extractor, "item_first", False)
+        self.target = None
         client = extractor.analysis_client
         identity = [EVIDENCE_VERSION, client.mode, getattr(client, "url", ""), getattr(client, "model", ""),
                     getattr(client, "temperature", None)]
@@ -160,6 +219,16 @@ class EvidenceReader:
                 wait(remaining)
 
     def read(self, path, name, source_format=None):
+        if self.item_first and not is_combined(name) and not form_name(name):
+            routes = guide_ids(name)
+            if len(routes) == 1 and routes <= SINGLE:
+                self.target = next(iter(routes))
+                yield from self._until_proven(path, name, source_format)
+                return
+            if routes == {"EHS-13"}:
+                self.target = "EHS-13"
+        window = min(4, self.parallelism) if self.target == "EHS-13" else self.parallelism
+        cues = set()
         # Keep at most a pool-sized window of prepared work and preserve source order.
         # A failed document iterator can still have valid earlier units in the window.
         pending = deque()
@@ -174,11 +243,21 @@ class EvidenceReader:
                     else:
                         pending.append(unit)
                     # Native text interleaved with PDF images consumes no API slots.
-                    while pending and (in_flight >= self.parallelism or len(pending) >= 2*self.parallelism
+                    while pending and (in_flight >= window or len(pending) >= 2*window
                                        or not isinstance(pending[0], Future)):
                         first = pending.popleft()
                         in_flight -= int(isinstance(first, Future))
-                        yield from self._completed(first)
+                        for row in self._completed(first):
+                            yield row
+                            if (self.target == "EHS-13" and not row.get("reference_only")
+                                    and row["status"] == "ok" and eligible(row["text"], name, row["location"])):
+                                cues.update(training_cues(row["text"]))
+                        if cues == {"attendance", "exam", "materials"}:
+                            # Include any in-flight replies, particularly adverse findings.
+                            while pending:
+                                yield from self._completed(pending.popleft())
+                            yield _unit("stop", "신규 교육 핵심 근거 확인", "coverage")
+                            return
             except RunOwnershipLost:
                 raise
             except Exception as exc:
@@ -195,6 +274,21 @@ class EvidenceReader:
         else:
             yield unit
 
+    def _until_proven(self, path, name, source_format):
+        # Do not queue the next 79 images before looking at page one.
+        # This generator owns the source and releases its PDF/Office handles on return.
+        day = getattr(self.extractor, "assessment_date", None)
+        with closing(self._source_units(path, name, source_format)) as units:
+            for unit in units:
+                rows = self._decode_image(unit) if isinstance(unit, ImageRequest) else [unit]
+                for row in rows:
+                    yield row
+                if any(not r.get("reference_only") and r["status"] == "ok" and
+                       single_proof(self.target, r["text"], name, day) for r in rows):
+                    # Never publish a shortened manifest as a complete extraction.
+                    yield _unit("stop", "핵심 근거 확인", "coverage")
+                    return
+
     def _source_units(self, path, name, source_format):
         self.source_name = name
         ext = "." + source_format if source_format else Path(name).suffix.lower()
@@ -210,7 +304,7 @@ class EvidenceReader:
         if ext.lstrip(".") not in ALLOWED_EXTENSIONS:
             raise ValueError(f"계약평가에서 지원하지 않는 파일 형식입니다: {ext}")
         if ext == ".pdf":
-            yield from self._pdf(path, read_page_images=self.persistent)
+            yield from self._pdf(path)
         elif ext in {".docx", ".pptx", ".xlsx"}:
             with zipfile.ZipFile(path) as archive:
                 expanded = sum(entry.file_size for entry in archive.infolist())
@@ -293,7 +387,22 @@ class EvidenceReader:
                     self.extractor.run_budget_exhausted = True
                     raise ImageBudgetReached("회차 이미지 호출 예산을 소진해 미판독 상태입니다.")
             self.calls += 1
+            if self.persistent:
+                # A targeted follow-up on the same saved preview shares this file's budget.
+                if not hasattr(self.extractor, "preview_calls"):
+                    self.extractor.preview_calls = {}
+                self.extractor.preview_calls[self.output] = self.calls
             self.extractor.run_image_calls += 1
+
+    @classmethod
+    def recheck_declaration(cls, extractor, path, location):
+        reader = cls(extractor, path.parent, path.parent)
+        reader.calls = getattr(extractor, "preview_calls", {}).get(path.parent, 0)
+        reader._check_budget()
+        return extractor.analysis_client.analyze(path, path.name, "image/png", {
+            "source": "declaration_recheck", "location": location,
+            "_before_attempt": reader._reserve_attempt,
+        })
 
     def _check_budget(self):
         if self.calls >= self.extractor.max_api_calls:
@@ -358,7 +467,7 @@ class EvidenceReader:
             yield _unit(request.key, request.location, "image", status="partial", warning=failure,
                     preview=request.preview)
 
-    def _pdf(self, path, *, slides=False, slide_numbers=None, read_page_images=False, sheet_sections=None):
+    def _pdf(self, path, *, slides=False, slide_numbers=None, sheet_sections=None):
         import pypdfium2 as pdfium
         from .pdf_render import PDFIUM_LOCK, open_pdf, render_page_image
 
@@ -379,13 +488,6 @@ class EvidenceReader:
                 yield _unit("slide-map", "슬라이드", "render", status="partial",
                             warning="렌더링된 쪽수와 원본 슬라이드 수가 달라 쪽 위치를 대조해야 합니다.")
                 slides = False
-            sample = _sample_pages(total) if self.persistent and total > 20 else None
-            name = "".join(self.source_name.split())
-            roster = ("교육", "입사", "채용", "이수", "수료", "출석", "점검일지", "명단")
-            if any(word in name for word in roster):
-                sample = None
-            hits = {}
-            skipped = 0
             for index in range(total):
                 number = slide_numbers[index] if slides and slide_numbers else index + 1
                 key = f"page-{number}"
@@ -401,40 +503,28 @@ class EvidenceReader:
                                 native = textpage.get_text_bounded().strip()
                         except pdfium.PdfiumError:
                             native = ""
-                        skip_image = False
-                        if sample is not None:
-                            normalized = "".join(native.lower().split())
-                            terms = [term for term in _KEY_TERMS if term in normalized]
-                            # Never skip scans, embedded pictures or repeated attendance records.
-                            if any(word in normalized for word in roster):
-                                sample = None
-                            elif (native and index not in sample and not any(hits.get(term, 0) < 2 for term in terms)
-                                  and not pdfium.raw.FPDFPage_GetAnnotCount(page.raw)
-                                  and all(obj.type == pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())):
-                                skipped += 1
-                                skip_image = True
-                            for term in terms:
-                                hits[term] = hits.get(term, 0) + 1
-                        visual = (not skip_image and read_page_images) or not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
-                        visual = visual or pdfium.raw.FPDFPage_GetAnnotCount(page.raw) > 0
-                        # Keep the preview. A searchable, single-purpose certificate
-                        # already has the two fields needed for grading.
-                        if (visual and read_page_images and total == 1 and not slides and
-                                sheet_sections is None and period(native) and
-                                guide_ids(native) == {"EHS-01"} and
-                                not pdfium.raw.FPDFPage_GetAnnotCount(page.raw)):
-                            visual = False
-                        image = None
-                        if visual or (self.persistent and not skip_image):
-                            image = render_page_image(page)
+                        visual = _needs_image(page, native, certificate_page=(
+                            total == 1 and not slides and sheet_sections is None))
+                        if (self.item_first and re.search("일반(?:건강)?검진", "".join(native.split()))
+                                and "암검진" in "".join(native.split()) and "수검완료" in native
+                                and not re.search(r"\||\t", native)):
+                            # A flattened table no longer identifies which of
+                            # the cancer/general columns a completion belongs to.
+                            visual = True
+                        # A native source can be shown by the text evidence viewer.
+                        image = render_page_image(page) if visual or (self.persistent and not self.item_first) else None
                     preview = ""
                     if image:
-                        raster = self.temp_dir / f"{key}.png"
-                        image.save(raster, format="PNG")
-                        image.close()
-                        if self.persistent:
-                            preview = f"{key}.png"
-                            _atomic_write(self.output / preview, raster.read_bytes())
+                        with closing(image):
+                            if self.persistent:
+                                preview = f"{key}.png"
+                                raster = self.output / preview
+                                with BytesIO() as buffer:
+                                    image.save(buffer, format="PNG")
+                                    _atomic_write(raster, buffer.getvalue())
+                            else:
+                                raster = self.temp_dir / f"{key}.png"
+                                image.save(raster, format="PNG")
                     reference = False
                     if sheet_sections is not None:
                         names = [sheet] if sheet else sheet_sections
@@ -445,18 +535,15 @@ class EvidenceReader:
                         unit["reference_only"] = reference
                         yield unit
                     if visual:
-                        for unit in self._image(self.output / preview if preview else raster, f"{key}-visual", location):
+                        for unit in self._image(raster, f"{key}-visual", location):
                             if isinstance(unit, ImageRequest):
                                 unit.reference_only = reference
                             yield unit
-                    if image:
+                    if image and not self.persistent:
                         raster.unlink(missing_ok=True)
                 except Exception as exc:
                     yield _unit(f"{key}-failure", location, "render", status="failed",
                                 warning=f"페이지 처리 실패 ({type(exc).__name__})")
-            if skipped:
-                yield _unit("page-selection", "문서 전체", "coverage",
-                            warning=f"핵심 문구·표본 판독 {total - skipped}/{total}쪽 · 나머지 쪽은 AI 판독 생략")
 
     def _office(self, path, ext):
         from .office_evidence import office_to_pdf, slide_order
@@ -464,6 +551,16 @@ class EvidenceReader:
         with zipfile.ZipFile(path) as archive:
             slide_paths = slide_order(archive) if ext == ".pptx" else []
             order = list(range(1, len(slide_paths) + 1))
+            if self.item_first:
+                parts = slide_paths if ext == ".pptx" else ["word/document.xml"]
+                # Pure text Office files need no desktop application. Preserve
+                # layout rendering for drawings, controls, tables and signatures.
+                if parts and all(self._plain_part(archive, part) for part in parts):
+                    for index, part in enumerate(parts, 1):
+                        key = f"slide-{index}" if slide_paths else "word"
+                        location = f"슬라이드 {index}" if slide_paths else "본문(쪽 미확정)"
+                        yield from self._office_part(archive, part, key, location, True)
+                    return
             try:
                 with _office_slots:
                     converted = office_to_pdf(path, self.temp_dir, self.config, ext)
@@ -472,14 +569,24 @@ class EvidenceReader:
                 yield _unit("office-layout", "문서 전체", "render", status="partial",
                             warning=f"페이지 변환 실패. 원본 텍스트·그림만 확인합니다. {exc}")
             if converted:
-                yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order,
-                                     read_page_images=self.persistent)
-            if ext == ".pptx":
+                yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order)
+            if ext == ".pptx" and not (self.item_first and converted):
                 for index, part in enumerate(slide_paths, 1):
                     yield from self._office_part(archive, part, f"slide-{index}", f"슬라이드 {index}",
                                                  include_text=not converted)
             elif not converted:
                 yield from self._office_part(archive, "word/document.xml", "word", "본문(쪽 미확정)", True)
+
+    @staticmethod
+    def _plain_part(archive, part):
+        from xml.etree import ElementTree
+        root = ElementTree.fromstring(archive.read(part))
+        tags = {el.tag.rsplit("}", 1)[-1] for el in root.iter()}
+        if tags.intersection({"blip", "sdt", "tbl", "pict", "drawing", "sym", "graphicFrame",
+                              "headerReference", "footerReference", "object", "oleObj", "fldSimple"}):
+            return False
+        text = "".join(el.text or "" for el in root.iter() if el.tag.endswith("}t"))
+        return bool(text.strip()) and not _VISUAL_FIELDS.search("".join(text.split()))
 
     def _office_part(self, archive, part, key, location, include_text):
         from .office_evidence import part_evidence
@@ -523,7 +630,7 @@ class EvidenceReader:
                     yield _unit("xl-print", "통합문서", "render", status="partial",
                                 warning=f"시트 전체 이미지 생성 실패. {second} / {first} · 직접 추출한 셀과 그림은 유지합니다.")
                     return
-        yield from self._pdf(converted, read_page_images=True, sheet_sections=sections)
+        yield from self._pdf(converted, sheet_sections=sections)
 
     def _excel(self, path, sections):
         from openpyxl import load_workbook

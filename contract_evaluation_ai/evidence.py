@@ -9,11 +9,14 @@ from decimal import Decimal
 from datetime import date
 
 from .risk_score import apply_risk_score
-from .key_fields import focus
+from .key_fields import focus, prompt_section
 from .certificates import EXAMPLE, SYSTEM, certificate_result, supports_expiry
 from .aggregation import IncompleteReduction, decide, overflow, resolve, size
 from .cross_checks import TRAINING, EVENT_PROMPT, training_events, training_report, inspection_reason
 from .run_store import RunOwnershipLost
+from . import criteria
+from . import general_exam
+from .quick_checks import short_result, certificate_page
 
 
 ROLES = {
@@ -194,6 +197,16 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
                     satisfied_requirements=[], missing_requirements=[], confidence=None)
     key = item["item_id"]
     extra = settings.get("_supplement")
+    planned = (settings.get("_item_first") and client.mode == "internal"
+               and settings.get("execution_mode") == "internal" and not item.get("evidence_only"))
+    as_of = (metadata or {}).get("assessment_date")
+    if planned and key == "EHS-18":
+        rows = list(records)
+        result = general_exam.evaluate(item, rows, as_of, incomplete=incomplete, primary_only=bool(extra))
+        if extra and result["score"] != 1:
+            rows.extend(extra())
+            result = general_exam.evaluate(item, rows, as_of, incomplete=incomplete or settings.get("_late_incomplete"))
+        return result
     certificate = (key == "EHS-01" and "expiry_text" in item["manual_text"] and
                    client.mode == "internal" and not item.get("evidence_only") and
                    settings.get("execution_mode") != "mixed")
@@ -209,27 +222,58 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
             rows.extend(r for r in (group() if callable(group) else group)
                         if not (r.get("reference_only") or EXAMPLE.search(r["text"])
                                 or EXAMPLE.search(r["file_name"]) or "(참조)" in r["location"]))
-            direct = certificate_result(item, rows, metadata["assessment_date"], incomplete)
+            incomplete |= settings.get("_late_incomplete", False)
+            candidates = [r for r in rows if certificate_page(r["text"], r["file_name"])] if planned else rows
+            direct = certificate_result(item, candidates, metadata["assessment_date"],
+                                        incomplete or len(candidates) != len(rows))
             if direct and direct["score"] == 5:
                 return direct
         if direct:
             return direct
         extra = None
-        records = rows
+        records = candidates
 
+    if planned and key in {"EHS-03", "EHS-11", "EHS-19", "EHS-23"}:
+        records = list(records)
+        def fast(rows):
+            if key == "EHS-03":
+                return criteria.plan_result(item, rows)
+            if key == "EHS-23":
+                return criteria.accident_result(item, rows, as_of)
+            return short_result(item, rows, as_of)
+        answer = fast(records)
+        if answer and (answer["score"] == item["max_score"] or (not extra and not incomplete)):
+            return answer
+        if extra and (not records or key == "EHS-23"):
+            records.extend(extra())
+            extra = None
+            incomplete |= settings.get("_late_incomplete", False)
+            answer = fast(records)
+            if answer and (not incomplete or answer["score"] == item["max_score"]):
+                return answer
+
+    if item.get("risk_rows") and settings.get("_item_first") and extra:
+        from itertools import chain
+        records = chain(records, extra())
+        extra = None
     facts, issues, scanned = [], [], set()
     for phase, source in enumerate((records, extra)):
         if phase and not source:
             break
         before = len(facts), len(issues), len(scanned)
-        _extract(item, source() if phase else source, client, settings, byte_limit, metadata,
-                 facts, issues, scanned)
-        if phase and before == (len(facts), len(issues), len(scanned)):
+        early = _extract(item, source() if phase else source, client, settings, byte_limit, metadata,
+                         facts, issues, scanned)
+        if early:
+            return early
+        if phase and before == (len(facts), len(issues), len(scanned)) and not settings.get("_late_incomplete"):
             break
         if not phase and extra and not facts:
             # Do not issue a premature zero or run R1–R10 without primary evidence.
-            _extract(item, extra(), client, settings, byte_limit, metadata, facts, issues, scanned)
+            early = _extract(item, extra(), client, settings, byte_limit, metadata, facts, issues, scanned)
+            if early:
+                return early
             extra = None
+        incomplete |= settings.get("_late_incomplete", False)
         result = _judge(item, list(facts), list(issues), scanned, client, settings,
                         byte_limit, incomplete, metadata)
         if certificate and not issues and not incomplete and not facts and 0 in item["allowed_scores"]:
@@ -249,13 +293,20 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
     marker = "## 근거 단위 대조"
     instruction = settings["classification_prompt"].rpartition(marker)[2]
     instruction += "\n" + item["manual_text"]
-    instruction += focus(item["item_id"])
+    instruction += focus(item["item_id"], settings.get("classification_prompt", ""))
+    planned = (settings.get("_item_first") and client.mode == "internal"
+               and settings.get("execution_mode") == "internal" and not item.get("evidence_only"))
+    if planned:
+        instruction += criteria.instruction(item["item_id"], prompt_section(settings["classification_prompt"], "met"))
     instruction += ("\n이 항목의 핵심 문구·값만 짧게 원문 인용한다. 반복되는 같은 사실은 대표 근거만 남긴다. "
                     "판정과 무관한 직인 글자나 연번이 흐린 것은 결격 사유가 아니다. "
                     "context는 같은 파일 표제 참고용이다. 인용은 해당 source의 text에서만 한다. 상충 기록도 보존한다.")
     training = item["item_id"] in TRAINING
-    if training:
+    if training and not (planned and item["item_id"] == "EHS-13"):
         instruction += EVENT_PROMPT
+    elif training:
+        sample = prompt_section(settings["classification_prompt"], "training_sample")
+        instruction += "\n" + sample + " " + EVENT_PROMPT.partition("모든 대상자")[0]
     if item["item_id"] == "EHS-11":
         instruction += " 순회·순시·현장확인·점검표와 관리감독자 점검일지를 재탐색한다. 빈 양식은 reference다."
     if item["item_id"] == "EHS-10":
@@ -276,7 +327,6 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
     for batch in _pack(records, budget):
         scanned.update(row["file_id"] for row in batch)
         pending = [batch]
-        splits_left = 6
         while pending:
             part = pending.pop()
             try:
@@ -297,22 +347,26 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                         if note not in issues:
                             issues.append(note)
                         continue
+                    if planned and item["item_id"] in criteria.CHECKS:
+                        fact["met"] = criteria.tags(item["item_id"], candidate)
                     key = tuple(fact.values())
                     if key not in seen:
                         seen.add(key)
                         facts.append(fact)
+                if planned and not issues and item["item_id"] in {"EHS-02", "EHS-03", "EHS-05", "EHS-21"}:
+                    early = criteria.proven_result(item, facts)
+                    if early:
+                        return early
             except RunOwnershipLost:
                 raise
             except Exception as exc:
                 code = getattr(exc, "status_code", None)
                 if code in (401, 403):
                     raise RuntimeError("사내 평가 API 인증 설정을 확인하세요.") from exc
-                # Transport retries have already run. Isolate a bad source without
-                # recursively retrying every page during a service outage.
+                # Only a length error can justify new requests with smaller inputs.
+                # Transport and response retries are exhausted inside the client.
                 shrink = overflow(exc)
-                if len(part) > 1 and (shrink or (splits_left and code not in (400, 429))):
-                    if not shrink:
-                        splits_left -= 1
+                if shrink and len(part) > 1:
                     mid = _split_at(part)
                     pending.extend([part[mid:], part[:mid]])
                 elif shrink and len(part[0]["text"]) > 64:
@@ -345,6 +399,10 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
                 satisfied_requirements=[], missing_requirements=pending_notes + issues, confidence=None)
     if item.get("evidence_only") or client.mode == "mock" or settings.get("execution_mode") == "mixed":
         return result
+    if settings.get("_item_first") and not limited:
+        early = criteria.proven_result(item, facts)
+        if early:
+            return early
     if not candidate_count and not (item.get("risk_rows") and settings.get("_r10_scope")):
         if issues:
             result["reason"] = "판독 가능한 근거 부족 · " + issues[0]
@@ -353,6 +411,10 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
                 and 0 in item["allowed_scores"]):
             result.update(status="scored", score=0, missing_requirements=[],
                           reason=f"첨부 {settings['_full_search_files']}개 분류 및 점검 자료 재탐색 · 최근 6개월 관리감독자 현장점검일지 미확인")
+        if (item["item_id"] == "EHS-23" and not limited and settings.get("_inventory_complete")
+                and not scanned and -10 in item.get("allowed_scores", ())):
+            result.update(status="scored", score=-10, missing_requirements=[],
+                          reason="공단 산업재해율 확인서 미제출")
         return result
     if item.get("risk_rows"):
         decision = apply_risk_score(result, item, client, byte_limit, settings.get("risk_scoring_prompt"),
@@ -372,7 +434,7 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
         sources.append(dict(file_id=str(i), file_name=fact["file_name"], location=fact["location"],
                             role=fact["role"], evidence_summary=fact["evidence_summary"]))
     prompt = settings["scoring_prompt"]
-    prompt += focus(item["item_id"])
+    prompt += focus(item["item_id"], settings.get("classification_prompt", ""))
     prompt += "\n인용한 핵심 문구와 값으로 판단한다. 채점과 무관한 흐린 글자는 무시한다."
     prompt += (" g로 시작하는 ID는 여러 원문을 통합한 근거다. 인용은 제공된 ID 그대로 쓴다. "
                "모든 묶음의 요건·반례를 합쳐 한 번만 판정한다. 묶음별 누락은 전체 미제출을 뜻하지 않는다.")
@@ -395,7 +457,7 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
     try:
         verdict, packets = decide(
             client, sources, budget=remaining, limit=byte_limit,
-            focus=item["item_name"] + focus(item["item_id"]) + "\n" + item["manual_text"],
+            focus=item["item_name"] + focus(item["item_id"], settings.get("classification_prompt", "")) + "\n" + item["manual_text"],
             final=lambda rows, reduced: client.score_item(item, metadata or {}, rows, prompt))
         cited = verdict.get("evidence") if isinstance(verdict, dict) else None
         if (not isinstance(cited, list) or verdict.get("item_id") != item["item_id"]

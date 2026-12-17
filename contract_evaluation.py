@@ -35,13 +35,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 
 STATUS_LABELS = {
     "draft": "작성 중",
-    "registered": "채점 전",
+    "registered": "평가 전",
     "queued": "처리 대기",
     "extracting": "텍스트 추출 중",
     "classifying": "항목 분류 중",
-    "scoring": "AI 채점 중",
+    "scoring": "AI 평가 중",
     "review_required": "확인 필요",
-    "completed": "채점 완료",
+    "completed": "평가 완료",
     "failed": "처리 실패",
 }
 
@@ -342,6 +342,8 @@ def _attachment_status(job, document, included: bool, same_company: bool) -> str
         return "평가 대기" if job["status"] == "queued" else "평가 진행 중"
     if job["status"] == "failed":
         return "평가 중단"
+    if not document and job["status"] in ("completed", "review_required"):
+        return "판독 생략"
     return "평가 완료" if document and document["extraction_status"] == "completed" else "확인 필요"
 
 
@@ -623,14 +625,14 @@ def delete_contract_evaluations():
             if (getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)) != "55P03":
                 raise
             conn.rollback()
-            return jsonify(success=False, message="채점 상태를 저장 중입니다. 잠시 후 다시 삭제해 주세요."), 409
+            return jsonify(success=False, message="평가 상태를 저장 중입니다. 잠시 후 다시 삭제해 주세요."), 409
         if active:
             if request.args.get("stop_grading") != "1":
-                return jsonify(success=False, message="채점 중지와 삭제를 확인하려면 목록을 새로고침해 주세요."), 409
+                return jsonify(success=False, message="평가 중지와 삭제를 확인하려면 목록을 새로고침해 주세요."), 409
             job_ids = [job["id"] for job in active]
             conn.execute("""UPDATE contract_evaluation_jobs
                             SET status='cancelled', stage='cancelled', worker_id=NULL,
-                                progress_message='게시글 삭제로 채점을 중지했습니다.',
+                                progress_message='게시글 삭제로 평가를 중지했습니다.',
                                 updated_at=CURRENT_TIMESTAMP, finished_at=CURRENT_TIMESTAMP
                             WHERE id IN (SELECT jsonb_array_elements_text(%s::jsonb)::bigint)""", (job_ids,))
             conn.execute("""UPDATE contract_evaluation_item_results SET status='cancelled'
@@ -689,7 +691,7 @@ def contract_evaluation_ai_job_create(evaluation_id: str):
     if not isinstance(payload, dict):
         return jsonify(success=False, message="잘못된 평가 요청입니다."), 400
     if "item_ids" in payload and payload["item_ids"] is None:
-        return jsonify(success=False, message="채점할 항목을 선택해 주세요."), 400
+        return jsonify(success=False, message="평가할 항목을 선택해 주세요."), 400
     try:
         request_key = str(UUID(str(payload["request_key"]))) if payload.get("request_key") else None
         expected_revision = int(payload["expected_revision"]) if "expected_revision" in payload else None
@@ -710,16 +712,16 @@ def contract_evaluation_ai_job_create(evaluation_id: str):
         logging.exception("계약평가 AI 작업 등록 실패: %s", evaluation_id)
         return jsonify({
             "success": False,
-            "message": "AI 채점 작업 등록 중 오류가 발생했습니다.",
+            "message": "AI 평가 작업 등록 중 오류가 발생했습니다.",
         }), 500
 
     return jsonify({
         "success": True,
         "created": created,
         "message": (
-            "AI 채점 작업을 등록했습니다."
+            "AI 평가 작업을 등록했습니다."
             if created
-            else "이미 처리 중인 AI 채점 작업이 있습니다."
+            else "이미 처리 중인 AI 평가 작업이 있습니다."
         ),
         "job": {key: _json_safe(job.get(key)) for key in ("id", "attempt", "status", "stage", "execution_mode")},
     }), 202 if created else 200
@@ -1101,7 +1103,7 @@ def contract_evaluation_create(evaluation_id: str | None = None):
             except ValueError as exc:
                 _cleanup_saved_files(paths, None)
                 status = 409 if isinstance(exc, JobRevisionConflict) else 503
-                return jsonify(success=False, message=f"채점을 접수할 수 없습니다. {exc}"), status
+                return jsonify(success=False, message=f"평가를 접수할 수 없습니다. {exc}"), status
             job_id = job["id"]
         committing = True
         conn.commit()
@@ -1119,7 +1121,7 @@ def contract_evaluation_create(evaluation_id: str | None = None):
 
 def _saved_response(evaluation_id: str, status_code: int, job_id: int | None = None):
     return jsonify(success=True, evaluation_id=evaluation_id, job_id=job_id,
-                   message="등록하고 AI 채점을 접수했습니다." if job_id else "저장되었습니다.",
+                   message="등록하고 AI 평가를 접수했습니다." if job_id else "저장되었습니다.",
                    redirect_url=url_for("contract_evaluation.contract_evaluation_detail_page",
                                         evaluation_id=evaluation_id)), status_code
 
@@ -1163,7 +1165,7 @@ def contract_evaluation_export():
         "등록자",
         "수정일",
         "첨부파일 수",
-        "AI 채점상태",
+        "AI 평가 상태",
     ]
     worksheet.append(headers)
 

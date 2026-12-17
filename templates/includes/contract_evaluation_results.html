@@ -27,19 +27,33 @@
     [25,[["환경안전 포상",1],["환경안전 포상",1]],"* (최근 1년간/최대10점)",true,"가점"]
 ] %}
 {% set active = job and job.status in ['queued', 'running'] %}
-<section class="section" id="grading-panel" data-active="{{ '1' if active else '0' }}">
+<section class="section" id="grading-panel" data-active="{{ '1' if active else '0' }}" data-has-job="{{ '1' if job else '0' }}">
+    {% if can_edit and job %}
+    {# Keep the picker in sync with polling without sending the private manual or copying evidence. #}
+    <div hidden>
+        {% for item in item_results %}
+        {% set origin = (job.retained or {}).get(item.item_id) %}
+        {% set previous = origin.revision if origin else job.input_revision %}
+        {% set note = item.missing_requirements[0] if item.status == 'review_required' and item.missing_requirements else item.reason %}
+        <span data-pick-id="{{ item.item_id }}" data-status="{{ item.status }}"
+              data-score="{{ item.score if item.score is defined and item.score is not none else '' }}"
+              data-stale="{{ '1' if previous and previous != evaluation.revision else '0' }}"
+              data-note="{{ (note or '')|string|truncate(160, true) }}"></span>
+        {% endfor %}
+    </div>
+    {% endif %}
     <div class="section-header">
-        <div class="grading-heading"><h3 class="section-title">AI 채점 결과</h3>
-        {% if can_edit %}<button type="button" id="regrade-button" class="btn btn-sm btn-outline-primary" {% if active %}disabled{% endif %}>{{ '재채점' if job else '채점' }}</button>{% endif %}</div>
+        <div class="grading-heading"><h3 class="section-title">AI 평가 결과</h3>
+        {% if can_edit %}<button type="button" id="regrade-button" class="btn btn-sm btn-outline-primary" {% if active %}disabled{% endif %}>{{ '재평가' if job else '평가' }}</button>{% endif %}</div>
         <span>{{ job.status_label if job else '미평가' }}{% if job and job.execution_mode in ['mock','mixed'] %} · 모의 실행{% endif %}</span>
     </div>
     {% if job and job.input_revision and job.input_revision != evaluation.revision %}
-    <p class="grading-note">업체 또는 첨부가 변경되었습니다. 현재 자료로 재채점하면 결과가 갱신됩니다.</p>
+    <p class="grading-note">업체 또는 첨부가 변경되었습니다. 현재 자료로 재평가하면 결과가 갱신됩니다.</p>
     {% endif %}
     {% if active %}
     <div class="section-content" role="status">
         {{ job.progress_message or '평가 진행 중' }}{% if job.progress_total %} ({{ job.progress_current }}/{{ job.progress_total }}){% endif %}
-        · 창을 닫아도 채점은 계속됩니다.
+        · 창을 닫아도 평가는 계속됩니다.
     </div>
     {% elif job and job.error_message %}<p class="grading-note">{{ job.error_message }}</p>{% endif %}
     {% macro score(item) -%}
@@ -50,7 +64,7 @@
         {% if item %}
             {% set origin = (job.retained or {}).get(item.item_id) %}
             {% set source_job = origin.job_id if origin else job.id %}
-            {% set state = {'grading': ('재평가 중' if job.attempt > 1 else '평가 중'), 'grading_failed': '채점 실패', 'review_required': '검토 필요', 'not_applicable': '해당 없음'}.get(item.status) %}
+            {% set state = {'grading': ('재평가 중' if job.attempt > 1 else '평가 중'), 'grading_failed': '평가 실패', 'review_required': '검토 필요', 'not_applicable': '해당 없음', 'not_evaluated': '미평가'}.get(item.status) %}
             {% if state %}<strong class="item-status{{ ' in-progress' if item.status == 'grading' else '' }}">{{ state }}</strong>{% endif %}
             {% if origin and origin.revision != evaluation.revision %}<small>이전 자료 기준</small>{% endif %}
             {% if item.reason %}<div>{{ item.reason }}</div>{% endif %}
@@ -95,7 +109,7 @@
             </tbody>
         </table>
     </div>
-    {% if results %}<details class="grading-note" data-detail-key="extra"><summary>체크시트 외 채점 결과</summary>
+    {% if results %}<details class="grading-note" data-detail-key="extra"><summary>체크시트 외 평가 결과</summary>
         {% for item in results.values() %}<div><strong>{{ item.item_name }}</strong> {{ score(item) }} {{ reason(item) }}</div>{% endfor %}
     </details>{% endif %}
 </section>

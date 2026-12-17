@@ -16,15 +16,18 @@ from PIL import Image
 from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor, MockDocumentAnalysisClient
 
 
-def make_pdf(path, pages):
+def make_pdf(path, pages, *, drawings=None, annotations=()):
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>"]
     page_refs = " ".join(f"{4 + n * 2} 0 R" for n in range(len(pages)))
     objects.append(f"<< /Type /Pages /Kids [{page_refs}] /Count {len(pages)} >>".encode())
     objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     for n, text in enumerate(pages):
-        objects.append((f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] "
+        annots = "/Annots [<< /Type /Annot /Subtype /Text /Rect [10 10 35 35] >>]" if n in annotations else ""
+        objects.append((f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] {annots} "
                         f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + n*2} 0 R >>").encode())
         command = f"BT /F1 16 Tf 20 100 Td ({text}) Tj ET".encode()
+        if drawings:
+            command += b"\n" + drawings[n]
         objects.append(f"<< /Length {len(command)} >>\nstream\n".encode() + command + b"\nendstream")
     pdf = bytearray(b"%PDF-1.4\n")
     offsets = [0]
@@ -74,7 +77,8 @@ def test_last_page_after_199_pages(tmp_path, reader):
     assert len(reader.analysis_client.calls) == 0
 
 
-def test_long_pdf_scans_text_for_key_pages_before_image_calls(tmp_path, reader):
+def test_long_pdf_keeps_every_page_and_preview_without_sampling(tmp_path, reader):
+    from pathlib import Path
     from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
 
     source = tmp_path / "long.pdf"
@@ -83,13 +87,14 @@ def test_long_pdf_scans_text_for_key_pages_before_image_calls(tmp_path, reader):
     make_pdf(source, pages)
     attachment = dict(id=1, file_path=str(source), file_name=source.name)
     doc = prepare_document(reader, attachment, "test", {}, lambda n: None)
-    assert doc["sampled"] and "13/100" in doc["warnings"][0]
-    assert len(reader.analysis_client.calls) == 13
-    assert {"1쪽", "73쪽", "100쪽"}.issubset(reader.analysis_client.calls)
+    assert not doc["sampled"] and not doc["warnings"]
+    assert not reader.analysis_client.calls
+    previews = Path(doc["extracted_text_path"]).parent / "previews"
+    assert all((previews / row["preview"]).is_file() for row in evidence_records([doc]))
     assert len([r for r in evidence_records([doc]) if r["kind"] == "text"]) == 100
     assert any(r["location"] == "73쪽" and "ISO 45001" in r["text"] for r in evidence_records([doc]))
     reused = prepare_document(reader, attachment, "test", {}, lambda n: None)
-    assert reused["reused"] and reused["sampled"]
+    assert reused["reused"] and not reused["sampled"]
 
 
 def test_searchable_certificate_keeps_preview_without_an_image_call(tmp_path, reader):
@@ -103,6 +108,93 @@ def test_searchable_certificate_keeps_preview_without_an_image_call(tmp_path, re
     assert record["text"] == "ISO 45001 valid until 2030-01-01"
     assert not reader.analysis_client.calls
     assert (Path(doc["extracted_text_path"]).parent / "previews" / record["preview"]).is_file()
+
+
+INLINE_SCAN = b"q 200 0 0 150 20 180 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \x10\x30\x80 EI Q"
+
+
+def test_mixed_native_tables_marks_and_scans_use_only_visual_pages(tmp_path, reader):
+    from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
+    path = tmp_path / "신규채용자 교육일지.pdf"
+    labels = ["roster", "checkup", "grid", "border", "small square", "tick", "pen",
+              "scanned appendix", "", "comment", "signature", "???", "42"]
+    make_pdf(path, labels, drawings=[
+        b"", b"5 90 m 390 90 l S", b"10 10 200 40 re S", b"10 30 140 1 re f",
+        b"10 10 14 14 re S", b"15 16 m 18 14 l 21 20 l S", b"20 30 m 40 60 80 40 10 30 c S",
+        INLINE_SCAN, INLINE_SCAN, b"", b"", b"", b"",
+    ], annotations=[9])
+    attachment = dict(id=12, file_path=str(path), file_name=path.name)
+    doc = prepare_document(reader, attachment, "test", {}, lambda n: None)
+    rows = list(evidence_records([doc]))
+    assert not doc["warnings"] and not doc["sampled"]
+    assert [r["text"] for r in rows if r["kind"] == "text"] == [s for s in labels if s]
+    assert {r["location"] for r in rows if r["kind"] == "image"} == {f"{i}쪽" for i in range(5, 14)}
+    assert len(reader.analysis_client.calls) == 9
+    assert prepare_document(reader, attachment, "test", {}, lambda n: None)["reused"]
+    assert len(reader.analysis_client.calls) == 9
+
+
+@pytest.mark.parametrize("text", [
+    "경영책임자 결재", "담당자 서 명", "날인 또는 직인", "시험지 채점", "대상 여부 확인서",
+    "현장 사진", "안전보건조직도", "☑ 해당", "표시 □", "출석명단 \ufffd", "본문 (cid:98)",
+])
+def test_sensitive_or_broken_text_preserves_image_route(text):
+    from contract_evaluation_ai.evidence_extraction import _needs_image
+    assert _needs_image(None, text)
+
+
+def test_only_unread_image_is_retried_without_resending_text(tmp_path, reader):
+    from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
+    path = tmp_path / "mixed.pdf"
+    make_pdf(path, ["plan", "roster", "evidence"], drawings=[b"", b"", INLINE_SCAN])
+    reader.analysis_client.fail_once = True
+    attachment = dict(id=1, file_path=str(path), file_name=path.name)
+    first = prepare_document(reader, attachment, "test", {}, lambda n: None)
+    assert first["counts"] == {"ok": 3, "partial": 1}
+    assert [r["text"] for r in evidence_records([first])] == ["plan", "roster", "evidence"]
+    second = prepare_document(reader, attachment, "test", {}, lambda n: None)
+    assert second["counts"] == {"ok": 4} and reader.analysis_client.calls == ["3쪽", "3쪽"]
+
+
+def test_old_sampled_manifest_rebuild_reuses_visual_cache(tmp_path, reader):
+    import json
+    from pathlib import Path
+    from contract_evaluation_ai.assessment_documents import prepare_document
+    path = tmp_path / "old.pdf"
+    make_pdf(path, ["policy text", "photo"], drawings=[b"", INLINE_SCAN])
+    attachment = dict(id=20, file_path=str(path), file_name=path.name)
+    doc = prepare_document(reader, attachment, "test", {}, lambda n: None)
+    marker = Path(doc["extracted_text_path"]).parent / "complete.json"
+    old = json.loads(marker.read_text(encoding="utf-8"))
+    old.update(sampled=True, warnings=["sampled"])
+    marker.write_text(json.dumps(old), encoding="utf-8")
+    rebuilt = prepare_document(reader, attachment, "test", {}, lambda n: None)
+    assert not rebuilt["sampled"] and not rebuilt["reused"] and not rebuilt["warnings"]
+    assert prepare_document(reader, attachment, "test", {}, lambda n: None)["reused"]
+    assert reader.analysis_client.calls == ["2쪽"]
+
+
+@pytest.mark.parametrize("ext,location", [("pptx", "슬라이드 2"), ("docx", "2쪽")])
+def test_office_export_still_checks_scanned_slide_or_page(tmp_path, reader, monkeypatch, ext, location):
+    from contract_evaluation_ai import office_evidence
+    path = tmp_path / ("input." + ext)
+    if ext == "pptx":
+        deck = pytest.importorskip("pptx").Presentation()
+        for i in range(2):
+            deck.slides.add_slide(deck.slide_layouts[6])
+        deck.save(path)
+    else:
+        pytest.importorskip("docx").Document().save(path)
+
+    def export(*args):
+        pdf = tmp_path / "converted.pdf"
+        make_pdf(pdf, ["native plan", "scan"], drawings=[b"", INLINE_SCAN])
+        return pdf
+
+    monkeypatch.setattr(office_evidence, "office_to_pdf", export)
+    units = list(reader.iter_units(path, path.name, artifact_dir=tmp_path / "out"))
+    assert [u["text"] for u in units if u["kind"] == "text"] == ["native plan", "scan"]
+    assert reader.analysis_client.calls == [location]
 
 
 def test_saved_pdf_stream_recovers_path_open_failure(tmp_path, reader, monkeypatch):
@@ -124,7 +216,7 @@ def test_saved_pdf_stream_recovers_path_open_failure(tmp_path, reader, monkeypat
     monkeypatch.setattr(pypdfium2, "PdfDocument", reject_native_path)
     doc = prepare_document(reader, dict(id=12, file_path=str(source), file_name=source.name),
                            "CE-test", {}, lambda n: None)
-    assert doc["counts"] == {"ok": 2} and reader.analysis_client.calls == ["1쪽"]
+    assert doc["counts"] == {"ok": 1} and not reader.analysis_client.calls
     assert len(streams) == 2 and all(stream.closed for stream in streams)
 
 
@@ -156,8 +248,8 @@ def test_vm_pdf_cli_and_worker_render_same_pages(tmp_path, reader):
     doc = prepare_document(reader, attachment, "CE-test", {}, lambda n: None)
     previews = Path(doc["extracted_text_path"]).parent / "previews"
     assert previews.is_relative_to(output)
-    assert sorted(reader.analysis_client.calls) == ["1쪽", "2쪽"]
-    assert doc["counts"] == {"ok": 4}
+    assert not reader.analysis_client.calls
+    assert doc["counts"] == {"ok": 2}
     probe = tmp_path / "probe"
     subprocess.run([sys.executable, pdf_render.__file__, str(source), "--output", str(probe)], check=True)
     run, = probe.iterdir()
@@ -219,7 +311,7 @@ def test_worker_recognizes_cells_only_workbook_named_pdf(tmp_path, reader, monke
 @pytest.mark.parametrize("prefix", [b"PK\x03\x04", b"unknown storage representation"])
 def test_excel_application_gets_original_path_when_zip_reader_cannot_open(tmp_path, reader, monkeypatch, prefix):
     from contract_evaluation_ai import windows_render
-    from contract_evaluation_ai.assessment_documents import prepare_document
+    from contract_evaluation_ai.assessment_documents import prepare_document, evidence_records
 
     source = tmp_path / "upload.xlsx"
     source.write_bytes(prefix)
@@ -230,8 +322,10 @@ def test_excel_application_gets_original_path_when_zip_reader_cannot_open(tmp_pa
         return pdf
     monkeypatch.setattr(windows_render, "excel_to_pdf", export)
     doc = prepare_document(reader, dict(id=2, file_name=source.name, file_path=str(source)), "test", {}, lambda n: None)
-    assert doc["counts"] == {"ok": 4}
-    assert sorted(reader.analysis_client.calls) == ["통합문서 · 인쇄 1쪽", "통합문서 · 인쇄 2쪽"]
+    assert doc["counts"] == {"ok": 2}
+    assert not reader.analysis_client.calls
+    assert [r["location"] for r in evidence_records([doc])] == [
+        "통합문서 · 인쇄 1쪽", "통합문서 · 인쇄 2쪽"]
 
 
 @pytest.mark.skipif(os.getenv("EHS_TEST_MS_EXCEL") != "1", reason="requires installed Microsoft Excel")
@@ -250,10 +344,10 @@ def test_excel_application_exports_original_workbook_after_zip_error(tmp_path, r
     doc = assessment_documents.prepare_document(
         reader, dict(id=10, file_name=path.name, file_path=str(path)), "test", {}, lambda n: None)
     records = list(assessment_documents.evidence_records([doc]))
-    assert len(reader.analysis_client.calls) == 2
+    assert not reader.analysis_client.calls
     assert any("Page from Excel" in row["text"] for row in records)
     assert any("Second printed sheet" in row["text"] for row in records)
-    assert len([row for row in records if row["kind"] == "image" and row["preview"]]) == 2
+    assert len([row for row in records if row["kind"] == "text" and row["preview"]]) == 2
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PDF runtime")

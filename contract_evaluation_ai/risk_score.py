@@ -72,10 +72,12 @@ def _assign_unmarked(facts, rows, client, limit):
 def _judge(row, facts, client, guidance, prompt, limited, limit, cache, r10_scope):
     key, weight, name, rule = row
     if key == "R10" and r10_scope:
+        if callable(r10_scope):
+            r10_scope = r10_scope()
         state, description, evidence = r10_scope
         if state == "not_applicable" and evidence:
             return "na", description, evidence
-        if state == "review_required" and evidence:
+        if state == "review_required":
             return None, description, []
         if state == "applicable":
             rule += "\n" + description + ". 하도사 대상이므로 수령·검토·승인 실적을 확인한다."
@@ -170,7 +172,7 @@ def apply_risk_score(result, item, client, limit, prompt=None, *, limited=False,
     rows = item["risk_rows"]
     _assign_unmarked(facts, rows, client, limit)
     decisions = {}
-    with ThreadPoolExecutor(max_workers=min(2, workers)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(rows), workers))) as pool:
         jobs = {pool.submit(copy_context().run, _judge, row, facts, client, guidance,
                             prompt, limited, limit, cache, r10_scope): row[0] for row in rows}
         for job in as_completed(jobs):
@@ -180,6 +182,8 @@ def apply_risk_score(result, item, client, limit, prompt=None, *, limited=False,
                 progress(key, len(decisions), len(rows))
     # Display the declaration as a linked source without treating it as R1–R9 performance.
     if r10_scope:
+        if callable(r10_scope):
+            r10_scope = r10_scope()
         for evidence in r10_scope[2]:
             result["evidence"].append(dict(evidence, condition="R10 · 법적 대상 여부 확인서"))
     for key, weight, name, rule in rows:

@@ -64,7 +64,7 @@
         try {
             const response = await fetch(config.panelUrl, {cache: 'no-store'});
             if ([401, 403, 404].includes(response.status) || response.redirected) {
-                announce('채점 결과 조회 권한과 로그인 상태를 확인해 주세요.');
+                announce('평가 결과 조회 권한과 로그인 상태를 확인해 주세요.');
                 return;
             }
             if (!response.ok) throw new Error();
@@ -89,26 +89,132 @@
     if (panel().dataset.active === '1') timer = setTimeout(refresh, 1500);
     if (!dialog) return;
 
-    const choices = dialog.querySelector('fieldset');
-    const confirm = document.getElementById('grading-confirm');
-    const error = document.getElementById('grading-error');
-    const selected = () => Array.from(choices.querySelectorAll('input:checked'), input => input.value);
+    const control = id => document.getElementById('grading-' + id);
+    const confirm = control('confirm');
+    const error = control('error');
+    const filter = control('state');
+    const term = control('term');
+    const master = control('master');
+    const tabs = dialog.querySelectorAll('[data-mode]');
+    const list = dialog.querySelector('.pick-list');
+    const states = {
+        not_evaluated: '미평가', review_required: '검토 필요', grading_failed: '평가 실패',
+        scored: '평가 완료', not_applicable: '해당 없음'
+    };
+    const normalize = text => text.toLowerCase().replace(/\s+/g, '');
+    const items = Array.from(list.querySelectorAll('label.pick-row'), row => ({
+        row, input: row.querySelector('input'),
+        number: row.querySelector('.pick-no').textContent,
+        name: normalize(row.querySelector('.pick-name span').textContent)
+    }));
+    const needed = item => item.stale || !['scored', 'not_applicable'].includes(item.state);
+    const selected = () => items.filter(item => item.input.checked);
+    let mode, action;
+
+    function readResults() {
+        const previous = new Map(Array.from(panel().querySelectorAll('[data-pick-id]'),
+            el => [el.dataset.pickId, el.dataset]));
+        const repeat = panel().dataset.hasJob === '1';
+        action = repeat ? '재평가' : '평가';
+        control('dialog-title').querySelector('span').textContent = action + ' 항목 선택';
+        control('hint').textContent = repeat
+            ? '선택한 항목만 다시 평가합니다. 나머지 항목은 기존 결과를 유지합니다.'
+            : '저장된 업체와 첨부파일을 기준으로 선택한 항목만 평가합니다.';
+        for (const item of items) {
+            const result = previous.get(item.input.value);
+            item.input.checked = false;
+            item.state = Object.hasOwn(states, result?.status) ? result.status : 'not_evaluated';
+            item.stale = result?.stale === '1' && item.state !== 'not_evaluated';
+            item.row.dataset.state = item.state;
+            item.row.querySelector('.pick-tag').textContent = states[item.state];
+            const points = result?.score;
+            item.row.querySelector('.pick-points').textContent = item.state === 'not_applicable' ? 'NA'
+                : points && Number.isFinite(Number(points)) ? Number(Number(points).toFixed(6)) + '점' : '—';
+            const note = item.row.querySelector('small');
+            note.textContent = [item.stale ? '이전 자료 기준' : '', item.state === 'scored' ? '' : result?.note]
+                .filter(Boolean).join(' · ');
+            note.title = note.textContent;
+        }
+    }
+
+    function render() {
+        const search = normalize(term.value);
+        const count = selected().length;
+        const counts = {all: items.length, needed: items.filter(needed).length, chosen: count};
+        for (const tab of tabs) {
+            tab.setAttribute('aria-pressed', String(tab.dataset.mode === mode));
+            tab.querySelector('span').textContent = counts[tab.dataset.mode];
+        }
+        let shown = 0, checked = 0;
+        for (const item of items) {
+            const matches = mode === 'all' || (mode === 'needed' ? needed(item) : item.input.checked);
+            item.row.hidden = !matches || (filter.value !== '' && filter.value !== item.state)
+                || (search !== '' && !item.name.includes(search) && Number(search) !== Number(item.number));
+            if (!item.row.hidden) {
+                shown++;
+                if (item.input.checked) checked++;
+            }
+        }
+        const empty = list.querySelector('.pick-empty');
+        empty.hidden = shown > 0;
+        empty.textContent = !items.length ? '평가 가능한 항목이 없습니다. 평가 기준 설정을 확인해 주세요.'
+            : mode === 'chosen' && !count ? '선택한 항목이 없습니다.' : '조건에 맞는 항목이 없습니다.';
+        master.disabled = !shown;
+        master.checked = shown > 0 && shown === checked;
+        master.indeterminate = checked > 0 && checked < shown;
+        control('all').disabled = shown === checked;
+        control('all').textContent = '전체 선택 (' + shown + ')';
+        control('reset').disabled = !count;
+        control('count').textContent = count;
+        confirm.disabled = submitting || !count;
+        confirm.textContent = submitting ? '접수 중…' : count ? count + '개 항목 ' + action : action + ' 시작';
+    }
+
+    function switchMode(next) {
+        mode = next;
+        term.value = '';
+        filter.replaceChildren(new Option('모든 상태', ''));
+        for (const [key, label] of Object.entries(states)) {
+            if (mode !== 'needed' || items.some(item => needed(item) && item.state === key)) {
+                filter.add(new Option(label, key));
+            }
+        }
+        list.scrollTop = 0;
+        render();
+    }
+    function bulk(checked, includeHidden = false) {
+        for (const item of items) {
+            if (includeHidden || !item.row.hidden) item.input.checked = checked;
+        }
+        render();
+    }
     document.addEventListener('click', event => {
         if (!event.target.closest('#regrade-button') || submitting || document.getElementById('save-button').disabled) return;
         error.textContent = '';
-        confirm.disabled = !selected().length;
+        readResults();
+        switchMode(items.some(needed) ? 'needed' : 'all');
         dialog.showModal();
     });
-    choices.addEventListener('change', () => { confirm.disabled = !selected().length; });
-    document.getElementById('grading-cancel').addEventListener('click', () => {
+    tabs.forEach(tab => tab.addEventListener('click', () => switchMode(tab.dataset.mode)));
+    for (const element of [filter, term]) {
+        element.addEventListener('input', () => { list.scrollTop = 0; render(); });
+    }
+    list.addEventListener('change', event => {
+        if (event.target === master) bulk(master.checked);
+        else render();
+    });
+    control('all').addEventListener('click', () => bulk(true));
+    control('reset').addEventListener('click', () => bulk(false, true));
+    for (const button of [control('cancel'), control('close')]) button.addEventListener('click', () => {
         if (!submitting) dialog.close();
     });
     dialog.addEventListener('cancel', event => { if (submitting) event.preventDefault(); });
     confirm.addEventListener('click', async () => {
-        const ids = selected();
+        const ids = selected().map(item => item.input.value);
         if (submitting || !ids.length) return;
         submitting = true;
-        choices.disabled = confirm.disabled = true;
+        dialog.inert = true;
+        render();
         error.textContent = '';
         try {
             const response = await fetch(config.runUrl, {
@@ -116,17 +222,17 @@
                 body: JSON.stringify({request_key: requestKey, expected_revision: Number(config.revision), item_ids: ids})
             });
             const result = await response.json();
-            if (!response.ok || !result.success) throw new Error(result.message || '채점 접수에 실패했습니다.');
+            if (!response.ok || !result.success) throw new Error(result.message || '평가 접수에 실패했습니다.');
             dialog.close();
             document.getElementById('regrade-button').disabled = true;
-            announce('선택한 항목의 채점을 접수했습니다.');
+            announce('선택한 항목의 평가를 접수했습니다.');
             await refresh();
         } catch (err) {
             error.textContent = err.message || '접수 여부를 확인할 수 없습니다. 다시 시도해 주세요.';
         } finally {
             submitting = false;
-            choices.disabled = false;
-            confirm.disabled = !selected().length;
+            dialog.inert = false;
+            render();
         }
     });
 })();

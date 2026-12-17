@@ -35,8 +35,108 @@ with app.test_request_context("/"):
         for stage in ("running", "completed"):
             args["job"]["status"] = stage
             pages[mode + stage] = render_template("includes/contract_evaluation_results.html", **args)
+    names = {9:"위험성평가 수행 수준 검증결과",10:"안전보건관리책임자 현장점검일지",
+             13:"신규 입사자 안전보건교육",18:"일반건강검진",20:"비상시 대피 및 피해 최소화 대책"}
+    states = {9:("review_required","근로자 참여 서명 확인 필요"),
+              10:("review_required","위임장과 현장점검일지 대조 필요"),
+              13:("not_evaluated",""),18:("not_evaluated",""),20:("grading_failed","평가 응답 시간 초과"),
+              16:("not_applicable","하도사 비대상"),17:("not_applicable","하도사 비대상")}
+    items = []
+    for i in range(1,26):
+        if i in (12,22,24,25): continue
+        state,note = states.get(i,("scored",""))
+        items.append(dict(item_id=f"EHS-{i:02}", item_name=names.get(i,f"항목 {i}"), status=state,
+                          score=(0 if i==11 else 1) if state=="scored" else None, reason=note, max_score=3))
+    args.update(can_edit=True, item_results=items)
+    pages["picker"] = render_template("contract-evaluation-register.html", **args, is_popup=True,
+        grading_choices=items,draft_scope="demo",save_request_key="a",grading_key="picker-key",
+        max_upload_size_mb=10,allowed_extensions=["pdf"])
+    items[8].update(status="scored",score=12.5,reason="완료")
+    args["job"]["retained"]={"EHS-01":dict(revision=0,job_id=1)}
+    pages["refreshed"] = render_template("includes/contract_evaluation_results.html", **args)
 print(json.dumps(pages, ensure_ascii=True))
 `;
+
+test('reevaluation opens empty, selects visible rows and sends only selected active IDs', {skip: !channel}, async t => {
+    const {chromium} = require('playwright');
+    const pages = JSON.parse(execFileSync('python', ['-c', fixture], {cwd: root, encoding:'utf8'}));
+    const browser = await chromium.launch({channel, headless:true});
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1240,height:860}});
+    page.setDefaultTimeout(5000);
+    const origin = 'http://127.0.0.1:59432';
+    const sent = [];
+    await page.route('**/*', route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === '/form') return route.fulfill({contentType:'text/html',body:pages.picker});
+        if (url.pathname.endsWith('/ai-jobs')) {
+            sent.push(route.request().postDataJSON());
+            return route.fulfill({json:sent.length === 1 ? {success:false,message:'다시 시도'} : {success:true}});
+        }
+        if (url.searchParams.get('panel') === 'grading') {
+            return route.fulfill({json:{html:pages.refreshed, grading_key:'next', files:[]}});
+        }
+        if (url.pathname.startsWith('/static/') && /\.(css|js)$/.test(url.pathname)) {
+            const file = path.join(root,url.pathname);
+            if (require('node:fs').existsSync(file)) return route.fulfill({path:file});
+        }
+        return route.abort();
+    });
+    await page.goto(origin+'/form');
+    const modal = page.locator('#grading-dialog');
+    const visible = modal.locator('label.pick-row:visible');
+    const checked = modal.locator('label.pick-row input:checked');
+    await page.click('#regrade-button');
+    assert.equal(await visible.count(),5);
+    assert.equal(await checked.count(),0);
+    assert(await page.isDisabled('#grading-confirm'));
+    assert.equal(await modal.evaluate(el=>el.offsetWidth),816);
+    if (process.env.EHS_PICKER_PREVIEW) await modal.screenshot({path:'.tmp/ehs-picker-opening.png'});
+    await modal.locator('[value="EHS-09"]').check();
+    await modal.locator('[value="EHS-20"]').check();
+    if (process.env.EHS_PICKER_PREVIEW) await modal.screenshot({path:'.tmp/ehs-picker-selected.png'});
+    await page.selectOption('#grading-state','not_evaluated');
+    assert.equal(await visible.count(),2);
+    await page.click('#grading-all');
+    assert.equal(await checked.count(),4);
+    await page.click('[data-mode=chosen]');
+    assert.equal(await visible.count(),4);
+    await page.click('[data-mode=all]');
+    assert.equal(await visible.count(),21);
+    assert.equal(await visible.nth(10).locator('.pick-points').textContent(),'0점');
+    assert.equal(await visible.nth(14).locator('.pick-points').textContent(),'NA');
+    await page.click('#grading-reset');
+    await page.click('#grading-master');
+    assert.equal(await checked.count(),21);
+    await page.click('#grading-cancel');
+    await page.click('#regrade-button');
+    assert.equal(await checked.count(),0);
+    await page.fill('#grading-term','건강 검진');
+    assert.equal(await visible.count(),1);
+    await page.click('#grading-all');
+    await page.fill('#grading-term','09');
+    await page.click('#grading-master');
+    assert.equal(await page.textContent('#grading-confirm'),'2개 항목 재평가');
+    await page.click('#grading-confirm');
+    await page.waitForSelector('#grading-error:visible');
+    assert.equal(await checked.count(),2);
+    await page.click('#grading-confirm');
+    await page.waitForSelector('#grading-dialog',{state:'hidden'});
+    await page.waitForSelector('[data-pick-id="EHS-09"][data-status=scored]',{state:'attached'});
+    assert.equal(sent.length,2);
+    assert.deepEqual(sent[0],{request_key:'picker-key',expected_revision:1,item_ids:['EHS-09','EHS-18']});
+    assert.deepEqual(sent[1],sent[0]);
+    await page.setViewportSize({width:390,height:750});
+    await page.click('#regrade-button');
+    assert.equal(await checked.count(),0);
+    assert.equal(await visible.count(),4);
+    assert.equal(await modal.evaluate(el=>el.scrollWidth>el.clientWidth),false);
+    await page.click('[data-mode=all]');
+    assert.equal(await visible.nth(8).locator('.pick-points').textContent(),'12.5점');
+    await page.keyboard.press('Escape');
+    assert(!await modal.isVisible());
+});
 
 test('grading polls preserve details and evidence opens without replacing the evaluation',
     {skip: !channel}, async t => {

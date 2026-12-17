@@ -206,7 +206,7 @@ def cleanup_deleted_evaluations(settings, ids=None):
                 "SELECT pg_try_advisory_xact_lock(hashtextextended('ce-files:' || %s, 0)) AS ready",
                 (key,),
             ).fetchone()["ready"]:
-                _record_cleanup(conn, key, ["채점 워커가 파일을 사용 중입니다."])
+                _record_cleanup(conn, key, ["평가 워커가 파일을 사용 중입니다."])
                 continue
             errors = _remove_evaluation_files(conn, key, settings)
             _record_cleanup(conn, key, errors)

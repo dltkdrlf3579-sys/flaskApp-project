@@ -1,5 +1,6 @@
 """Checks that need original quotations from more than one request."""
 from collections import defaultdict
+from datetime import date
 import re
 import unicodedata
 
@@ -58,6 +59,29 @@ def training_report(facts):
     return report, bool(conflicts)
 
 
+def _delegation_covers(quotes, owner, inspector):
+    day = r"(20\d{2})[./년-](\d{1,2})[./월-](\d{1,2})(?!\d)"
+    dates = set()
+    periods = set()
+    for quote in quotes:
+        if re.search("위임취소|위임철회|위임해지", quote):
+            return False
+        try:
+            if ("위임" in quote and "현장점검" in quote and
+                    re.search(r"(?:위임인|위임자)[:：|]*" + re.escape(owner), quote)
+                    and re.search(r"(?:수임인|수임자|위임받는자)[:：|]*" + re.escape(inspector), quote)):
+                period = re.search(r"(?:위임기간|적용기간)[:：|]*" + day + r"일?(?:~|∼|부터|–|-)" + day, quote)
+                if period:
+                    numbers = list(map(int, period.groups()))
+                    periods.add((date(*numbers[:3]), date(*numbers[3:])))
+            elif re.search(r"점검자[:：|]*" + re.escape(inspector), quote):
+                for match in re.findall(r"점검일(?:시|자)?[:：|]*" + day, quote):
+                    dates.add(date(*map(int, match)))
+        except ValueError:
+            return False
+    return bool(dates) and all(any(start <= d <= end for start, end in periods) for d in dates)
+
+
 def inspection_reason(verdict, facts, cited, score):
     """Return only server-written explanations, never names invented in prose."""
     quotes = [compact(f["evidence_summary"]) for f in cited]
@@ -68,7 +92,10 @@ def inspection_reason(verdict, facts, cited, score):
                    and all(s not in name for name in (organization_name, inspector)
                            for s in ("미확인", "불명", "흐림", "판독", "없음", "대표이사", "책임자", "작성자"))
                    and any(organization_name in q and "안전보건관리책임자" in q and "조직도" in q for q in quotes)
-                   and any(inspector in q and "점검" in q for q in quotes))
+                   and any(inspector in q and "점검" in q and "위임" not in q for q in quotes))
+    if matched and organization_name != inspector and score > 0 and _delegation_covers(
+            quotes, organization_name, inspector):
+        return True, "조직도상 책임자의 현장점검 위임 범위·기간과 점검자 확인"
     if (not matched or organization_name != inspector) and re.search("위임|대리점검|대리서명", all_text):
         return False, "조직도·점검일지 대조 및 위임 업무 범위와 적용 기간 확인 필요"
     if matched and organization_name == inspector and score > 0:

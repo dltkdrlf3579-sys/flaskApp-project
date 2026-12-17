@@ -280,10 +280,25 @@ def test_extraction_batch_failure_grades_supported_evidence(sheet):
 
 
 @pytest.mark.parametrize("number", sorted(set(range(1, 26)) - {12, 22, 24, 25}))
-def test_isolated_failure_does_not_block_an_active_row(sheet, number):
+def test_isolated_failure_does_not_block_an_active_row(sheet, number, monkeypatch):
+    # The last record belongs to a separate planned request. A timeout must
+    # neither discard the preceding results nor trigger new, smaller requests.
+    from contract_evaluation_ai import evidence
+    pack = evidence._pack
+
+    def separate_last(records, budget):
+        records = list(records)
+        yield from pack(records[:-1], budget)
+        yield from pack(records[-1:], budget)
+
+    monkeypatch.setattr(evidence, "_pack", separate_last)
+
     class Partial(Model):
+        failed_calls = 0
+
         def read_facts(self, instruction, payload):
             if "실패영역" in payload:
+                self.failed_calls += 1
                 raise TimeoutError()
             return super().read_facts(instruction, payload)
 
@@ -294,6 +309,7 @@ def test_isolated_failure_does_not_block_an_active_row(sheet, number):
     }
     rows = risk_records() if number == 9 else [row(1, good.get(number, "필수 사실 확인"))]
     result = grade(sheet, number, model, rows + [row(3, "실패영역")])
+    assert model.failed_calls == 1
     assert result["status"] == "scored", result
     assert result["score"] == sheet[1][number]["max_score"]
     assert "TimeoutError" in result["missing_requirements"][0]
@@ -321,7 +337,8 @@ def risk_records():
 
 
 @pytest.mark.parametrize("only_risk", [True, False])
-def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monkeypatch, only_risk):
+@pytest.mark.parametrize("omit_form_row", [False, True])
+def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monkeypatch, only_risk, omit_form_row):
     from types import SimpleNamespace
     from contract_evaluation_ai import pipeline
 
@@ -331,6 +348,8 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
         def read_facts(self, instruction, payload):
             if "평가 업체: " in instruction and "rows" in instruction:
                 self.forms += 1
+                if omit_form_row:
+                    return dict(rows=[])
                 return dict(rows=[dict(row=5, state="no", quote="하도사 비대상", selection="비대상", id="0")])
             return super().read_facts(instruction, payload)
 

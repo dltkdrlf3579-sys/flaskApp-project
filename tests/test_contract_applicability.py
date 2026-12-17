@@ -9,6 +9,149 @@ from contract_evaluation_ai.manual import parse_active_manual_items
 from contract_evaluation_ai.run_store import _snapshot_settings
 
 
+class MissingRow:
+    def read_facts(self, *args):
+        return {"rows": []}
+
+
+def _form(tmp_path, body, name="법적대상확인서.pdf", fid="1", **options):
+    path = tmp_path / f"{fid}.jsonl"
+    path.write_text(json.dumps(dict(status="ok", unit_key="page-2-body", kind="text",
+                                    text=body, location="2쪽", **options)), encoding="utf-8")
+    return dict(file_name=name, file_id=fid, extracted_text_path=path)
+
+
+@pytest.mark.parametrize("failure", ["missing", "timeout", "wrong_quote"])
+@pytest.mark.parametrize("name,body", [
+    ("법적대상확인서.pdf", "하도사 비 대상"),
+    ("법적대상여부.pdf", "하도사 운영 여부 : 비대상"),
+    ("법적_대상_여부_확인서.pdf", "하도사 운영 여부 | ☐ 대상 ☑ 비대상"),
+    ("별첨2-1.docx", "하도급사 | 검토 결과 : 비대상"),
+    ("첨부04.pdf", "5 | 하도사 재해예방 적격성 평가 여부 및 도급협의체 회의록/합동점검\n하도사 운영 여부 | 비대상"),
+])
+def test_missing_model_row_recovers_literal_choice(tmp_path, name, body, failure):
+    class Model:
+        def read_facts(self, *args):
+            if failure == "timeout":
+                raise TimeoutError()
+            if failure == "wrong_quote":
+                return dict(rows=[dict(id="0", row=5, state="yes", selection="대상", quote="없는 인용")])
+            return {"rows": []}
+
+    rows = read_declaration([_form(tmp_path, body, name)], Model(), "확인", 16000, {})
+    for item in ("EHS-16", "EHS-17", "EHS-09:R10"):
+        state, reason, links = item_scope(item, rows)
+        assert state == "not_applicable" and "하도사 비대상" in reason
+        assert len(links) == 1 and links[0]["evidence_summary"] in body
+        assert links[0]["location"] == "2쪽" and links[0]["file_id"] == "1"
+
+
+@pytest.mark.parametrize("name,body", [
+    ("법적대상확인서.pdf", "하도사 운영 여부 | 대상/비대상 | 예시) 2. 하도사 운영하지 않음"),
+    ("법적대상확인서.pdf", "하도사 | □ 대상 □ 비대상"),
+    ("법적대상확인서.pdf", "하도사 | 비대상 / 대상"),
+    ("법적대상확인서.pdf", "하도사 | 대상 | 비대상"),
+    ("법적대상확인서.pdf", "도급신고 안전보건 협의체 ○/X"),
+    ("법적대상확인서.pdf", "예시)\n5 하도사 비대상"),
+    ("법적대상확인서.pdf", "사업자등록번호 999-99-99999\n하도사 비대상"),
+    ("법적대상확인서_작성예시.pdf", "하도사 비대상"),
+    ("안전보건협의체.pdf", "하도사 비대상"),
+])
+def test_no_exemption_from_examples_or_unmarked_form(tmp_path, name, body):
+    rows = read_declaration([_form(tmp_path, body, name)], MissingRow(), "", 16000,
+                            {"business_number": "123-45-67890"})
+    assert item_scope("EHS-16", rows)[0] == "review_required"
+
+
+@pytest.mark.parametrize("text,quote", [
+    ("하도사 | □ 대상 □ 비대상", "하도사 | □ 대상 □ 비대상"),
+    ("하도사 | 비대상 / 대상", "하도사 | 비대상"),
+    ("하도사 | 비대상 | 대상", "하도사 | 비대상"),
+    ("하도사 | 대상 비대상", "하도사 | 대상 비대상"),
+])
+def test_model_cannot_select_unmarked_printed_options(tmp_path, text, quote):
+    class Guessed:
+        def read_facts(self, *args):
+            return dict(rows=[dict(row=5, id="0", state="no", selection="비대상", quote=quote)])
+
+    rows = read_declaration([_form(tmp_path, text)], Guessed(), "", 16000, {})
+    assert item_scope("EHS-16", rows)[0] == "review_required"
+
+
+def test_missing_form_timeout_and_misquotation_are_distinct(tmp_path):
+    class Timeout:
+        def read_facts(self, *args):
+            raise TimeoutError()
+
+    class Misquoted:
+        def read_facts(self, *args):
+            return dict(rows=[dict(row=5, id="0", state="no", selection="비대상", quote="하도사 비대상")])
+
+    doc = _form(tmp_path, "하단 검토결과")
+    for docs, reader, expected in [([], MissingRow(), "찾지 못함"), ([doc], Timeout(), "TimeoutError"),
+                                   ([doc], Misquoted(), "원문 불일치")]:
+        scope = item_scope("EHS-17", read_declaration(docs, reader, "", 16000, {}))
+        assert scope[0] == "review_required" and expected in scope[1]
+
+
+def test_each_legal_exemption_recovers_but_conflicting_forms_stay_open(tmp_path):
+    body = ("안전보건관리책임자 | 산업안전보건법 시행령 별표2 | 비대상\n"
+            "안전관리자 (안전보건관리담당자) | 비대상\n보건관리자 | 비대상\n"
+            "특별안전보건교육 | 비대상\n하도사 운영 여부 | 비대상\n특수건강검진 | 비대상")
+    docs = [_form(tmp_path, body)]
+    rows = read_declaration(docs, MissingRow(), "", 16000, {})
+    for num in (6, 8, 10, 15, 16, 17, 19):
+        assert item_scope(f"EHS-{num:02}", rows)[0] == "not_applicable"
+    docs.append(_form(tmp_path, "하도사 운영 여부 | 대상", fid="2"))
+    rows = read_declaration(docs, MissingRow(), "", 16000, {})
+    for item in ("EHS-16", "EHS-17", "EHS-09:R10"):
+        status, reason, evidence = item_scope(item, rows)
+        assert status == "review_required" and "서로 다름" in reason and len(evidence) == 2
+
+
+@pytest.mark.parametrize("body,answer,expected,attempts", [
+    ("하도사 비대상", "", "not_applicable", 0),
+    ("하도사 대상", "", "applicable", 0),
+    ("하도사 운영 여부 | 대상/비대상", "하도사 운영 여부 | 비대상", "not_applicable", 1),
+    ("", "하도사 운영 여부 | 대상", "applicable", 1),
+    ("하단 검토결과", "하도사 운영 여부 | 대상/비대상", "review_required", 1),
+    ("하단 검토결과", "", "review_required", 1),
+])
+def test_recheck_only_unresolved_declaration_preview(tmp_path, body, answer, expected, attempts):
+    from contract_evaluation_ai.clients import InternalContractLlmClient
+    from contract_evaluation_ai.key_fields import image_instructions
+    from contract_evaluation_ai.run_store import _snapshot_settings
+    from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor
+    from contract_evaluation_ai.evidence_extraction import EvidenceReader
+
+    class Client(InternalContractLlmClient):
+        def __init__(self):
+            pass
+
+        def _invoke_json(self, instruction, content, reserve):
+            assert "5행" in instruction and content[1]["type"] == "image_url"
+            reserve()
+            return {"text": answer, "unreadable": False}
+
+    previews = tmp_path / "previews"
+    previews.mkdir()
+    (previews / "page-2.png").write_bytes(b"test")
+    extractor = HybridDocumentTextExtractor(ConfigParser(), Client())
+    extractor.analysis_client.image_instructions = image_instructions(_snapshot_settings(ConfigParser())["classification_prompt"])
+    extractor.max_api_calls = 2
+    EvidenceReader(extractor, tmp_path, previews)._reserve_attempt()
+    docs = [_form(tmp_path, body, preview="page-2.png")]
+    rows = read_declaration(docs, MissingRow(), "", 16000, {}, extractor)
+    assert extractor.run_image_calls == 1 + attempts
+    for item in ("EHS-16", "EHS-17", "EHS-09:R10"):
+        assert item_scope(item, rows)[0] == expected
+    if attempts:
+        second = read_declaration(docs, MissingRow(), "", 16000, {}, extractor)
+        assert item_scope("EHS-16", second)[0] == "review_required"
+        assert "ImageBudgetReached" in item_scope("EHS-16", second)[1]
+        assert extractor.run_image_calls == 2
+
+
 def test_signed_form_rows_control_related_items(tmp_path):
     values = [
         (1, "안전보건관리책임자", "비대상", "no"), (2, "안전관리자", "위탁선임", "yes"),

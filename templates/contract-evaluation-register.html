@@ -84,15 +84,10 @@
 .file-pending-deletion .existing-file a { color: #6b7280; text-decoration: line-through; }
 .existing-file { min-width: 0; overflow-wrap: anywhere; }
 .grading-note { margin: 0; padding: 12px 20px; color: #4b5563; }
-.grading-heading, .grading-actions { display: flex; align-items: center; gap: 12px; }
+.grading-heading { display: flex; align-items: center; gap: 12px; }
 .grading-heading .btn { border-color: currentColor; }
 .item-status small { display: block; color: #6b7280; white-space: nowrap; }
 .item-status.in-progress { color: #2f5fd3; font-weight: 600; }
-#grading-dialog { position: fixed; inset: 0; margin: auto; width: min(420px, 90vw); max-height: 85vh; overflow: auto; padding: 22px; border: 1px solid #d1d5db; border-radius: 8px; }
-#grading-dialog::backdrop { background: rgba(0,0,0,.35); }
-#grading-dialog fieldset { margin: 14px 0; padding: 0; border: 0; }
-#grading-dialog label { display: flex; align-items: baseline; gap: 8px; padding: 5px 0; }
-.grading-actions { justify-content: flex-end; }
 .result-table { width: 100%; min-width: 980px; table-layout: fixed; border-collapse: collapse; font-size: 14px; }
 .result-table .major, .result-table .middle { width: 10%; }
 .result-table .minor { width: 14%; }
@@ -274,25 +269,62 @@
         <p id="draft-message" role="status" hidden></p>
         <div class="save-section">
             <button id="cancel-button" class="btn-save cancel-action" type="button" {% if evaluation %}hidden{% endif %}>{{ '변경 취소' if evaluation else '작성 취소' }}</button>
-            <button id="save-button" class="btn-save" type="submit">{{ '수정완료' if evaluation else '등록 및 채점' }}</button>
+            <button id="save-button" class="btn-save" type="submit">{{ '수정완료' if evaluation else '등록 및 평가' }}</button>
         </div>
         {% endif %}
     </form>
     {% if evaluation and can_edit %}
-    <dialog id="grading-dialog" aria-labelledby="grading-dialog-title">
-        <h3 id="grading-dialog-title" class="section-title">선택한 항목을 {{ '재채점' if job else '채점' }}할까요?</h3>
-        <p>저장된 업체와 첨부파일을 기준으로 평가합니다.</p>
-        <fieldset><legend class="visually-hidden">채점할 항목</legend>
-        {% for item in grading_choices %}<label><input type="checkbox" value="{{ item.item_id }}" checked> {{ item.item_name }}</label>
-        {% else %}<p>채점 가능한 항목이 없습니다. 평가 기준 설정을 확인해 주세요.</p>{% endfor %}
-        </fieldset>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/contract-evaluation-picker.css') }}">
+    <dialog id="grading-dialog" aria-labelledby="grading-dialog-title" aria-describedby="grading-hint">
+        <div class="pick-top">
+            <h3 id="grading-dialog-title" tabindex="-1" autofocus>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 0 1 15.2-4.3L21 9m0-6v6h-6M21 14a9 9 0 0 1-15.2 4.3L3 15m0 6v-6h6"/></svg>
+                <span>{{ '재평가' if job else '평가' }} 항목 선택</span>
+            </h3>
+            <button type="button" id="grading-close" aria-label="닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+        </div>
+        <p id="grading-hint"></p>
+        <div class="pick-tabs" role="group" aria-label="항목 보기">
+            <button type="button" data-mode="all">전체 <span></span></button>
+            <button type="button" data-mode="needed">평가 필요 <span></span></button>
+            <button type="button" data-mode="chosen">선택한 항목 <span></span></button>
+        </div>
+        <div class="pick-controls">
+            <select id="grading-state" aria-label="평가 상태 필터"></select>
+            <label class="pick-find">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15.5 15.5 6 6"/></svg>
+                <input type="search" id="grading-term" placeholder="항목명 또는 번호 검색" aria-label="항목명 또는 번호 검색">
+            </label>
+            <div class="pick-actions">
+                <button type="button" id="grading-all" title="현재 보이는 항목만 선택">전체 선택</button>
+                <button type="button" id="grading-reset" title="모든 항목의 선택 해제">선택 해제</button>
+            </div>
+        </div>
+        <div class="pick-list" role="group" aria-label="평가할 항목">
+            <div class="pick-row pick-labels">
+                <input id="grading-master" type="checkbox" aria-label="현재 표시된 항목 전체 선택 또는 해제">
+                <span>No</span><span class="pick-name">평가 항목</span><span>현재 상태</span><span>기존 점수</span>
+            </div>
+            {% for item in grading_choices %}
+            <label class="pick-row">
+                <input type="checkbox" value="{{ item.item_id }}">
+                <span class="pick-no">{{ item.item_id[4:]|int if item.item_id.startswith('EHS-') else loop.index }}</span>
+                <span class="pick-name"><span>{{ item.item_name }}</span><small></small></span>
+                <span class="pick-tag"></span><span class="pick-points"></span>
+            </label>
+            {% endfor %}
+            <div class="pick-empty" role="status" hidden></div>
+        </div>
         <p id="grading-error" role="alert"></p>
-        <div class="grading-actions"><button type="button" id="grading-cancel" class="btn btn-secondary btn-sm">취소</button>
-        <button type="button" id="grading-confirm" class="btn btn-primary btn-sm" {% if not grading_choices %}disabled{% endif %}>{{ '재채점 시작' if job else '채점 시작' }}</button></div>
+        <div class="pick-footer">
+            <strong aria-live="polite">선택 <b id="grading-count">0</b>개</strong>
+            <button type="button" id="grading-cancel">취소</button>
+            <button type="button" id="grading-confirm" disabled>{{ '재평가' if job else '평가' }} 시작</button>
+        </div>
     </dialog>
     {% endif %}
     {% if evaluation %}<p id="grading-feedback" class="grading-note" role="status" hidden></p>
-    <script defer src="{{ url_for('static', filename='js/contract-evaluation-grading.js') }}"
+    <script defer src="{{ url_for('static', filename='js/contract-evaluation-grading.js', v='picker-1') }}"
             data-panel-url="{{ url_for('contract_evaluation.contract_evaluation_detail_page', evaluation_id=evaluation.evaluation_id, panel='grading') }}"
             data-run-url="{{ url_for('contract_evaluation.contract_evaluation_ai_job_create', evaluation_id=evaluation.evaluation_id) }}"
             data-revision="{{ evaluation.revision }}" data-key="{{ grading_key }}"></script>{% endif %}
@@ -783,7 +815,7 @@ function toggleContractEvaluationSection(contentId, button) {
         interactive.forEach(el => { el.disabled = true; });
         try {
             if (!await uploadAttachments(additions, formData)) return;
-            saveButton.textContent = {{ ('변경 저장 중…' if evaluation else '채점 접수 중…')|tojson }};
+            saveButton.textContent = {{ ('변경 저장 중…' if evaluation else '평가 접수 중…')|tojson }};
             const response = await fetch(
                 saveUrl,
                 {

@@ -86,7 +86,7 @@ def index_document(client, doc, hints, items, settings, limit):
         return
     manifest = Path(doc["extracted_text_path"])
     instruction = (prompt or "") + BODY_TASK + _wire(hints)
-    identity = ["guide-rev4-v4", instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
+    identity = ["guide-rev4-v6", instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
     cache = manifest.with_suffix("." + sha256(_wire(identity).encode()).hexdigest() + ".routes")
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
@@ -115,9 +115,16 @@ def index_document(client, doc, hints, items, settings, limit):
             # Recognise separate sections of a merged file, and inherit a known
             # document title on continuation pages without a repeated heading.
             primary = set(title or body or named)
+            # A planning row mentioning a risk assessment or training is still
+            # evidence for the plan. Do not send it as proof that work was done.
+            if ("EHS-03" in named and re.search(r"목표|지표|추진계획", text + (r.get("context") or ""))
+                    and re.search(r"위험성\s*평가|TBM|작업\s*전|예산|경영\s*자?\s*검토", text, re.I)):
+                primary = {"EHS-03"}
             if named and (not title or not (title - {"EHS-06", "EHS-07", "EHS-08"})):
                 primary |= named
             secondary[key] = sorted((body | set(hints) | supplementary_ids(text + doc["file_name"])) - primary)
+            if "EHS-21" in primary:
+                secondary[key] = sorted(set(secondary[key]) | {"EHS-20"})
             if primary or not prompt:
                 routes[key] = sorted(primary or hints)
             else:
@@ -165,7 +172,7 @@ def routing_summary(doc):
                 unclassified_units=sum(not ids for ids in routes.values()))
 
 
-def item_records(documents, item_id, *, secondary=False):
+def item_records(documents, item_id, *, secondary=False, include_unrouted=True):
     if item_id in SEPARATE:
         return
     for doc in documents:
@@ -186,5 +193,5 @@ def item_records(documents, item_id, *, secondary=False):
                 yield row
             elif secondary and not direct and (
                     item_id in supplement or
-                    (not ids and not supplement and item_id != "EHS-01")):
+                    (include_unrouted and not ids and not supplement and item_id != "EHS-01")):
                 yield row

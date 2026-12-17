@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
+from requests.exceptions import Timeout
+
 from .run_store import RunOwnershipLost
 
 
@@ -16,9 +18,13 @@ def size(value):
 
 
 def overflow(exc):
-    return (getattr(exc, "status_code", None) == 413 or
-            any(word in str(exc).lower() for word in
-                ("context_length", "maximum context length", "input is too long")))
+    if isinstance(exc, (Timeout, TimeoutError)):
+        return False
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if status not in (None, 400):
+        return status == 413
+    return any(word in str(exc).lower() for word in
+               ("context_length", "maximum context length", "input is too long"))
 
 
 class IncompleteReduction(ValueError):
