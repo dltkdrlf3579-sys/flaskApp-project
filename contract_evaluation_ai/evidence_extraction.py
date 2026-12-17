@@ -22,12 +22,13 @@ from PIL import Image, ImageOps
 
 from .document_extraction import _xlsx_media_locations
 from .api_capacity import llm_parallelism
+from .cross_checks import certificate_holder, organization
 from .run_store import RunOwnershipLost
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
-EVIDENCE_VERSION = "ehs-units-6-key-fields"
+EVIDENCE_VERSION = "ehs-units-7-full-records"
 _office_slots = threading.BoundedSemaphore(2)
 _excel_slot = threading.Lock()
 
@@ -59,6 +60,7 @@ class ImageRequest:
     location: str
     preview: str
     reference_only: bool = False
+    native_holder: str = ""
 
 
 class ImageBudgetReached(RuntimeError):
@@ -202,14 +204,8 @@ class EvidenceReader:
         if ext == ".pdf-native":
             from .windows_render import pdf_to_pngs
             pages = pdf_to_pngs(path, self.temp_dir, self.config)
-            sample = _sample_pages(len(pages)) if self.persistent and len(pages) > 20 else None
             for i, page in enumerate(pages, 1):
-                if sample is not None and i - 1 not in sample:
-                    continue
                 yield from self._image(page, f"page-{i}-visual", f"{i}쪽")
-            if sample is not None:
-                yield _unit("page-selection", "문서 전체", "coverage",
-                            warning=f"표본 판독 {len(sample)}/{len(pages)}쪽 · 나머지 쪽은 AI 판독 생략")
             return
         if ext.lstrip(".") not in ALLOWED_EXTENSIONS:
             raise ValueError(f"계약평가에서 지원하지 않는 파일 형식입니다: {ext}")
@@ -321,6 +317,30 @@ class EvidenceReader:
         finally:
             request.path.unlink(missing_ok=True)
 
+    def _recheck_holder(self, request, text, context):
+        first = certificate_holder(text)
+        company = organization(getattr(self.extractor, "company_name", ""))
+        if (request.reference_only or not first or not company or organization(first[1]) == company
+                or self.extractor.analysis_client.mode != "internal"):
+            return text
+        # Never prime the reader with the application name or the first OCR guess.
+        try:
+            reply = self.extractor.analysis_client.analyze(
+                request.path, f"{request.key}.png", "image/png", dict(context, certificate_recheck=True))
+            second = certificate_holder(_analysis_text(reply))
+            if self.persistent and second:
+                _atomic_write(self.output / f".holder-{request.digest}.txt",
+                              (text + "\n\n" + _analysis_text(reply)).encode("utf-8"))
+            if (second and not _quality_warning(reply) and request.native_holder
+                    and organization(second[1]) == organization(request.native_holder) == company):
+                return text[:first.start(1)] + second[1] + text[first.end(1):]
+        except RunOwnershipLost:
+            raise
+        except Exception:
+            # Original read and mismatch are still available for human review.
+            return text
+        return text
+
     def _image_result(self, request):
         cache = self.output / f".ocr-{self.cache_tag}-{request.digest}.txt"
         failure = ""
@@ -342,6 +362,8 @@ class EvidenceReader:
                 )
                 text = _analysis_text(result)
                 failure = _quality_warning(result)
+                if text:
+                    text = self._recheck_holder(request, text, context)
                 if getattr(self.extractor.analysis_client, "mode", "") == "mock":
                     text = ""
                     failure = "모의 판독입니다. 실제 이미지 내용은 사내 API 확인이 필요합니다."
@@ -384,6 +406,10 @@ class EvidenceReader:
                             warning="렌더링된 쪽수와 원본 슬라이드 수가 달라 쪽 위치를 대조해야 합니다.")
                 slides = False
             sample = _sample_pages(total) if self.persistent and total > 20 else None
+            name = "".join(self.source_name.split())
+            roster = ("교육", "입사", "채용", "이수", "수료", "출석", "점검일지", "명단")
+            if any(word in name for word in roster):
+                sample = None
             hits = {}
             skipped = 0
             for index in range(total):
@@ -401,18 +427,24 @@ class EvidenceReader:
                                 native = textpage.get_text_bounded().strip()
                         except pdfium.PdfiumError:
                             native = ""
+                        skip_image = False
                         if sample is not None:
                             normalized = "".join(native.lower().split())
                             terms = [term for term in _KEY_TERMS if term in normalized]
-                            if index not in sample and not any(hits.get(term, 0) < 2 for term in terms):
+                            # Never skip scans, embedded pictures or repeated attendance records.
+                            if any(word in normalized for word in roster):
+                                sample = None
+                            elif (native and index not in sample and not any(hits.get(term, 0) < 2 for term in terms)
+                                  and not pdfium.raw.FPDFPage_GetAnnotCount(page.raw)
+                                  and all(obj.type == pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())):
                                 skipped += 1
-                                continue
+                                skip_image = True
                             for term in terms:
                                 hits[term] = hits.get(term, 0) + 1
-                        visual = read_page_images or not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
+                        visual = (not skip_image and read_page_images) or not native or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in page.get_objects())
                         visual = visual or pdfium.raw.FPDFPage_GetAnnotCount(page.raw) > 0
                         image = None
-                        if visual or self.persistent:
+                        if visual or (self.persistent and not skip_image):
                             image = render_page_image(page)
                     preview = ""
                     if image:
@@ -435,6 +467,8 @@ class EvidenceReader:
                         for unit in self._image(self.output / preview if preview else raster, f"{key}-visual", location):
                             if isinstance(unit, ImageRequest):
                                 unit.reference_only = reference
+                                holder = certificate_holder(native)
+                                unit.native_holder = holder[1] if holder else ""
                             yield unit
                     if image:
                         raster.unlink(missing_ok=True)

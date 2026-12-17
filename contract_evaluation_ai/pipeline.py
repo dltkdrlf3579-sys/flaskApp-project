@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from threading import Lock
@@ -8,7 +9,7 @@ from typing import Any
 
 from .api_capacity import llm_parallelism
 from .assessment_documents import prepare_document
-from .applicability import ITEM_ROWS, item_scope, read_declaration
+from .applicability import ITEM_ROWS, RISK_SUBCONTRACT, item_scope, read_declaration
 from .clients import create_llm_client, create_text_extractor
 from .evidence import evaluate_item
 from .manual import parse_active_manual_items
@@ -55,6 +56,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     if "selected_ids" in settings:
         items = [item for item in items if item["item_id"] in settings["selected_ids"]]
     extractor = create_text_extractor(config)
+    extractor.company_name = metadata.get("company_name") or ""
     extractor.reserve_run_call = image_call_reserver(job_id)
     client = create_llm_client(config)
     concurrency = llm_parallelism(config)
@@ -133,15 +135,24 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     declarations = {}
     declaration_error = ""
     use_scope = mode == "internal" and bool(scope_prompt)
-    if use_scope and any(item["item_id"] in ITEM_ROWS for item in items):
+    if use_scope and any(item["item_id"] in ITEM_ROWS or item.get("risk_rows") for item in items):
         _update_progress(job_id, evaluation_id, "classifying", total, total, "법적 대상 여부 확인서를 대조합니다.")
         try:
             declarations = read_declaration(documents, client, scope_prompt, limit, metadata)
+        except RunOwnershipLost:
+            raise
         except Exception as exc:
             if getattr(exc, "status_code", None) in (401, 403):
                 raise
             logging.exception("계약평가 법적 대상 여부 확인서 판독 실패")
             declaration_error = " · 확인서 판독 실패"
+    completed_items = 0
+
+    def risk_progress(key, count, maximum):
+        with progress_lock:
+            _update_progress(job_id, evaluation_id, "scoring", completed_items, len(items),
+                             f"위험성평가 {count}/{maximum} · {key} 대조 종료")
+
     def score(item):
         scope = None
         try:
@@ -152,13 +163,27 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                               satisfied_requirements=[], missing_requirements=[], confidence=None)
             else:
                 context = dict(metadata, legal_scope=scope[1]) if scope else metadata
-                result = evaluate_item(item, item_records(documents, item["item_id"]), client, settings, limit,
-                                       unknown or item["item_id"] in uncertain, metadata=context)
+                options = settings
+                limited = unknown or item["item_id"] in uncertain
+                if item["item_id"] == "EHS-11":
+                    limited |= partial or any(doc.get("sampled") for doc in documents)
+                    options = dict(settings, _full_search_files=total)
+                if item.get("risk_rows"):
+                    manifest = next((d.get("extracted_text_path") for d in documents if d.get("extracted_text_path")), None)
+                    options = dict(settings, _risk_progress=risk_progress, _risk_workers=concurrency,
+                                   _risk_cache=(Path(manifest).parent, job_id) if manifest else None)
+                    if use_scope:
+                        # Row 5 controls R10 only. Never skip the whole 15-point item.
+                        options["_r10_scope"] = item_scope(RISK_SUBCONTRACT, declarations)
+                result = evaluate_item(item, item_records(documents, item["item_id"]), client, options, limit,
+                                       limited, metadata=context)
                 if scope:
                     if result["status"] == "not_applicable" and item["item_id"] not in ("EHS-16", "EHS-17"):
                         result.update(status="review_required", score=None, reason="확인서의 대상 표시와 채점 응답이 상충합니다.")
                     result["reason"] = scope[1] + " · " + result["reason"]
                     result["evidence"].extend(scope[2])
+        except RunOwnershipLost:
+            raise
         except Exception as exc:
             logging.exception("계약평가 항목 대조 실패: %s", item["item_id"])
             if isinstance(exc, RuntimeError) and "인증" in str(exc):
@@ -176,8 +201,10 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     for done, (index, result) in enumerate(_completed_tasks(items, concurrency, score), 1):
         review |= result["status"] == "review_required"
         _save_item_result(job_id, evaluation_id, result)
-        _update_progress(job_id, evaluation_id, "scoring", done, len(items),
-                         f"{items[index]['item_name']} 근거 대조 종료")
+        with progress_lock:
+            completed_items = done
+            _update_progress(job_id, evaluation_id, "scoring", done, len(items),
+                             f"{items[index]['item_name']} 근거 대조 종료")
     status = "review_required" if review else "completed"
     if not documents or (not usable and mode == "internal"):
         status = "failed"
@@ -343,7 +370,7 @@ def _save_item_result(
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-evidence-v1",
+                "contract-ehs-evidence-v2",
             ),
         )
         conn.commit()

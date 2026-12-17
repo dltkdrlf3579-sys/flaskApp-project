@@ -54,16 +54,18 @@
             {% if state %}<strong class="item-status{{ ' in-progress' if item.status == 'grading' else '' }}">{{ state }}</strong>{% endif %}
             {% if origin and origin.revision != evaluation.revision %}<small>이전 자료 기준</small>{% endif %}
             {% if item.reason %}<div>{{ item.reason }}</div>{% endif %}
-            {% if item.item_id == 'EHS-09' and item.satisfied_requirements %}<details><summary>위험성평가 세부 판정</summary><ul>{% for judgement in item.satisfied_requirements %}<li>{{ judgement }}</li>{% endfor %}</ul></details>{% endif %}
+            {% if item.item_id == 'EHS-09' and item.satisfied_requirements %}<details data-detail-key="{{ item.item_id }}:risk"><summary>위험성평가 세부 판정</summary><ul>{% for judgement in item.satisfied_requirements %}<li>{{ judgement }}</li>{% endfor %}</ul></details>{% endif %}
             {% if item.missing_requirements %}<ul>{% for missing in item.missing_requirements %}<li>{{ missing }}</li>{% endfor %}</ul>{% endif %}
-            {% if item.evidence %}<details><summary>근거 {{ item.evidence|length }}건</summary><ul>
+            {% if item.evidence %}<details data-detail-key="{{ item.item_id }}:evidence"><summary>근거 {{ item.evidence|length }}건</summary><ul>
                 {% for ev in item.evidence %}<li>{% if ev is mapping %}
                     <strong>{{ ev.condition or ev.work or '' }}</strong>
                     {{ [ev.work, ev.risk, ev.measure, ev.status]|select|join(' · ') }} {{ ev.evidence_summary or ev.summary or '' }}
                     {% for source in evidence_inputs.get(source_job, []) if source.id|string == ev.file_id|string %}
                         {% if not source.download_url %}<small>{{ source.file_name }} {{ ev.location or '' }} (삭제된 첨부)</small>
-                        {% elif ev.unit_key %}<a target="_blank" rel="noopener" href="{{ url_for('contract_evaluation.contract_evaluation_unit', evaluation_id=evaluation.evaluation_id, job_id=source_job, attachment_id=source.id, unit_key=ev.unit_key) }}">{{ source.file_name }} {{ ev.location or '' }}</a>
-                        {% else %}<a href="{{ source.download_url }}">{{ source.file_name }} {{ ev.location or '' }}</a>{% endif %}
+                        {% else %}
+                        {% set source_url = url_for('contract_evaluation.contract_evaluation_unit', evaluation_id=evaluation.evaluation_id, job_id=source_job, attachment_id=source.id, unit_key=ev.unit_key) if ev.unit_key else source.download_url %}
+                        <a data-evidence-popup target="_blank" rel="noopener" href="{{ source_url }}">{{ source.file_name }} {{ ev.location or '' }}</a>
+                        {% endif %}
                     {% endfor %}
                 {% else %}{{ ev }}{% endif %}</li>{% endfor %}
             </ul></details>{% endif %}
@@ -74,26 +76,26 @@
     {% for item in item_results %}{% set _ = results.update({item.item_id: item}) %}{% endfor %}
     <div class="result-table-wrapper">
         <table class="result-table" aria-label="계약EHS평가 Self-Check Sheet">
-            <colgroup><col class="major"><col class="number"><col class="middle"><col class="minor"><col class="number"><col class="assessment"><col class="points"><col class="points"><col></colgroup>
+            <colgroup><col class="major"><col class="number"><col class="middle"><col class="minor"><col class="number"><col class="assessment"><col class="points"><col class="score-column"><col></colgroup>
             <thead><tr>
                 {% for label in ['대분류','NO','중분류','소분류','NO','평가','배점','점수','판정 사유'] %}
                 <th scope="col">{{ label }}</th>{% endfor %}
             </tr></thead>
             <tbody id="item-result-body">
-                {% for number, categories, assessment, na, allocation in sheet_rows %}
+                {% for number, categories, assessment, separate_check, allocation in sheet_rows %}
                 {% set item_id = 'EHS-%02d'|format(number) %}
                 {% set item = results.pop(item_id, none) %}
                 <tr data-item-id="{{ item_id }}">
                     {% for label, span in categories %}<td rowspan="{{ span }}" class="sheet-category">{{ label }}</td>{% endfor %}
                     <td>{{ number }}</td><th scope="row">{{ assessment }}</th>
-                    <td class="sheet-allocation">{% if na or not job %}{{ allocation }}{% elif item and item.max_score is not none %}{{ allocation if allocation is string else '%g'|format(item.max_score) }}{% endif %}</td><td class="sheet-score">{{ 'NA' if na else score(item) }}</td>
-                    <td class="sheet-reason">{{ '제출 증빙 평가 대상 외' if na else reason(item) }}</td>
+                    <td class="sheet-allocation">{% if separate_check or not job %}{{ allocation }}{% elif item and item.max_score is not none %}{{ allocation if allocation is string else '%g'|format(item.max_score) }}{% endif %}</td><td class="sheet-score">{% if separate_check %}<strong class="separate-check">별도확인</strong>{% else %}{{ score(item) }}{% endif %}</td>
+                    <td class="sheet-reason">{{ '대시보드 등에서 별도로 확인 필요' if separate_check else reason(item) }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
         </table>
     </div>
-    {% if results %}<details class="grading-note"><summary>체크시트 외 채점 결과</summary>
+    {% if results %}<details class="grading-note" data-detail-key="extra"><summary>체크시트 외 채점 결과</summary>
         {% for item in results.values() %}<div><strong>{{ item.item_name }}</strong> {{ score(item) }} {{ reason(item) }}</div>{% endfor %}
     </details>{% endif %}
 </section>

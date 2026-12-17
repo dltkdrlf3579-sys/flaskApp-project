@@ -22,7 +22,7 @@ SAMPLES = {
     7: "관리감독자 선임증 및 교육이수증",
     8: "안전관리자 선임증 및 수료증",
     9: "위험성평가 교육 참여와 점검결과, 감소대책 현장사진",
-    10: "안전보건관리책임자 현장점검일지 작성자와 조직도 일치",
+    10: "조직도 안전보건관리책임자 시험자A, 현장점검일지 점검자 시험자A",
     11: "관리감독자 현장점검일지 2026-12-01",
     13: "신규 입사자 이수자 명단, 채점된 답안 및 작업별 교안",
     14: "정기교육 대상 3인 전원 교육 이수 시간 기록",
@@ -72,6 +72,7 @@ def test_each_sheet_row(number, sheet, tmp_path, monkeypatch):
                                     work="" if number == 9 else "해당 없음") for role in roles])
         assert FIELDS[key] in payload and SAMPLES[number] in payload
         return dict(item_id=key, status="scored", score=str(item["max_score"]),
+                    organization_person="시험자A", inspector_person="시험자A",
                     reason="핵심값 확인", evidence=[dict(file_id=0)],
                     certificates=[dict(system="ISO 45001", expiry_text="2028-01-01", file_id=0)])
 

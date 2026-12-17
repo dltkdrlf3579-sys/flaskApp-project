@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from .assessment_documents import evidence_records
 from .evidence import _pack, _wire
+from .run_store import RunOwnershipLost
 
 
 CATALOG = {f"EHS-{number:02d}" for number in range(1, 26)}
@@ -47,6 +48,8 @@ def _route(client, instruction, rows, limit):
             matches = None
             try:
                 matches = _matches(client.route_sources(instruction, _wire(payload)), len(batch))
+            except RunOwnershipLost:
+                raise
             except Exception as exc:
                 if getattr(exc, "status_code", None) in (401, 403):
                     raise RuntimeError("사내 분류 API 인증 설정을 확인하세요.") from exc
@@ -81,7 +84,7 @@ def index_document(client, doc, hints, items, settings, limit):
         return
     manifest = Path(doc["extracted_text_path"])
     instruction = prompt + BODY_TASK + _wire(hints)
-    identity = ["routing-v1", instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
+    identity = ["routing-v2", instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
     cache = manifest.with_suffix("." + sha256(_wire(identity).encode()).hexdigest() + ".routes")
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
@@ -91,7 +94,7 @@ def index_document(client, doc, hints, items, settings, limit):
             return
     except (OSError, ValueError):
         pass
-    rows = (dict(source=r["unit_key"], location=r["location"][:120], text=r["text"])
+    rows = (dict(source=r["unit_key"], location=r["location"][:120], text=r["text"], context=r["context"])
             for r in evidence_records([doc]))
     routes, complete = _route(client, instruction, rows, limit)
     doc["unit_routes"] = routes
@@ -118,5 +121,8 @@ def item_records(documents, item_id):
         routes = doc.get("unit_routes", {})
         for row in evidence_records([doc]):
             ids = routes.get(row["unit_key"])
-            if item_id not in CATALOG or not ids or item_id in ids or item_id in doc["filename_candidates"]:
+            if (item_id == "EHS-11" or item_id not in CATALOG or not ids or item_id in ids
+                    or item_id in doc.get("filename_candidates", [])
+                    or (item_id == "EHS-10" and ({"EHS-05", "EHS-06"}.intersection(ids)
+                        or any(t in row["text"] for t in ("위임", "대리서명", "대리점검"))))):
                 yield row

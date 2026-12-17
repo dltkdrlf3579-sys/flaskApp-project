@@ -86,6 +86,7 @@ def test_long_pdf_scans_text_for_key_pages_before_image_calls(tmp_path, reader):
     assert doc["sampled"] and "13/100" in doc["warnings"][0]
     assert len(reader.analysis_client.calls) == 13
     assert {"1쪽", "73쪽", "100쪽"}.issubset(reader.analysis_client.calls)
+    assert len([r for r in evidence_records([doc]) if r["kind"] == "text"]) == 100
     assert any(r["location"] == "73쪽" and "ISO 45001" in r["text"] for r in evidence_records([doc]))
     reused = prepare_document(reader, attachment, "test", {}, lambda n: None)
     assert reused["reused"] and reused["sampled"]

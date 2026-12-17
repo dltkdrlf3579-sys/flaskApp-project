@@ -325,7 +325,8 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         html = client.get(f"/contract-evaluation/{evaluation}?job_id={first}&popup=1")
         page = html.get_data(as_text=True)
         assert html.status_code == 200 and "설치 완료 1" in page and "설치 예정 29" not in page
-        assert page.count('class="sheet-score">NA</td>') == 4
+        assert page.count('class="separate-check">별도확인</strong>') == 4
+        assert page.count('대시보드 등에서 별도로 확인 필요') == 4
         assert all(f'value="{item_id}" checked' not in page for item_id in fixed_na)
         assert 'id="attempt-select"' not in page and page.count('class="attachments-table ') == 1
         panel = client.get(f"/contract-evaluation/{evaluation}?panel=grading").json
@@ -503,6 +504,46 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         queued = recreated.json["evaluation_id"]
         assert client.delete(stop_url, json={queued: 1}).status_code == 200
         assert worker._claim_next_job() is None
+
+        # Real PDF rendering, job snapshot, worker claim and JSONB persistence. Only AI is simulated.
+        from PIL import Image
+        from test_contract_aggregation import Model
+        from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor
+        import json
+
+        class Gateway(Model):
+            def route_sources(self, instruction, payload):
+                return dict(routes=[dict(source=r["source"], items=[13]) for r in json.loads(payload)])
+
+            def analyze(self, path, name, mime, context):
+                with Image.open(path) as image:
+                    image.verify()
+                position = context["location"]
+                return dict(markdown=f"대상|U{position}|2026-01-02|8시간|신규 1회 이수 " + "교육" * 60,
+                            status="ok")
+
+        gateway = Gateway()
+        pdf = BytesIO()
+        pictures = [Image.new("RGB", (120, 80), (i * 10, 30, 60)) for i in range(22)]
+        pictures[0].save(pdf, "PDF", save_all=True, append_images=pictures[1:])
+        pdf.seek(0)
+        with monkeypatch.context() as patch:
+            for section in ("CONTRACT_TEXT_EXTRACTOR", "CONTRACT_LLM"):
+                patch.setitem(config[section], "mode", "internal")
+            patch.setattr(pipeline, "create_text_extractor", lambda cfg: HybridDocumentTextExtractor(cfg, gateway))
+            patch.setattr(pipeline, "create_llm_client", lambda cfg: gateway)
+            submitted = client.post(base, data={"title": "분할 통합", "business_number": "012-34-56789",
+                                               "files": (pdf, "첨부.pdf")})
+            assert submitted.status_code == 201
+            worker._execute_claim(worker._claim_next_job())
+            job = submitted.json["job_id"]
+            key = submitted.json["evaluation_id"]
+            data = client.get(f"{base}/{key}/ai-status?job_id={job}").json
+            training = next(r for r in data["item_results"] if r["item_id"] == "EHS-13")
+            assert training["status"] == "scored" and float(training["score"]) == 3, training["reason"]
+            assert gateway.reduced >= 1 and len(training["evidence"]) == 22
+            assert {e["location"] for e in training["evidence"]} == {f"{i}쪽" for i in range(1, 23)}
+            assert client.delete(stop_url, json={key: 1}).status_code == 200
 
         # Logging failures (e.g. a missing INSERT grant after migration) must not
         # abort the rest of the transaction after successful filesystem changes.

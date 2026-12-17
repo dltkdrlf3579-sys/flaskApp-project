@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import re
 from pathlib import Path
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
@@ -201,11 +202,31 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
 
 def evidence_records(documents):
     for doc in documents:
+        header, last, series = "", 0, None
         with Path(doc["extracted_text_path"]).open(encoding="utf-8") as stream:
             for line in stream:
                 unit = json.loads(line)
+                page = re.match(r"(page|xl-print)-(\d+)-", unit["unit_key"])
+                context = ""
+                if page:
+                    number = int(page[2])
+                    section = (page[1], unit["location"].partition(" · 인쇄")[0] if page[1] == "xl-print" else "",
+                               bool(unit.get("reference_only")))
+                    if section != series or number not in (last, last + 1) or unit["status"] == "failed":
+                        header = ""
+                    text = unit["text"]
+                    headings = ("항목", "목표", "계획", "기한", "실적", "담당", "성명", "교육일", "시간", "서명")
+                    title = next((s for s in text.splitlines()[:4] if sum(t in s for t in headings) >= 2), "")
+                    if title:
+                        header = unit["location"] + " " + title[:140]
+                    elif header and (re.search(r"\||\t|\d+\s*[%월]|^\s*\d+[.)]", text) or "계속" in text):
+                        context = header
+                    elif number != last:
+                        header = ""
+                    last, series = number, section
                 if unit["status"] != "failed" and unit["text"].strip():
                     yield dict(source=unit["unit_key"], unit_key=unit["unit_key"], kind=unit["kind"],
+                               context=context,
                                location=unit["location"], text=unit["text"], preview=unit.get("preview"),
                                reference_only=bool(unit.get("reference_only")),
                                file_name=doc["file_name"], file_id=doc["file_id"])

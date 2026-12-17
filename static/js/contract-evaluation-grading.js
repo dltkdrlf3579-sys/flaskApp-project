@@ -3,6 +3,7 @@
     const dialog = document.getElementById('grading-dialog');
     const feedback = document.getElementById('grading-feedback');
     const panel = () => document.getElementById('grading-panel');
+    const expanded = new Set();
     let requestKey = config.key;
     let submitting = false;
     let timer;
@@ -11,6 +12,52 @@
         feedback.textContent = message;
         feedback.hidden = !message;
     }
+
+    function replacePanel(html) {
+        const current = panel();
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        const next = template.content.querySelector('#grading-panel');
+        if (!next) throw new Error();
+
+        // A regrade can temporarily omit an item's evidence. Remember the user's last choice.
+        const selector = 'details[data-detail-key]';
+        for (const detail of current.querySelectorAll(selector)) {
+            if (detail.open) expanded.add(detail.dataset.detailKey);
+            else expanded.delete(detail.dataset.detailKey);
+        }
+        let restoreFocus;
+        const focused = document.activeElement;
+        for (const detail of next.querySelectorAll(selector)) {
+            detail.open = expanded.has(detail.dataset.detailKey);
+            if (focused.matches('summary') && focused.parentElement.dataset.detailKey === detail.dataset.detailKey) {
+                restoreFocus = detail.querySelector('summary');
+            }
+        }
+        const scrollLeft = current.querySelector('.result-table-wrapper').scrollLeft;
+        current.replaceWith(next);
+        next.querySelector('.result-table-wrapper').scrollLeft = scrollLeft;
+        restoreFocus?.focus({preventScroll: true});
+    }
+
+    document.addEventListener('click', event => {
+        const link = event.target.closest('#grading-panel a[data-evidence-popup]');
+        if (!link || event.defaultPrevented || event.button !== 0 ||
+            event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        const width = Math.min(1100, screen.availWidth);
+        const height = Math.min(850, screen.availHeight);
+        const options = [
+            'popup=yes', 'resizable=yes', 'scrollbars=yes', `width=${width}`, `height=${height}`,
+            `left=${Math.round((screen.availWidth - width) / 2)}`,
+            `top=${Math.round((screen.availHeight - height) / 2)}`
+        ].join(',');
+        const child = window.open('', '_blank', options);
+        if (!child) return; // Retain the link's native new-tab behavior if popups are blocked.
+        event.preventDefault();
+        child.opener = null;
+        child.location.replace(link.href);
+        child.focus();
+    });
 
     async function refresh() {
         clearTimeout(timer);
@@ -22,7 +69,7 @@
             }
             if (!response.ok) throw new Error();
             const result = await response.json();
-            panel().outerHTML = result.html;
+            replacePanel(result.html);
             requestKey = result.grading_key;
             for (const file of result.files) {
                 const status = document.querySelector('[data-existing-id="' + file.id + '"] .assessment-status');

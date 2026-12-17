@@ -2,12 +2,17 @@
 import re
 
 from .assessment_documents import evidence_records
+from .aggregation import overflow
 from .evidence import _original_quote, _pack, _wire
+from .run_store import RunOwnershipLost
 
 
+RISK_SUBCONTRACT = "EHS-09:R10"
+SUBCONTRACT_ROWS = (5,)
 ITEM_ROWS = {
     "EHS-06": (1,), "EHS-10": (1,), "EHS-08": (2, 3), "EHS-15": (4,),
-    "EHS-16": (5,), "EHS-17": (5,), "EHS-19": (6,),
+    RISK_SUBCONTRACT: SUBCONTRACT_ROWS,
+    "EHS-16": SUBCONTRACT_ROWS, "EHS-17": SUBCONTRACT_ROWS, "EHS-19": (6,),
 }
 LABELS = {1: "안전보건관리책임자", 2: "안전관리자", 3: "보건관리자",
           4: "특별안전보건교육", 5: "하도사", 6: "특수건강검진"}
@@ -50,18 +55,44 @@ def _training_numbers(text):
     return tuple(sorted(numbers))
 
 
+def _read_batches(client, instruction, batches):
+    for group in batches:
+        pending = [group]
+        while pending:
+            batch = pending.pop()
+            payload = [dict(id=str(i), text=r["text"], location=r["location"], file=r["file_name"])
+                       for i, r in enumerate(batch)]
+            try:
+                response = client.read_facts(instruction, _wire(payload))
+            except RunOwnershipLost:
+                raise
+            except Exception as exc:
+                if not overflow(exc):
+                    raise
+                if len(batch) > 1:
+                    mid = len(batch) // 2
+                    pending.extend([batch[mid:], batch[:mid]])
+                else:
+                    row = batch[0]
+                    text = row["text"]
+                    if len(text) <= 64:
+                        raise
+                    mid = text.rfind("\n", len(text) // 4, 3 * len(text) // 4)
+                    mid = mid if mid > 0 else len(text) // 2
+                    pending.extend([[dict(row, text=text[mid:])], [dict(row, text=text[:mid])]])
+                continue
+            if not isinstance(response, dict) or not isinstance(response.get("rows"), list):
+                raise ValueError("확인서의 대상 여부 응답 누락")
+            yield batch, payload, response
+
+
 def read_declaration(documents, client, prompt, limit, company):
     rows = {}
     instruction = prompt + "\n평가 업체: " + _wire(company)
     budget = limit - len(instruction.encode("utf-8")) - 512
     if budget < 512:
         raise ValueError("법적 대상 여부 확인서 판독 요청 한도가 부족합니다.")
-    for batch in _pack(_declaration_records(documents), budget):
-        payload = [dict(id=str(i), text=r["text"], location=r["location"], file=r["file_name"])
-                   for i, r in enumerate(batch)]
-        response = client.read_facts(instruction, _wire(payload))
-        if not isinstance(response, dict) or not isinstance(response.get("rows"), list):
-            continue
+    for batch, payload, response in _read_batches(client, instruction, _pack(_declaration_records(documents), budget)):
         for entry in response["rows"]:
             if not isinstance(entry, dict):
                 continue
