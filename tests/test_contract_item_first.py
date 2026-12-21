@@ -339,12 +339,12 @@ def test_unreadable_document_is_not_absence(monkeypatch, tmp_path, cases):
     assert all(r["status"] == "review_required" and r["score"] is None for r in results.values())
 
 
-def test_missing_only_after_exhaustion(monkeypatch, tmp_path, cases):
+def test_selective_run_does_not_open_unrelated_files_to_prove_absence(monkeypatch, tmp_path, cases):
     run, calls, results, _ = setup_run(monkeypatch, tmp_path, cases,
         [("안전보건방침.pdf", POLICY)], [1,11,23])
-    assert run() == "completed"
-    assert calls == {0:1}
-    assert [results[key(i)]["score"] for i in (1,11,23)] == [0,0,-10]
+    assert run() == "review_required"
+    assert not calls
+    assert all(results[key(i)]["score"] is None for i in (1,11,23))
 
 
 def test_sheet_continuation_keeps_header_and_last_metric(monkeypatch, tmp_path, cases):

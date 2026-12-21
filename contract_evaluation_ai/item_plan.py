@@ -31,6 +31,18 @@ def primary_keys(name):
     return ids
 
 
+def previous_keys(attachment):
+    """Only a routing hint for the same immutable input, never a stored score."""
+    info = attachment.get("previous_routes")
+    if not isinstance(info, dict) or not attachment.get("file_sha256"):
+        return set()
+    ids = info.get("unit_candidates")
+    if not isinstance(ids, dict):
+        return set()
+    return {key for key, count in ids.items() if re.fullmatch(r"EHS-\d\d", key)
+            and isinstance(count, int) and count > 0}
+
+
 class DocumentBank:
     def __init__(self, attachments, pool, process, hints, *, selective):
         self.files = {str(a["id"]): a for a in attachments}
@@ -42,10 +54,16 @@ class DocumentBank:
         self.hints = hints
         self._inferred = None
         self.strong = {k: primary_keys(a["file_name"]) for k, a in self.files.items()}
+        self.previous = {k: previous_keys(a) for k, a in self.files.items()}
+        self.indexed = {k for k, a in self.files.items() if self.previous[k] and
+                        a["previous_routes"].get("unclassified_units") == 0 and
+                        not a["previous_routes"].get("sampled")}
         self.weak = {k: supplementary_ids(a["file_name"]) for k, a in self.files.items()}
         self.forms = {k for k, a in self.files.items() if form_name(a["file_name"])}
+        self.prior_forms = {k for k, a in self.files.items() if a.get("file_sha256") and
+                            isinstance(a.get("previous_routes"), dict) and a["previous_routes"].get("contains_declaration")}
         self.mixed = {k for k, a in self.files.items() if is_combined(a["file_name"])}
-        self.anonymous = {k for k in self.files if not self.strong[k]} - self.forms
+        self.anonymous = {k for k in self.files if not self.strong[k]} - self.forms - self.indexed
 
     def inferred(self):
         # No filename LLM call at all on a successful, already named selection.
@@ -69,12 +87,18 @@ class DocumentBank:
     def form_files(self):
         if not self.selective:
             return list(self.files)
-        return self.ordered(self.forms | self.mixed | (set() if self.forms else self.anonymous))
+        if self.forms or self.prior_forms:
+            return self.ordered(self.forms | self.prior_forms)
+        return self.ordered(self.mixed | {k for k in self.files if not self.strong[k] and
+                            (not self.weak[k] or re.search("확인|법적|대상여부", self.files[k]["file_name"]))})
 
     def primary(self, key):
         if not self.selective:
             return list(self.files)
         chosen = [k for k in self.files if key in self.strong[k] and k not in self.forms]
+        chosen += [k for k in self.files if key in self.previous[k] and not self.strong[k] and k not in self.forms]
+        if not chosen:
+            chosen = [k for k in self.files if k in self.anonymous and key in self.weak[k]]
         if not chosen and self.anonymous:
             hints = self.inferred()
             chosen = [k for k in self.anonymous if key in hints.get(k, ())]
@@ -87,9 +111,20 @@ class DocumentBank:
         # An AI filename guess is never sufficient to exclude a renamed/merged file.
         # Use a stable candidate list: a different I/O completion order must
         # not change which proofs are considered.
-        return [k for k in self.files if k not in used and (
-            k in self.anonymous or k in self.mixed or key in self.weak[k] or
-            key in self.strong[k] or (exhaustive and k not in self.forms))]
+        candidates = []
+        for k in self.files:
+            if k in used or k in self.forms:
+                continue
+            if k in self.mixed or key in self.strong[k] or key in self.previous[k]:
+                candidates.append(k)
+            elif k in self.indexed:
+                continue
+            elif k in self.anonymous and (not self.weak[k] or key in self.weak[k]):
+                candidates.append(k)
+            elif exhaustive and not used and not self.indexed and not self.anonymous and not self.mixed:
+                # No candidate at all on a first run. Verify absence before a missing-file penalty.
+                candidates.append(k)
+        return candidates
 
     def ready(self):
         with self.lock:

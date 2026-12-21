@@ -27,6 +27,28 @@ def _short(value, limit=55):
     return text if len(text) <= limit else text[:limit-1] + "…"
 
 
+def deduction_lines(details):
+    """Render both current deduction records and the older earned/maximum format."""
+    lines = []
+    for detail in details or ():
+        if not isinstance(detail, str):
+            continue
+        text = " ".join(detail.split())
+        match = re.fullmatch(r"R(?:10|[1-9]) (.+?) [−-]\d+(?:\.\d+)?점 · (.+)", text)
+        if match:
+            name, why = match.groups()
+        else:
+            old = re.fullmatch(r"R(?:10|[1-9]) (.+?) · ([\d]+(?:\.\d+)?)/(\d+)점 — (.+)", text)
+            if not old or Decimal(old[2]) >= Decimal(old[3]):
+                continue
+            name, why = old[1], re.sub(r" \([^()]*\.(?:pdf|xlsx|pptx|docx|jpe?g|png)\b.*\)$", "", old[4], flags=re.I)
+        why = re.sub(r"^(?:부적합|감점 사유|판정 사유)\s*[:：]\s*", "", why)
+        if not why.startswith(name):
+            why = f"{name} · {why}"
+        lines.append(_short(why, 56))
+    return lines
+
+
 def _confirmed(answer, cited):
     """Only charge a deduction backed by a quotation in the resolved sources."""
     raw = answer.get("deduction_quote")
@@ -111,7 +133,8 @@ def _judge(row, facts, client, guidance, prompt, limited, limit, cache, r10_scop
     instruction += ("\ng로 시작하는 ID는 여러 인용을 통합한 묶음이다. 전체 묶음을 합쳐 한 번만 판정한다."
                     " partial·fail은 실제 부족·위반이 확인될 때만 선택하고 JSON에 deduction_quote를 추가한다."
                     " 이 필드는 지적을 뒷받침하는 sources의 원문 구절 그대로다. 미발견·판독 실패는 review다."
-                    " reason은 해당 부적합 사실 한 가지를 50자 이내로 쓴다.")
+                    " 감점 reason은 해당 작업·대상과 구체적 결함 한 가지를 30자 안팎의 한 줄로 쓴다."
+                    " 항목명·배점·파일명·상투적 설명은 생략하고 필요한 경우 실제 사례를 괄호로 덧붙인다.")
     if limited:
         instruction += "\n표본·부분 판독이다. 근거 미발견만으로 감점하지 말고 불확실하면 review로 표시한다."
     if key == "R4":
@@ -236,7 +259,7 @@ def apply_risk_score(result, item, client, limit, prompt=None, *, limited=False,
         amount = Decimal(maximum) * (Decimal("0.5") if grade == "partial" else 1)
         deducted += amount
         deductions.append(f"{key} {name} −{amount:g}점 · {_short(reason)}")
-        details.append(deductions[-1])
+        details.append(f"{key} {name} −{amount:g}점 · {' '.join(reason.split())}")
     warnings = ["감점 미적용 · " + ", ".join(missing) + " 세부 판정 확인"] if missing else []
     if errors:
         warnings.append("AI 판독 오류 · " + ", ".join(errors) + " 감점 미적용")

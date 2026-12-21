@@ -91,6 +91,24 @@ def sessions(candidate, quote):
     return tuple(dict.fromkeys(records))
 
 
+def explicit_lesson(row):
+    """A short, already transcribed single-person record needs no second extraction."""
+    quote = row["text"].strip()
+    if len(quote) > 480 or row.get("reference_only") or row.get("status", "ok") != "ok":
+        return ()
+    text = compact(quote)
+    if (not COURSE.search(text) or "교육" not in text
+            or not re.search("이수완료|교육완료|수료완료|참석완료|교육실시", text)
+            or not re.search(r"교육내용[:：|].{2}", text)
+            or re.search("시험|교안|미달|부족|미참석|취소|예정|계획|명단|누적|총시간|합계|강사|결재|미확인", text)
+            or len(PERSON.findall(quote)) != 1 or not eligible(quote, row["file_name"], row["location"])):
+        return ()
+    records = sessions({}, quote)
+    if len(records) == 1 and records[0][0] and records[0][0][1] and records[0][1]:
+        return records
+    return ()
+
+
 def _jamo(syllable):
     block, final = divmod(ord(syllable) - 0xAC00, 28)
     initial, vowel = divmod(block, 21)

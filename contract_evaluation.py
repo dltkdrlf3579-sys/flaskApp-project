@@ -19,6 +19,7 @@ from db.rows import row_to_dict
 from contract_evaluation_ai.database import get_db_connection
 from contract_evaluation_ai.pending_uploads import cleanup_deleted_evaluations, cleanup_pending_uploads, cleanup_removed_attachments
 from contract_evaluation_ai.manual import parse_active_manual_items
+from contract_evaluation_ai.risk_score import deduction_lines
 from contract_evaluation_ai.settings import ALLOWED_EXTENSIONS, load_contract_ai_config, project_path, storage_settings
 from contract_evaluation_ai import JobRevisionConflict, queue_contract_evaluation_job
 from permission_helpers import enforce_permission, get_user_permission_level, is_super_admin
@@ -339,7 +340,12 @@ def _attachment_status(job, document, included: bool, same_company: bool) -> str
     if document and document["extraction_status"] in ("failed", "partial"):
         return "판독 실패" if document["extraction_status"] == "failed" else "확인 필요"
     if job["status"] in ("queued", "running"):
-        return "평가 대기" if job["status"] == "queued" else "평가 진행 중"
+        if not document:
+            return "평가 대기" if job["status"] == "queued" else "판독 대기"
+        if document["extraction_status"] == "reading":
+            return "판독 중"
+        info = document["classification_result"] or {}
+        return "판독본 재사용" if info.get("reused") else "판독 완료"
     if job["status"] == "failed":
         return "평가 중단"
     if not document and job["status"] in ("completed", "review_required"):
@@ -477,7 +483,21 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
         document = documents_by_id.get(attachment["id"])
         attachment["assessment_status"] = _attachment_status(job, document, attachment["id"] in included_ids, same_company)
         attachment["assessment_note"] = document["error_message"] if document and same_company else ""
+        info = (document["classification_result"] or {}) if document and same_company else {}
+        stats = info.get("montage")
+        if stats:
+            note = (f"모아보기 {stats['grid']} · {stats['batches']}묶음 {stats['pages']}쪽 중 "
+                    f"원본 판독 대상 {stats['pages'] - stats['skipped']}쪽 · 생략 {stats['skipped']}쪽")
+            if stats.get("fallback"):
+                note += f" · 선별 실패로 원본 전환 {stats['fallback']}묶음"
+            attachment["assessment_note"] = "\n".join(filter(None, (note, attachment["assessment_note"])))
+        elif info.get("reused"):
+            attachment["assessment_note"] = "기존 판독본 재사용"
 
+    results = [row_to_dict(row) for row in item_rows]
+    for item in results:
+        if item["item_id"] == "EHS-09" and item["status"] == "scored":
+            item["deductions"] = deduction_lines(item.get("satisfied_requirements"))
     return {
         "evaluation": evaluation,
         "attachments": attachments,
@@ -486,7 +506,7 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
         "inputs": inputs,
         "evidence_inputs": evidence_inputs,
         "documents": [row_to_dict(row) for row in document_rows],
-        "item_results": [row_to_dict(row) for row in item_rows],
+        "item_results": results,
     }
 
 

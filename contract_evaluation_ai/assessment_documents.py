@@ -16,6 +16,7 @@ from PIL import Image
 
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
 from .run_store import RunOwnershipLost
+from .guide import guide_ids
 
 
 def stream_sha256(stream):
@@ -136,6 +137,9 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
     directory = root / fingerprint
     directory.mkdir(exist_ok=True, parents=True)
     marker = directory / "complete.json"
+    # Refresh legacy health roster transcriptions only, keeping the original artifact directory.
+    profile = "general-roster-v1" if (getattr(extractor, "item_first", False)
+                                      and guide_ids(attachment["file_name"]) == {"EHS-18"}) else ""
     summary = None
     if marker.is_file():
         try:
@@ -143,7 +147,8 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
             manifest = directory / Path(saved["manifest"]).name
             # Older sampled manifests can mark fully searchable pages as incomplete.
             # Rebuild these only, keeping the per-image cache for genuine scans.
-            if not saved.get("sampled") and manifest.is_file() and manifest.stat().st_size == saved["size"]:
+            if (not saved.get("sampled") and saved.get("profile", "") == profile
+                    and manifest.is_file() and manifest.stat().st_size == saved["size"]):
                 summary = saved
         except (OSError, KeyError, ValueError, TypeError):
             pass
@@ -157,6 +162,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
         chars = 0
         warnings = []
         sampled = False
+        selection = {}
         def save(stream, unit):
             nonlocal chars, sampled
             sampled |= unit["kind"] == "coverage"
@@ -175,6 +181,14 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
                     path, attachment["file_name"], attachment.get("mime_type") or "",
                     attachment.get("description") or "", artifact_dir=preview_dir, source_format=detected
                 ), 1):
+                    if unit["kind"] == "selection":
+                        if not selection:
+                            selection.update(grid=unit["grid"], batches=0, pages=0, skipped=0, fallback=0)
+                        selection["batches"] += 1
+                        selection["pages"] += unit["count"]
+                        selection["skipped"] += unit["skipped"]
+                        selection["fallback"] += int(unit["fallback"])
+                        continue
                     save(stream, unit)
                     if index % 25 == 0:
                         on_progress(index)
@@ -189,7 +203,8 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
             raise ValueError("처리할 페이지 또는 영역이 없습니다.")
         if set(counts) == {"failed"}:
             raise ValueError(" · ".join(warnings) or "모든 페이지 또는 영역 판독에 실패했습니다.")
-        summary = dict(manifest=manifest.name, counts=dict(counts), chars=chars,
+        summary = dict(manifest=manifest.name, counts=dict(counts), chars=chars, profile=profile,
+                       montage=dict(selection),
                        size=manifest.stat().st_size, warnings=warnings, sampled=sampled)
         if set(counts) == {"ok"} and not sampled:
             tmp = directory / f"{key}.complete"
@@ -199,7 +214,8 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
                 file_name=attachment["file_name"], file_path=str(path), file_sha256=digest, file_size=size,
                 mime_type=mimetypes.guess_type("file." + detected.split("-")[0])[0] or "application/octet-stream",
                 extracted_text_path=str(manifest), extracted_char_count=summary["chars"],
-                counts=summary["counts"], warnings=summary["warnings"], sampled=summary.get("sampled", False), reused=reused)
+                counts=summary["counts"], warnings=summary["warnings"], sampled=summary.get("sampled", False),
+                montage={} if reused else summary.get("montage", {}), reused=reused)
 
 
 def evidence_records(documents, *, include_empty_previews=False):

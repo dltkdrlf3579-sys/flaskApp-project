@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ from .certificates import period
 from .guide import guide_ids
 from .quick_checks import SINGLE, single_proof, eligible, training_cues
 from .item_plan import is_combined, form_name
+from . import montage
 from .run_store import RunOwnershipLost, check_cancelled
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
@@ -196,6 +198,7 @@ class EvidenceReader:
         self.source_name = ""
         self.item_first = getattr(extractor, "item_first", False)
         self.target = None
+        self.montage_batches = self.montage_skipped = self.montage_fallbacks = 0
         client = extractor.analysis_client
         identity = [EVIDENCE_VERSION, client.mode, getattr(client, "url", ""), getattr(client, "model", ""),
                     getattr(client, "temperature", None)]
@@ -219,15 +222,20 @@ class EvidenceReader:
                 wait(remaining)
 
     def read(self, path, name, source_format=None):
+        spec = None
         if self.item_first and not is_combined(name) and not form_name(name):
             routes = guide_ids(name)
-            if len(routes) == 1 and routes <= SINGLE:
+            if callable(getattr(self.extractor.analysis_client, "select_pages", None)):
+                spec = montage.plan(self.config, routes)
+            if not spec and len(routes) == 1 and routes <= SINGLE:
                 self.target = next(iter(routes))
                 yield from self._until_proven(path, name, source_format)
                 return
-            if routes == {"EHS-13"}:
-                self.target = "EHS-13"
-        maximum = min(4, self.parallelism) if self.target == "EHS-13" else self.parallelism
+            if routes in ({"EHS-13"}, {"EHS-18"}):
+                self.target = next(iter(routes))
+                if self.target == "EHS-18":
+                    self.cache_tag += "-general-roster-v1"
+        maximum = self.parallelism
         timing = getattr(self.extractor, "request_times", None)
         cues = set()
         # Keep at most a pool-sized window of prepared work and preserve source order.
@@ -235,9 +243,10 @@ class EvidenceReader:
         pending = deque()
         error = None
         in_flight = 0
-        with self._pool(pending) as pool:
+        with self._pool(pending) as pool, closing(montage.screen(
+                self, self._source_units(path, name, source_format), pool, spec)) as units:
             try:
-                for unit in self._source_units(path, name, source_format):
+                for unit in units:
                     check_cancelled()
                     if isinstance(unit, ImageRequest):
                         pending.append(pool.submit(copy_context().run, self._decode_image, unit))
@@ -267,6 +276,9 @@ class EvidenceReader:
                 error = exc
             while pending:
                 yield from self._completed(pending.popleft())
+        if self.montage_batches:
+            logging.info("계약평가 모아보기 grid=%sx%s batches=%d skipped=%d fallback=%d",
+                         *spec[0], self.montage_batches, self.montage_skipped, self.montage_fallbacks)
         if error is not None:
             raise error
 
@@ -431,8 +443,11 @@ class EvidenceReader:
         finally:
             request.path.unlink(missing_ok=True)
 
+    def image_cache(self, request):
+        return self.output / f".ocr-{self.cache_tag}-{request.digest}.txt"
+
     def _image_result(self, request):
-        cache = self.output / f".ocr-{self.cache_tag}-{request.digest}.txt"
+        cache = self.image_cache(request)
         failure = ""
         text = ""
         if cache.is_file():
@@ -440,7 +455,7 @@ class EvidenceReader:
         if not text:
             try:
                 context = {"source": "document_image", "file_name": self.source_name,
-                           "location": request.location}
+                           "location": request.location, "target": self.target}
                 if getattr(self.extractor.analysis_client, "mode", "") == "internal":
                     with self.extractor.budget_lock:
                         self._check_budget()
@@ -511,8 +526,9 @@ class EvidenceReader:
                             native = ""
                         visual = _needs_image(page, native, certificate_page=(
                             total == 1 and not slides and sheet_sections is None))
-                        if (self.item_first and re.search("일반(?:건강)?검진", "".join(native.split()))
-                                and "암검진" in "".join(native.split()) and "수검완료" in native
+                        if (self.item_first and (self.target == "EHS-18" or (
+                                re.search("일반(?:건강)?검진", "".join(native.split())) and "암검진" in "".join(native.split())))
+                                and re.search(r"수검완료|미수검|대상아님", "".join(native.split()))
                                 and not re.search(r"\||\t", native)):
                             # A flattened table no longer identifies which of
                             # the cancer/general columns a completion belongs to.

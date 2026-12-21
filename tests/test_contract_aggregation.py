@@ -372,7 +372,7 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
     monkeypatch.setattr(pipeline, "image_call_reserver", lambda *a: None)
     monkeypatch.setattr(pipeline, "prepare_document", lambda reader, doc, *a: doc)
     monkeypatch.setattr(pipeline, "_upsert_document_success", lambda *a: None)
-    monkeypatch.setattr(pipeline, "_update_progress", lambda *a: progress.append(a[-1]))
+    monkeypatch.setattr(pipeline, "_update_progress", lambda *a: progress.append(a[5]))
     monkeypatch.setattr(pipeline, "finish_run", lambda *a, **kw: None)
     monkeypatch.setattr(pipeline, "_save_item_result", lambda j, e, r: results.update({r["item_id"]: r}))
     assert pipeline.run_contract_evaluation_job(7, "sample") == "completed"

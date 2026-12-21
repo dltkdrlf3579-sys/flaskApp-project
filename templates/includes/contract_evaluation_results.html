@@ -106,10 +106,20 @@
             {% set state = {'grading': ('재평가 중' if job.attempt > 1 else '평가 중'), 'grading_failed': '평가 실패', 'review_required': '검토 필요', 'not_applicable': '해당 없음', 'not_evaluated': '미평가'}.get(item.status) %}
             {% if state %}<strong class="item-status{{ ' in-progress' if item.status == 'grading' else '' }}">{{ state }}</strong>{% endif %}
             {% if origin and origin.revision != evaluation.revision %}<small>이전 자료 기준</small>{% endif %}
-            {% if item.reason %}<div>{{ item.reason }}</div>{% endif %}
-            {% if item.item_id == 'EHS-09' and item.satisfied_requirements %}<details data-detail-key="{{ item.item_id }}:risk"><summary>위험성평가 세부 판정</summary><ul>{% for judgement in item.satisfied_requirements %}<li>{{ judgement }}</li>{% endfor %}</ul></details>{% endif %}
+            {% set risk = item.item_id == 'EHS-09' and item.satisfied_requirements %}
+            {% if risk and item.deductions %}
+            <ol class="risk-deductions">{% for line in item.deductions %}<li><span title="{{ line }}">{{ line }}</span></li>{% endfor %}</ol>
+            {% elif item.reason %}<div>{{ item.reason }}</div>{% endif %}
+            {% if risk %}
+            {% if item.missing_requirements %}<small>일부 항목 확인 필요 · 근거 상세 참조</small>{% endif %}
+            <details data-detail-key="{{ item.item_id }}:evidence"><summary>근거 상세{% if item.evidence %} ({{ item.evidence|length }}건){% endif %}</summary>
+            {% if item.deductions and item.reason %}<strong>{{ item.reason.split(' / R')[0] }}</strong>{% endif %}
+            <ul>{% for judgement in item.satisfied_requirements %}<li>{{ judgement }}</li>{% endfor %}</ul>
+            {% endif %}
             {% if item.missing_requirements %}<ul>{% for missing in item.missing_requirements %}<li>{{ missing }}</li>{% endfor %}</ul>{% endif %}
-            {% if item.evidence %}<details data-detail-key="{{ item.item_id }}:evidence"><summary>근거 {{ item.evidence|length }}건</summary><ul>
+            {% if item.evidence %}
+            {% if not risk %}<details data-detail-key="{{ item.item_id }}:evidence"><summary>근거 {{ item.evidence|length }}건</summary>{% endif %}
+            <ul>
                 {% for ev in item.evidence %}<li>{% if ev is mapping %}
                     <strong>{{ ev.condition or ev.work or '' }}</strong>
                     {{ [ev.work, ev.risk, ev.measure, ev.status]|select|join(' · ') }} {{ ev.evidence_summary or ev.summary or '' }}
@@ -121,7 +131,8 @@
                         {% endif %}
                     {% endfor %}
                 {% else %}{{ ev }}{% endif %}</li>{% endfor %}
-            </ul></details>{% endif %}
+            </ul>{% endif %}
+            {% if item.evidence or risk %}</details>{% endif %}
         {% endif %}
     {% endmacro %}
 

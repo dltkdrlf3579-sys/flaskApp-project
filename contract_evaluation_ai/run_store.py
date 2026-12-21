@@ -149,6 +149,12 @@ def _snapshot_settings(config):
         raise ValueError("지원하지 않는 계약평가 API 모드입니다.")
     mode = next(iter(modes)) if len(modes) == 1 else "mixed"
     result = {"execution_mode": mode, "runtime": runtime}
+    # Store the selection policy separately. A full original transcription remains
+    # reusable regardless of which page-selection method a later request chooses.
+    from .montage import GROUPS, SECTION
+    result["montage"] = {"image_montage_mode": config.get(SECTION, "image_montage_mode", fallback="off")}
+    for kind, (_, default, _) in GROUPS.items():
+        result["montage"][kind + "_grid"] = config.get(SECTION, kind + "_grid", fallback=default)
     for key, option, filename in (
         ("manual_text", "manual_path", "evaluation_manual.md"),
         ("routing_prompt", "routing_prompt_path", "routing_prompt.md"),
@@ -343,9 +349,19 @@ def load_run_inputs(job_id, evaluation_id):
         if not snapshot:
             raise ValueError("접수 당시의 첨부 목록이 없습니다. 새 회차에서 평가해 주세요.")
         attachments = conn.execute(
-            """SELECT attachment_id AS id, file_name, file_path, mime_type, description, file_sha256
-               FROM contract_evaluation_job_inputs WHERE job_id = %s ORDER BY attachment_id""",
-            (job_id,),
+            """SELECT i.attachment_id AS id, i.file_name, i.file_path, i.mime_type, i.description,
+                      i.file_sha256, prior.classification_result AS previous_routes
+               FROM contract_evaluation_job_inputs i
+               LEFT JOIN LATERAL (
+                   SELECT d.classification_result FROM contract_evaluation_documents d
+                   WHERE d.evaluation_id = %s AND d.attachment_id = i.attachment_id
+                     AND d.job_id < i.job_id AND d.file_sha256 = i.file_sha256
+                     AND d.file_name = i.file_name AND d.extraction_status = 'completed'
+                     AND d.classification_status = 'indexed'
+                   ORDER BY d.job_id DESC LIMIT 1
+               ) prior ON TRUE
+               WHERE i.job_id = %s ORDER BY i.attachment_id""",
+            (evaluation_id, job_id),
         ).fetchall()
         return dict(snapshot["evaluation"], assessment_date=snapshot["assessment_date"]), [row_to_dict(row) for row in attachments], snapshot["settings"]
 

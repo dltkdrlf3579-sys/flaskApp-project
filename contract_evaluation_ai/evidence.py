@@ -376,7 +376,19 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
 
     short = planned and item["item_id"] in {"EHS-02", "EHS-03", "EHS-05", "EHS-21"}
     # File paths and hashes remain local. Only budget for actual prompt data.
-    batches = (_pack(_distinct_units(records), budget, project=_fact_input)
+    def unresolved():
+        for row in _distinct_units(records):
+            events = new_hire.explicit_lesson(row) if item["item_id"] == "EHS-13" else ()
+            if not events:
+                yield row
+                continue
+            scanned.add(row["file_id"])
+            fact, = _validated_facts({"facts": [{"source": "0", "quote": row["text"]}]}, [row],
+                                     risk_links=False, training=True)
+            fact.update(hire_sessions=events, met=(1,))
+            facts.append(fact)
+
+    batches = (_pack(unresolved(), budget, project=_fact_input)
                if planned else _pack(records, budget))
     for batch, response, failure in ordered_packets(client, batches, read_one, first_alone=short):
         scanned.update(row["file_id"] for row in batch)

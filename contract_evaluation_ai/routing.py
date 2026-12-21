@@ -9,6 +9,7 @@ import re
 from uuid import uuid4
 
 from .assessment_documents import evidence_records
+from .applicability import _form_record
 from .evidence import _pack, _wire
 from .guide import SEPARATE, guide_ids, supplementary_ids
 from .packets import ordered_packets
@@ -102,6 +103,10 @@ def index_document(client, doc, hints, items, settings, limit):
                 isinstance(ids, list) and all(isinstance(i, str) and i in CATALOG for i in ids)
                 for ids in saved[group].values()) for group in ("primary", "secondary")):
             doc.update(unit_routes=saved["primary"], secondary_routes=saved["secondary"])
+            doc["contains_declaration"] = saved.get("contains_declaration")
+            if doc["contains_declaration"] is None and not guide_ids(doc["file_name"]):
+                doc["contains_declaration"] = any(_form_record(r) for r in evidence_records([doc])
+                                                  if not r.get("reference_only"))
             return
     except (OSError, ValueError, KeyError):
         pass
@@ -111,6 +116,8 @@ def index_document(client, doc, hints, items, settings, limit):
 
     def ambiguous():
         for r in evidence_records([doc]):
+            if not r.get("reference_only") and _form_record(r):
+                doc["contains_declaration"] = True
             key = r["unit_key"]
             text = r["text"]
             continuation = bool(r.get("context") or re.search(
@@ -165,7 +172,8 @@ def index_document(client, doc, hints, items, settings, limit):
     if complete:
         tmp = cache.with_suffix(f".{uuid4().hex}.tmp")
         try:
-            tmp.write_text(_wire(dict(primary=routes, secondary=secondary)), encoding="utf-8")
+            tmp.write_text(_wire(dict(primary=routes, secondary=secondary,
+                                      contains_declaration=bool(doc.get("contains_declaration")))), encoding="utf-8")
             tmp.replace(cache)
         except OSError:
             logging.warning("계약평가 영역 분류 캐시 저장 실패")
@@ -176,6 +184,7 @@ def index_document(client, doc, hints, items, settings, limit):
 def routing_summary(doc):
     routes = doc.get("unit_routes", {})
     return dict(filename_candidates=doc["filename_candidates"],
+                contains_declaration=bool(doc.get("contains_declaration")),
                 unit_candidates=dict(Counter(item for ids in routes.values() for item in ids)),
                 unclassified_units=sum(not ids for ids in routes.values()))
 

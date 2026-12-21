@@ -57,9 +57,15 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     metadata = {key: evaluation.get(key) for key in ("company_name", "business_number", "assessment_date")}
     if runtime_settings(config) != settings["runtime"]:
         raise ValueError("접수 후 판독 설정이 변경되었습니다. 현재 설정으로 새 회차를 실행하세요.")
+    if not config.has_section("CONTRACT_TEXT_EXTRACTOR"):
+        config.add_section("CONTRACT_TEXT_EXTRACTOR")
+    for name, value in settings.get("montage", {"image_montage_mode":"off"}).items():
+        if name in {"image_montage_mode", "training_grid", "inspection_grid", "risk_grid", "emergency_grid"}:
+            config.set("CONTRACT_TEXT_EXTRACTOR", name, value)
     items = parse_active_manual_items(settings["manual_text"])
     if not items or len({item["item_id"] for item in items}) != len(items):
         raise ValueError("평가 기준에 고유한 활성 항목이 필요합니다.")
+    partial_run = "selected_ids" in settings and len(settings["selected_ids"]) < len(items)
     if "selected_ids" in settings:
         items = [item for item in items if item["item_id"] in settings["selected_ids"]]
     extractor = create_text_extractor(config)
@@ -71,6 +77,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     packet_width = min(concurrency, positive_int(config, "CONTRACT_LLM", "packet_parallelism", concurrency))
     progress_lock = Lock()
     completed = 0
+    reused = 0
     total = len(attachments)
     limit = positive_int(config, "CONTRACT_LLM", "max_input_bytes", 16000)
     _update_progress(job_id, evaluation_id, "classifying", 0, total, "파일명으로 체크시트 후보 항목을 찾고 있습니다.")
@@ -96,17 +103,19 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             return read_file(attachment)
 
     def read_file(attachment):
-        nonlocal completed
+        nonlocal completed, reused
         check_cancelled()
         file_started = monotonic()
-        def report(stage, detail):
+        def report(stage, detail, starting=False):
             with progress_lock:
                 _update_progress(job_id, evaluation_id, "scoring" if completed_items else stage,
                                  completed_items, len(items),
-                                 f"평가 {completed_items}/{len(items)} · 첨부 {completed}/{total} · {attachment['file_name']} · {detail}")
+                                 f"평가 {completed_items}/{len(items)} · 첨부 {total}개 중 {len(bank.pending)}개 요청"
+                                 f" · 처리 {completed}개(재사용 {reused}개) · {attachment['file_name']} · {detail}",
+                                 attachment["id"] if starting else None)
 
         def progress(units):
-            report("extracting", f"{units}개 영역 판독")
+            report("extracting", f"{units}개 영역 판독" if units else "판독본 확인", not units)
         progress(0)
         try:
             doc = prepare_document(extractor, attachment, evaluation_id,
@@ -131,12 +140,15 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             _upsert_document_failure(job_id, evaluation_id, attachment, str(exc))
             return None
         routing = hints.get(doc["file_id"], [])
+        if not routing:
+            routing = sorted(bank.previous[doc["file_id"]])
         if not routing and doc["file_id"] not in bank.forms:
             routing = bank.inferred().get(doc["file_id"], [])
         index_document(client, doc, routing, items, settings, limit)
         _upsert_document_success(job_id, evaluation_id, doc)
         with progress_lock:
             completed += 1
+            reused += int(bool(doc.get("reused")))
         logging.info("계약평가 job=%s attachment=%s elapsed=%.2fs reused=%s stopped=%s",
                      job_id, attachment["id"], monotonic()-file_started, doc.get("reused"), doc.get("sampled"))
         return doc
@@ -185,12 +197,13 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
 
         def supplement():
             # This branch is never opened when primary evidence already suffices.
-            extra = bank.extra(key, opened, exhaustive=key in {"EHS-01", "EHS-11", "EHS-23"})
+            extra = bank.extra(key, opened, exhaustive=not partial_run and key in {"EHS-01", "EHS-11", "EHS-23"})
             more = bank.get(extra)
             opened.update(more)
             docs = [d for d in opened.values() if d]
             options["_late_incomplete"] = incomplete_for(key, more, hints)
-            options["_inventory_complete"] = bool(docs) and not (limited or options["_late_incomplete"]) and all(
+            covered = set(bank.files) <= set(opened) | bank.indexed | bank.forms
+            options["_inventory_complete"] = covered and bool(docs or bank.indexed) and not (limited or options["_late_incomplete"]) and all(
                 d.get("extracted_char_count") and d.get("unit_routes")
                 and all(ids or d.get("secondary_routes", {}).get(k) for k, ids in d["unit_routes"].items())
                 for d in docs) and len(docs) == len(opened)
@@ -266,11 +279,13 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             with progress_lock:
                 completed_items += 1
                 _update_progress(job_id, evaluation_id, "scoring", completed_items, len(items),
-                                 f"{items[index]['item_name']} 평가 완료 · 첨부 {completed}/{total}")
+                                 f"{items[index]['item_name']} 평가 완료 · 첨부 {total}개 중 {len(bank.pending)}개 요청"
+                                 f" · 처리 {completed}개(재사용 {reused}개)")
             logging.info("계약평가 job=%s item=%s elapsed=%.2fs status=%s",
                          job_id, result["item_id"], monotonic()-started, result["status"])
     prepared = bank.ready()
-    usable = any(d and d["extracted_char_count"] for d in prepared.values())
+    usable = any(d and d["extracted_char_count"] for d in prepared.values()) or (
+        selective and len(prepared) < total)
     review |= any(not d or set(d["counts"]) != {"ok"} for d in prepared.values())
     status = "review_required" if review else "completed"
     if not usable:
@@ -289,9 +304,18 @@ def _update_progress(
     current: int,
     total: int,
     message: str,
+    starting_attachment=None,
 ) -> None:
     conn = job_write_connection(job_id)
     try:
+        if starting_attachment is not None:
+            conn.execute(
+                """INSERT INTO contract_evaluation_documents
+                   (job_id, evaluation_id, attachment_id, file_name, file_path, file_sha256, extraction_status)
+                   SELECT job_id, %s, attachment_id, file_name, file_path, file_sha256, 'reading'
+                   FROM contract_evaluation_job_inputs WHERE job_id=%s AND attachment_id=%s
+                   ON CONFLICT (job_id, attachment_id) DO NOTHING""",
+                (evaluation_id, job_id, starting_attachment))
         conn.execute(
             """
             UPDATE contract_evaluation_jobs
@@ -355,7 +379,9 @@ def _upsert_document_success(
                 "completed" if set(document["counts"]) == {"ok"} else "partial",
                 document["extracted_text_path"],
                 document["extracted_char_count"],
-                {"counts": document["counts"], "reused": document["reused"], **routing_summary(document)},
+                {"counts": document["counts"], "reused": document["reused"],
+                 "sampled": document.get("sampled", False), "montage": document.get("montage", {}),
+                 **routing_summary(document)},
                 "\n".join(document["warnings"]) or None,
             ),
         )
