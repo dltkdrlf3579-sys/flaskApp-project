@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from time import monotonic
-from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from contextlib import nullcontext
@@ -162,9 +161,11 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         forms = bank.get(bank.form_files())
         docs = [d for d in forms.values() if d]
         try:
-            check_sub = any(i.get("risk_rows") or 5 in ITEM_ROWS.get(i["item_id"], ()) for i in items)
+            wanted = {row for i in items for row in ITEM_ROWS.get(i["item_id"], ())}
+            if any(i.get("risk_rows") for i in items):
+                wanted.add(5)
             rows = read_declaration(docs, client, scope_prompt, limit, metadata,
-                                    extractor if check_sub else None)
+                                    extractor, wanted)
             return rows, ""
         except RunOwnershipLost:
             raise
@@ -189,6 +190,11 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         context = dict(metadata, legal_scope=scope[1]) if scope else metadata
         selected = bank.primary(key)
         opened = bank.get(selected)
+        if (scope and scope[0] == "applicable" and 0 in item.get("allowed_scores", ())
+                and not item.get("evidence_only") and bank.missing_submission(key, opened)):
+            return dict(item_id=key, item_name=item["item_name"], max_score=item["max_score"],
+                        score=0, status="scored", reason="미제출", evidence=list(scope[2]),
+                        satisfied_requirements=[], missing_requirements=["미제출"], confidence=None)
         options = dict(settings, _item_first=selective)
         documents = [doc for doc in opened.values() if doc]
         limited = incomplete_for(key, opened, hints)
@@ -200,6 +206,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             extra = bank.extra(key, opened, exhaustive=not partial_run and key in {"EHS-01", "EHS-11", "EHS-23"})
             more = bank.get(extra)
             opened.update(more)
+            options["_no_candidates"] = not opened
             docs = [d for d in opened.values() if d]
             options["_late_incomplete"] = incomplete_for(key, more, hints)
             covered = set(bank.files) <= set(opened) | bank.indexed | bank.forms
@@ -214,9 +221,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         options["_supplement"] = supplement
         if item.get("risk_rows"):
             # Gather related files once. Never re-run the ten risk checks for a second pass.
-            manifest = next((d.get("extracted_text_path") for d in documents if d.get("extracted_text_path")), None)
-            options.update(_risk_progress=risk_progress, _risk_workers=concurrency,
-                           _risk_cache=(Path(manifest).parent, job_id) if manifest else None)
+            options["_risk_progress"] = risk_progress
             if needs_form:
                 options["_r10_scope"] = lambda: scope_for(RISK_SUBCONTRACT)
         result = evaluate_item(item, item_records(documents, key), client, options, limit,
@@ -251,6 +256,9 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                           satisfied_requirements=[], missing_requirements=["근거 대조를 마치지 못했습니다."], confidence=None)
         if mode != "internal":
             result.update(status="review_required", score=None)
+        if item["item_id"] == "EHS-18":
+            logging.info("계약평가 job=%s EHS-18 general-roster-v2 facts-v6 status=%s score=%s",
+                         job_id, result["status"], result["score"])
         return result
 
     # Item coordinators wait only for their own documents. Separate executor
@@ -468,7 +476,7 @@ def _save_item_result(
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-item-first-v4",
+                "contract-ehs-facts-v6",
             ),
         )
         conn.commit()

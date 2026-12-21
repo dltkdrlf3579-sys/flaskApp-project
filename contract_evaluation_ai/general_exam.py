@@ -22,6 +22,8 @@ DONE = re.compile(r"(?<!미)(?:수검완료|수검인원|수검자|수검|검진
 MARK = re.compile(r"수검완료|검진완료|미수검|미실시|대상아님|비대상|불명|판독불가")
 GENERAL = re.compile(r"일반(?:건강)?검진(?:(?:실시|수검|검진|완료)(?:여부|상태|결과)?)?")
 STATUS = re.compile(r"(?:실시|수검|검진|완료)(?:여부|상태|결과)")
+ROSTER_COLUMN = re.compile(r"일반(?:건강)?검진(?:실시|수검)(?:여부|상태)")
+OTHER_TEST = re.compile(r"암검진|위암|대장암|유방암|자궁경부암|간암|폐암|특수건강")
 
 
 def _normal(value):
@@ -63,9 +65,9 @@ def _pages(records):
     for variants in pages.values():
         native = variants.get("text") or variants.get("cells") or []
         raw = _normal("\n".join(r["text"] for r in native))
-        visual_column = any(re.search(r"일반(?:건강)?검진실시여부[:：]", _normal(r["text"]))
+        visual_column = any(ROSTER_COLUMN.search(compact(r["text"])) and MARK.search(_normal(r["text"]))
                             for r in variants.get("image", []))
-        flattened = ("암검진" in raw or visual_column) and not any(
+        flattened = (OTHER_TEST.search(raw) or visual_column) and not any(
             re.search(r"\||\t", r["text"]) for r in native)
         if native and not flattened and (DONE.search(raw) or MARK.search(raw)):
             yield native
@@ -103,7 +105,7 @@ def _column(cells, previous):
     return previous
 
 
-def _marks(line, col, cells):
+def _marks(line, col, cells, *, single_status=False):
     if "암검진" in line and "일반검진" not in line:
         return []
     if col is not None and not re.search("일반(?:건강)?검진", line):
@@ -126,6 +128,11 @@ def _marks(line, col, cells):
     line = re.split(r"암검진|위암|대장암|유방암|자궁경부암", _normal(line))[0]
     if DONE.search(line) or "미반영" in line:
         return []
+    if single_status and not OTHER_TEST.search(line) and len(MARK.findall(line)) == 1:
+        # Scans and PDF text often retain the row number or a masked name,
+        # but lose all column separators. Never guess across multiple exams.
+        if not re.search(r"합계|집계|총계|범례|예시|대상자수|미수검자|수검완료자", line):
+            return MARK.findall(line)
     if not re.search(r"일반검진|일반건강검진", line) and not re.fullmatch(
             r"(?:수검완료|검진완료|미수검|미실시|대상아님|비대상|불명|판독불가|[,|;/])+", line):
         return []
@@ -135,17 +142,22 @@ def _marks(line, col, cells):
 def _read_file(records, years, data, additions):
     pages = list(_pages(records))
     text = compact("\n".join(r["text"] for page in pages for r in page))
-    official = OFFICIAL.search(text) or (
-        re.search(r"건강검진대상자?명단", text) and re.search(r"일반(?:건강)?검진실시여부", text))
-    if "일반" not in text and "일반" not in records[0]["file_name"]:
-        return
+    label = records[0]["file_name"]
+    roster = bool(ROSTER_COLUMN.search(text) and MARK.search(text))
+    # A scan can omit the issuer's logo. Accept the actual status column,
+    # never a hospital supplement, free-standing count or filename alone.
+    official = OFFICIAL.search(text) or (roster and not re.search(r"병원|특수건강|자체집계", text))
+    if "일반" not in text and "일반" not in label:
+        return "일반검진 열 미확인"
     if not official and "공단미반영" not in text:
-        return
+        return "공단 명단 또는 일반검진 실시여부 열 미확인"
     body = _normal("|".join(r["text"] for page in pages for r in page))
     year = _year(body)
-    if not year and not YEAR.search(body):
-        label = records[0]["file_name"]
+    need_year = not year and not YEAR.search(re.sub(DATE, "", body))
+    if need_year:
         years_in_name = set(re.findall(r"(?<!\d)(20\d{2})(?!\d)", label))
+        if not years_in_name:
+            years_in_name = {"20" + n for n in re.findall(r"(?<!\d)(\d{2})\s*년", label)}
         if len(years_in_name) == 1:
             year = int(years_in_name.pop())
         elif "전년도" in label or "작년" in label:
@@ -153,6 +165,11 @@ def _read_file(records, years, data, additions):
         elif "올해" in label or "금년도" in label:
             year = years[1]
     stamp = _roster_date(body)
+    if need_year and not year and stamp != date.min and (AS_OF.search(body) or AS_OF_SUFFIX.search(body)):
+        year = stamp.year
+    if year not in years and (year or not any(str(y) in body for y in years)):
+        return "검진연도 미확인 또는 평가기간 밖"
+    single_status = bool(roster and not OTHER_TEST.search(text))
     col = None
     for page in pages:
         for row in page:
@@ -162,7 +179,7 @@ def _read_file(records, years, data, additions):
                 if not raw:
                     continue
                 title = _year(raw)
-                if title and re.search(r"대상|일반|건강검진|공단|수검완료|^20\d\d년도?$", raw):
+                if title and re.search(r"대상|일반|건강검진|검진[연년]도|공단|수검완료|^20\d\d년도?$", raw):
                     if year != title:
                         col = None
                     year = title
@@ -182,7 +199,7 @@ def _read_file(records, years, data, additions):
                 fields = _cells(line)
                 if not row.get("header_only"):
                     col = _column(fields, col)
-                    marks = _marks(line, col, fields)
+                    marks = _marks(line, col, fields, single_status=single_status)
                     if marks:
                         summary["marks"].append((row, marks))
                         continue
@@ -216,9 +233,12 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
     for row in records:
         docs[row.get("file_sha256") or row["file_id"]].append(row)
     data, additions = defaultdict(lambda: defaultdict(_summary)), defaultdict(list)
+    skipped = set()
     for group in docs.values():
         # Same original re-uploaded as another attachment is one file.
-        _read_file([r for r in group if r["file_id"] == group[0]["file_id"]], years, data, additions)
+        why = _read_file([r for r in group if r["file_id"] == group[0]["file_id"]], years, data, additions)
+        if why:
+            skipped.add(why)
     totals, done, stamps, exclusions = {}, {}, {}, {}
     unknown = 0
     for year in years:
@@ -263,6 +283,8 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
     if primary_only and (len(totals) < 2 or len(done) < 2):
         return review("두 연도 공단 자료 추가 대조")
     if not totals:
+        if skipped and not data:
+            return review("일반검진 · " + " · ".join(sorted(skipped)))
         return review("일반검진 실시여부 열에서 수검완료·미수검·대상아님을 확인할 수 없습니다." if docs else
                       "일반검진 공단 명단에 해당하는 판독 자료를 찾지 못했습니다.")
     if not totals[max(totals)]:

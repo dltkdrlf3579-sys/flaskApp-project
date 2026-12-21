@@ -18,6 +18,7 @@ from .packets import ordered_packets
 from . import criteria
 from . import general_exam
 from . import new_hire
+from . import worksheet
 from .quick_checks import short_result, certificate_page
 
 
@@ -212,8 +213,10 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
         if extra and result["score"] != 1:
             rows.extend(extra())
             result = general_exam.evaluate(item, rows, as_of, incomplete=incomplete or settings.get("_late_incomplete"))
+        if not rows and not (incomplete or settings.get("_late_incomplete")):
+            return worksheet.missing(item)
         return result
-    certificate = (key == "EHS-01" and "expiry_text" in item["manual_text"] and
+    certificate = (key == "EHS-01" and (planned or "expiry_text" in item["manual_text"]) and
                    client.mode == "internal" and not item.get("evidence_only") and
                    settings.get("execution_mode") != "mixed")
     if certificate:
@@ -236,6 +239,8 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
                 return direct
         if direct:
             return direct
+        if planned:
+            return worksheet.certificate_missing(item, candidates, incomplete)
         extra = None
         records = candidates
 
@@ -257,8 +262,11 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
             answer = fast(records)
             if answer and (not incomplete or answer["score"] == item["max_score"]):
                 return answer
+        if key == "EHS-23" and not records and not incomplete:
+            return worksheet.missing(item, -10)
 
-    if item.get("risk_rows") and settings.get("_item_first") and extra:
+    if planned and key in {"EHS-06", "EHS-07", "EHS-08", "EHS-09", "EHS-10", "EHS-13",
+                           "EHS-15", "EHS-16", "EHS-17", "EHS-20"} and extra:
         from itertools import chain
         records = chain(records, extra())
         extra = None
@@ -280,8 +288,15 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
                 return early
             extra = None
         incomplete |= settings.get("_late_incomplete", False)
-        result = _judge(item, list(facts), list(issues), scanned, client, settings,
-                        byte_limit, incomplete, metadata)
+        if planned:
+            # Rejected model citations are not transport failures. Do not veto
+            # valid, independently cited observations from the same document.
+            if any(f["role"] != "reference" for f in facts):
+                issues[:] = [s for s in issues if not s.endswith("인용 제외")]
+            result = worksheet.evaluate(item, facts, issues, settings, incomplete, metadata, client, byte_limit)
+        else:
+            result = _judge(item, list(facts), list(issues), scanned, client, settings,
+                            byte_limit, incomplete, metadata)
         if certificate and not issues and not incomplete and not facts and 0 in item["allowed_scores"]:
             if not rows and settings.get("_inventory_complete"):
                 result.update(status="scored", score=0, missing_requirements=[],
@@ -333,6 +348,8 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
     instruction += focus(item["item_id"], settings.get("classification_prompt", ""))
     if planned:
         instruction += criteria.instruction(item["item_id"], prompt_section(settings["classification_prompt"], "met"))
+        instruction += worksheet.instruction("EHS-09" if item.get("risk_rows") else item["item_id"])
+        instruction += "\n평가 기준일 " + str((metadata or {}).get("assessment_date") or "")
     instruction += ("\n이 항목의 핵심 문구·값만 짧게 원문 인용한다. 반복되는 같은 사실은 대표 근거만 남긴다. "
                     "판정과 무관한 직인 글자나 연번이 흐린 것은 결격 사유가 아니다. "
                     "context는 같은 파일 표제 참고용이다. 인용은 해당 source의 text에서만 한다. 상충 기록도 보존한다.")
@@ -374,7 +391,7 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
         except Exception as error:
             return batch, None, error
 
-    short = planned and item["item_id"] in {"EHS-02", "EHS-03", "EHS-05", "EHS-21"}
+    short = planned and item["item_id"] in {"EHS-02", "EHS-03", "EHS-05"}
     # File paths and hashes remain local. Only budget for actual prompt data.
     def unresolved():
         for row in _distinct_units(records):
@@ -405,7 +422,13 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                     try:
                         fact, = _validated_facts({"facts": [candidate]}, part,
                                                  risk_links=item["item_id"] == "EHS-09", training=training)
-                    except ValueError:
+                        if planned:
+                            worksheet.observations("EHS-09" if item.get("risk_rows") else item["item_id"], candidate, fact)
+                    except ValueError as exc:
+                        if planned and str(exc).startswith(("위험성평가 사실 코드", "조건 목록", "조건 번호")):
+                            if str(exc) not in issues:
+                                issues.append(str(exc))
+                            continue
                         source = str(candidate.get("source", "")) if isinstance(candidate, dict) else ""
                         if source.isascii() and source.isdigit() and len(source) <= 8 and int(source) < len(part):
                             origin = part[int(source)]
@@ -415,8 +438,6 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                         if note not in issues:
                             issues.append(note)
                         continue
-                    if planned and item["item_id"] in criteria.CHECKS:
-                        fact["met"] = criteria.tags(item["item_id"], candidate)
                     if item["item_id"] == "EHS-13":
                         fact["hire_sessions"] = new_hire.sessions(candidate, fact["evidence_summary"])
                     key = tuple(fact.values())
@@ -424,8 +445,8 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                         seen.add(key)
                         facts.append(fact)
                 if short and not issues:
-                    early = criteria.proven_result(item, facts)
-                    if early:
+                    early = worksheet.evaluate(item, facts, issues, settings, False, metadata, client, byte_limit)
+                    if early["score"] == item["max_score"]:
                         return early
             except RunOwnershipLost:
                 raise
@@ -469,10 +490,6 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
                 satisfied_requirements=[], missing_requirements=pending_notes + issues, confidence=None)
     if item.get("evidence_only") or client.mode == "mock" or settings.get("execution_mode") == "mixed":
         return result
-    if settings.get("_item_first") and not limited:
-        early = criteria.proven_result(item, facts)
-        if early:
-            return early
     if not candidate_count and not (item.get("risk_rows") and settings.get("_r10_scope")):
         if issues:
             result["reason"] = "판독 가능한 근거 부족 · " + issues[0]
@@ -598,10 +615,6 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
                 linked, note, proof = new_hire.linked_roster(verdict, by_id)
             if linked:
                 hours_ok, hours_note, hours_proof = linked, note, proof
-                if not limited:
-                    verified = criteria.proven_result(item, facts, linked=(linked, note, proof))
-                    if verified:
-                        return verified
         if status == "scored" and score == 0 and not new_hire.confirmed_failure(cited):
             result["reason"] = hours_note or "이수기록 대조 필요 · 교육 미이수 근거 미확인"
             return result

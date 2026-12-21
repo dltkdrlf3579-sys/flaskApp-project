@@ -138,8 +138,15 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
     directory.mkdir(exist_ok=True, parents=True)
     marker = directory / "complete.json"
     # Refresh legacy health roster transcriptions only, keeping the original artifact directory.
-    profile = "general-roster-v1" if (getattr(extractor, "item_first", False)
-                                      and guide_ids(attachment["file_name"]) == {"EHS-18"}) else ""
+    profile = ""
+    if getattr(extractor, "item_first", False):
+        from .item_plan import form_name
+        if detected == "pptx":
+            profile = "whole-slides-v1"
+        if form_name(attachment["file_name"]):
+            profile += "-scope-detail-v2"
+        elif guide_ids(attachment["file_name"]) == {"EHS-18"}:
+            profile += "-general-roster-v2"
     summary = None
     if marker.is_file():
         try:

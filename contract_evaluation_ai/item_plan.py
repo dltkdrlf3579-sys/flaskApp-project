@@ -59,7 +59,8 @@ class DocumentBank:
                         a["previous_routes"].get("unclassified_units") == 0 and
                         not a["previous_routes"].get("sampled")}
         self.weak = {k: supplementary_ids(a["file_name"]) for k, a in self.files.items()}
-        self.forms = {k for k, a in self.files.items() if form_name(a["file_name"])}
+        self.forms = {k for k, a in self.files.items() if form_name(a["file_name"])
+                      and not is_combined(a["file_name"])}
         self.prior_forms = {k for k, a in self.files.items() if a.get("file_sha256") and
                             isinstance(a.get("previous_routes"), dict) and a["previous_routes"].get("contains_declaration")}
         self.mixed = {k for k, a in self.files.items() if is_combined(a["file_name"])}
@@ -87,8 +88,9 @@ class DocumentBank:
     def form_files(self):
         if not self.selective:
             return list(self.files)
-        if self.forms or self.prior_forms:
-            return self.ordered(self.forms | self.prior_forms)
+        named = self.forms | {k for k in self.mixed if form_name(self.files[k]["file_name"])}
+        if named or self.prior_forms:
+            return self.ordered(named | self.prior_forms)
         return self.ordered(self.mixed | {k for k in self.files if not self.strong[k] and
                             (not self.weak[k] or re.search("확인|법적|대상여부", self.files[k]["file_name"]))})
 
@@ -130,10 +132,52 @@ class DocumentBank:
         with self.lock:
             return {k: t.result() for k, t in self.pending.items() if t.done()}
 
+    def missing_submission(self, key, opened):
+        """Called only after a positive declaration. Never penalise an unreadable candidate."""
+        if not self.files or not self.forms or not self.selective or any(
+                key in self.strong[fid] or key in self.previous[fid] for fid in self.forms):
+            return False
+        # A letter of appointment or a chart helps check the inspector's name,
+        # but by itself is not a site inspection log.
+        def supporting_only(fid, doc):
+            if key != "EHS-10" or fid in self.mixed:
+                return False
+            name = compact(self.files[fid]["file_name"])
+            if not re.search("조직도|선임|위임장|수료증", name) or key in self.weak[fid]:
+                return False
+            from .assessment_documents import evidence_records
+            return not any(key in supplementary_ids(row["text"]) for row in evidence_records([doc]))
+
+        def absent(group):
+            for fid, doc in group.items():
+                if (not doc or doc.get("sampled") or set(doc["counts"]) != {"ok"}
+                        or not doc.get("extracted_char_count") or not doc.get("unit_routes")):
+                    return False
+                if supporting_only(fid, doc):
+                    continue
+                if key in self.strong[fid] or key in self.weak[fid] or key in self.previous[fid]:
+                    return False
+                for unit, ids in doc["unit_routes"].items():
+                    if not ids or key in ids or key in doc.get("secondary_routes", {}).get(unit, ()):
+                        return False
+            return True
+
+        if not absent(opened):
+            return False
+        # Extra files are shared with the ordinary evidence search, even if this
+        # check cannot decide. An unknown filename must not be a zero by itself.
+        more = self.get(self.extra(key, opened))
+        opened.update(more)
+        return absent(more)
+
 
 def incomplete_for(key, documents, hints):
     for fid, doc in documents.items():
-        if doc and set(doc["counts"]) == {"ok"} and not doc.get("sampled"):
+        # A validated montage decision skipped irrelevant pages deliberately.
+        # A different item's early stop is not complete coverage of this one.
+        if doc and set(doc["counts"]) == {"ok"} and (
+                not doc.get("sampled") or (doc.get("montage", {}).get("skipped")
+                                          and doc.get("extracted_char_count") and key in hints.get(fid, ()))):
             continue
         possible = set(hints.get(fid, ()))
         if doc:

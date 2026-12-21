@@ -103,7 +103,8 @@ def test_sufficient_finding_never_opens_next_file(cases, n, text, points):
 ])
 def test_no_shortcut_from_invalid_values(cases, n, text):
     assert not single_proof(key(n), text, "첨부.pdf", DAY)
-    assert grade(cases, n, [unit(text)], FakeAI())["score"] is None
+    expected = None if n == 18 else 0
+    assert grade(cases, n, [unit(text)], FakeAI())["score"] == expected
 
 
 def test_policy_single_round_and_missing_condition(cases):
@@ -111,7 +112,7 @@ def test_policy_single_round_and_missing_condition(cases):
     decision = grade(cases, 2, [unit(t, i) for i,t in enumerate(POLICY)], ai)
     assert decision["score"] == 1 and len(decision["evidence"]) == 3
     assert len(ai.calls) == 1 and not ai.scores
-    assert grade(cases, 2, [unit(t) for t in POLICY[:2]], ai)["score"] is None
+    assert grade(cases, 2, [unit(t) for t in POLICY[:2]], ai)["score"] == 0
 
 
 def test_plan_collects_all_rows_without_inventing_a_target(cases):
@@ -121,7 +122,7 @@ def test_plan_collects_all_rows_without_inventing_a_target(cases):
     assert decision["score"] == 1 and not ai.calls
     assert [e["location"] for e in decision["evidence"]] == ["1쪽", "2쪽", "3쪽", "4쪽"]
     rows[-1]["text"] = "경영자 검토"
-    assert grade(cases, 3, rows, ai)["score"] is None
+    assert grade(cases, 3, rows, ai)["score"] == 0
 
 
 @pytest.mark.parametrize("last,deaths,score", [(1,0,0), (2,0,-5), (1,1,-10)])
@@ -286,7 +287,8 @@ def test_complete_cited_conditions_do_not_need_final_model(cases, number, quotes
     assert not ai.scores and len(ai.calls) == 1
     assert result["score"] == score and len(result["evidence"]) == len(quotes)
     rows[0]["reference_only"] = True
-    assert grade(cases, number, rows, ai)["score"] is None
+    # Without the first condition, only a valid remaining role certificate earns partial credit.
+    assert grade(cases, number, rows, ai)["score"] == (0.5 if number in (6, 7) else 0)
 
 
 @pytest.mark.parametrize("number,quotes", [
@@ -295,10 +297,12 @@ def test_complete_cited_conditions_do_not_need_final_model(cases, number, quotes
     (15, ["특별교육 2026년 16시간 이수율 75%", "시험지 채점 90점", "현장 맞춤형 교안"]),
     (17, ["입찰 협의체 회의록", "합동점검"]),
 ])
-def test_incomplete_or_conflicting_tagged_evidence_goes_to_adjudication(cases, number, quotes):
+def test_incomplete_tagged_evidence_uses_worksheet(cases, number, quotes):
     ai = Labelled()
     result = grade(cases, number, [unit(t,i) for i,t in enumerate(quotes)], ai)
-    assert result["score"] is None and ai.scores == [key(number)]
+    assert result["score"] == {4:1, 6:0.5, 15:0, 17:None}[number] and not ai.scores
+    if number == 17:
+        assert result["status"] == "not_applicable"
 
 
 def test_roles_not_automatically_equivalent_and_delegation_is_dated():
@@ -323,7 +327,7 @@ def test_8_is_independent_for_each_role(monkeypatch, tmp_path, cases):
     rows = {2:[("no", (), proof)], 3:[("yes", (), proof)]}
     monkeypatch.setattr(pipeline, "read_declaration", lambda *a:rows)
     run()
-    assert results[key(8)]["status"] == "review_required" and calls[1] == 1
+    assert results[key(8)]["score"] == 0.5 and calls[1] == 1
     rows[3] = [("no", (), proof)]
     run()
     assert results[key(8)]["status"] == "not_applicable" and calls[1] == 1
@@ -342,9 +346,9 @@ def test_unreadable_document_is_not_absence(monkeypatch, tmp_path, cases):
 def test_selective_run_does_not_open_unrelated_files_to_prove_absence(monkeypatch, tmp_path, cases):
     run, calls, results, _ = setup_run(monkeypatch, tmp_path, cases,
         [("안전보건방침.pdf", POLICY)], [1,11,23])
-    assert run() == "review_required"
+    assert run() == "completed"
     assert not calls
-    assert all(results[key(i)]["score"] is None for i in (1,11,23))
+    assert [results[key(i)]["score"] for i in (1,11,23)] == [0,0,-10]
 
 
 def test_sheet_continuation_keeps_header_and_last_metric(monkeypatch, tmp_path, cases):

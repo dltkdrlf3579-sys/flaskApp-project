@@ -73,7 +73,7 @@ def test_out_of_order_evidence_keeps_original_locations(cases, fail):
                 if fail:
                     lost.extend(r["text"][:5] for r in part)
                     raise ReadTimeout()
-            return dict(facts=[dict(source=r["source"], quote=r["text"][:5], role="other") for r in part])
+            return dict(facts=[dict(source=r["source"], quote=r["text"][:5], role="other", met=[]) for r in part])
     client.read_facts = read
     with PacketPool(4, times) as pool, run_claim(8, "owner"):
         client.packet_pool, client.packet_parallelism = pool, 3

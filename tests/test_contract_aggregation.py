@@ -352,7 +352,10 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
                 if omit_form_row:
                     return dict(rows=[])
                 return dict(rows=[dict(row=5, state="no", quote="하도사 비대상", selection="비대상", id="0")])
-            return super().read_facts(instruction, payload)
+            response = super().read_facts(instruction, payload)
+            for fact in response.get("facts", []):
+                fact["observed"] = ["R8.1" if fact["role"] == "photo" else "R8.2"]
+            return response
 
     model = Reader()
     cfg = ConfigParser()
@@ -376,10 +379,11 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
     monkeypatch.setattr(pipeline, "finish_run", lambda *a, **kw: None)
     monkeypatch.setattr(pipeline, "_save_item_result", lambda j, e, r: results.update({r["item_id"]: r}))
     assert pipeline.run_contract_evaluation_job(7, "sample") == "completed"
-    assert model.forms == 1 and model.risk == [f"R{i}" for i in range(1, 10)]
+    assert model.forms == 1 and model.risk == []
     assert any("10/10" in p for p in progress)
     risk = results["EHS-09"]
-    assert risk["score"] == 15 and "적용 배점 90" in risk["reason"]
+    # Only R8 is documented. R10 is exempt. The other 75 points are absent.
+    assert risk["score"] == 2.5 and "적용 배점 90" in risk["reason"]
     assert "N/A" in risk["satisfied_requirements"][-1] and "하도사 비대상" in risk["satisfied_requirements"][-1]
     assert any(e["file_id"] == "2" and e["condition"].startswith("R10") and e["location"] == "3쪽"
                for e in risk["evidence"])

@@ -82,34 +82,62 @@ def _declaration_records(documents, company, rows):
                 break
             candidates.append(row)
         else:
-            yield from candidates
+            # In a Word fallback the same table is also emitted as a paragraph
+            # per cell. Those fragments cannot link a selection to its role.
+            structured = any(r["unit_key"].startswith("word-table-") for r in candidates)
+            for r in candidates:
+                if not (structured and r["unit_key"].startswith("word-text-")):
+                    yield r
 
 
-# Only explicit selections in the lower review table. Never infer an exemption
-# from a missing attachment, a sentence in the examples, or the upper ○/X table.
+# Use the lower review table, including the supplier's first-row explanation.
+# Missing attachments, form examples and the upper ○/X table are not exemptions.
 _LABEL = {
     1: r"안전보건관리책임자",
-    2: r"안전관리자(?:\(안전보건관리담당자\))?|안전보건관리담당자",
+    2: r"안전관리자(?:\((?:안전보건)?관리담당자(?:포함)?\))?|안전보건관리담당자",
     3: r"(?<!안전)보건관리자",
     4: r"특별(?:안전보건)?교육",
     5: r"(?:재?하도(?:급업체|급사|사))(?:운영(?:여부)?)?|도급협의체회의록/합동점검",
     6: r"특수건강(?:진단|검진)",
 }
-_FIELD = r"(?:[|:·=-]|[A-Z]{1,3}\d+=)*"
-_STATUTE = r"(?:산업안전보건법시행(?:령|규칙)별표\d+(?:~\d+)?)?"
+_FIELD = r"(?:[|:·=*-]|[A-Z]{1,3}\d+=)*"
+_STATUTE = r"(?:(?:산업안전보건법|산안법)?(?:시행(?:령|규칙))?\[?별표(?:제)?\d+(?:[~∼～–-]\d+)?\]?)?"
 _MARK = r"(?:☑|☒|✓|✔|■|●|\[[vV✓✔xX]\])"
 _EMPTY = r"(?:☐|□|○|\[\])"
 _SELECTION = re.compile(
     rf"{_FIELD}{_STATUTE}{_FIELD}(?:검토결과|선택결과|판정결과)?{_FIELD}"
-    rf"(?:(?:{_EMPTY}대상[/|,]*)?(?P<mark>{_MARK})|(?P<empty>{_EMPTY}))?"
+    rf"(?:(?:{_EMPTY}(?:대상|자체선임|위탁선임)[/|,]*)*(?P<mark>{_MARK})|(?P<empty>{_EMPTY}))?"
     r"(?P<choice>비대상|해당없음|미해당|대상|자체선임|위탁선임)")
+
+
+_NEXT_ROLE = re.compile(r"(?:[1-6][.)]?\|*)?(?:" + "|".join(_LABEL.values()) + ")")
+_SERVICE_NOTE = "세부 검토 결과 우선 · 서비스업 상시근로자 50명 미만"
+
+
+def _manager_detail(detail):
+    """Apply the supplied worksheet convention only to a filled-in first row."""
+    detail = re.sub(r"[\s|:·*=,]", "", detail)
+    if re.search(r"예시|견본|작성요망|작성방법|건설업|공사금액|가구제조업|식료품제조업|경우|가정|예를들|아닌|아님", detail):
+        return None
+    detail = detail.removeprefix("세부검토결과")
+    if not detail or re.search(r"미만이아|미만아|미만이었|미만이면|미만여부|미만이나|이상.*미만", detail):
+        return None
+    small = re.search(r"상시(?:근로자|종업원)수?(?:가|는)?"
+                      r"(?:50(?:명|인)미만|(?:[1-9]|[1-4]\d)(?:명|인)(?!이상|초과))", detail)
+    if small and "서비스업" in detail and not re.search(r"이상|초과|선임|(?<!비)대상임", detail):
+        return "no"
+    # A bare '대상' is printed on every blank form. Require a real affirmative entry.
+    if re.search(r"선임완료|선임함|선임대상임|상시근로자수?\d+(?:명|인)이상", detail) and not re.search(
+            r"미만|비대상|미선임|선임하지|예정|아님|인경우", detail):
+        return "yes"
+    return None
 
 
 def _explicit_choices(record):
     """Keep a literal, source-located snippet, even if the text model omits the row."""
     original = record["text"]
     indices = [i for i, c in enumerate(original) if not c.isspace()]
-    text = "".join(original[i] for i in indices).replace("：", ":").replace("／", "/")
+    text = "".join(original[i] for i in indices).translate(str.maketrans("：／（）｜", ":/()|"))
     for key, label in _LABEL.items():
         for hit in re.finditer(label, text):
             result = _SELECTION.match(text, hit.end())
@@ -126,6 +154,16 @@ def _explicit_choices(record):
                     or (not result["mark"] and re.match(r"[/,]|[|·]*" + _EMPTY, tail))):
                 continue
             state = "no" if choice in ("비대상", "해당없음", "미해당") else "yes"
+            if key == 1 and choice == "대상":
+                segment = _NEXT_ROLE.split(tail[:150], maxsplit=1)[0]
+                detail = _manager_detail(segment)
+                if detail:
+                    end = indices[result.end() + len(segment) - 1] + 1
+                    evidence = _evidence(record, original[start:end].rstrip(" |\t\r\n"))
+                    if detail == "no":
+                        evidence["condition"] += " · " + _SERVICE_NOTE
+                    yield key, (detail, (), evidence)
+                    continue
             # Row 1 is preprinted as '대상'. Training codes require the full entry.
             if state == "yes" and (key == 4 or (key == 1 and not result["mark"])):
                 continue
@@ -192,12 +230,14 @@ def _read_batches(client, instruction, batches, rows):
             yield batch, payload, response
 
 
-def _recheck_subcontract(rows, documents, records, extractor):
+def _recheck_preview(rows, documents, records, extractor, wanted):
     """Revisit only the most likely declaration images, including cached partial reads."""
     if getattr(getattr(extractor, "analysis_client", None), "mode", "") != "internal":
         return
-    if any(state != "unclear" for state, _, _ in rows.get(5, ())):
+    unresolved = {k for k in wanted if not any(s != "unclear" for s, _, _ in rows.get(k, ()))}
+    if not unresolved:
         return
+    roles = 5 not in wanted
     from .evidence_extraction import EvidenceReader
 
     directories = {d["file_id"]: Path(d["extracted_text_path"]).parent / "previews" for d in documents}
@@ -207,7 +247,7 @@ def _recheck_subcontract(rows, documents, records, extractor):
         if not re.fullmatch(r"[\w-]+\.png", name):
             continue
         text = _compact(record["text"])
-        rank = (any(term in text for term in ROW_NAMES[5]), "검토결과" in text,
+        rank = (any(term in text for k in unresolved for term in ROW_NAMES[k]), "검토결과" in text,
                 sum(term in text for term in LABELS.values()), not text)
         page = (record["file_id"], record["location"])
         if page not in pages or rank > pages[page][0]:
@@ -217,8 +257,16 @@ def _recheck_subcontract(rows, documents, records, extractor):
         try:
             if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
                 continue
-            result = EvidenceReader.recheck_declaration(extractor, path, record["location"])
+            result = EvidenceReader.recheck_declaration(extractor, path, record["location"], roles=roles)
             if result.get("status") != "ok":
+                continue
+            if roles:
+                for k, decision in _explicit_choices(dict(record, text=result["markdown"])):
+                    if k in unresolved:
+                        decision[2]["condition"] += f" · 하단 {k}행 이미지 재확인"
+                        rows.setdefault(k, []).append(decision)
+                if all(any(s != "unclear" for s, _, _ in rows.get(k, ())) for k in unresolved):
+                    return
                 continue
             match = re.fullmatch(r"하도사운영여부[|:](비대상|대상)", _compact(result["markdown"]))
             if match:
@@ -232,14 +280,17 @@ def _recheck_subcontract(rows, documents, records, extractor):
         except Exception as exc:
             if getattr(exc, "status_code", None) in (401, 403):
                 raise
-            rows.recheck_failure = type(exc).__name__
-            logging.warning("계약평가 확인서 5행 재판독 실패 (%s), 첨부 ID %s",
-                            rows.recheck_failure, record["file_id"])
+            if not roles:
+                rows.recheck_failure = type(exc).__name__
+            logging.warning("계약평가 확인서 %s행 재판독 실패 (%s), 첨부 ID %s",
+                            sorted(unresolved), type(exc).__name__, record["file_id"])
 
 
-def read_declaration(documents, client, prompt, limit, company, extractor=None):
+def read_declaration(documents, client, prompt, limit, company, extractor=None, wanted=(5,)):
     rows = DeclarationRows()
-    instruction = prompt + "\n평가 업체: " + _wire(company)
+    instruction = (prompt + "\n1~3행은 직책, 검토 결과와 세부 검토 결과를 같은 행에서 확인한다. "
+                   "사유와 표시가 다르면 사유도 포함해 원문 그대로 인용한다. 괄호, 표 구분 기호와 열을 생략하거나 "
+                   "다른 행과 섞지 않는다. 2행 안전관리자와 3행 보건관리자는 각각 읽는다.\n평가 업체: " + _wire(company))
     budget = limit - len(instruction.encode("utf-8")) - 512
     if budget < 512:
         raise ValueError("법적 대상 여부 확인서 판독 요청 한도가 부족합니다.")
@@ -280,8 +331,8 @@ def read_declaration(documents, client, prompt, limit, company, extractor=None):
                           (re.search(_EMPTY + r"(?:비대상|대상)", compact)
                            or re.search(r"대상비대상|비대상대상", compact)
                            or re.match(r"(?:비대상|대상)", _compact(following))))
-                      or (key == 1 and value.strip() == "대상" and
-                          ("예시)" in quote or following.startswith("예시)")))):
+                      or (key == 1 and state == "yes" and not re.search(_MARK, compact)
+                          and not re.search(r"자체선임|위탁선임|선임완료|선임함", compact))):
                     state = "unclear"
                 elif state == "no" and not re.search(r"비\s*대상|해당\s*없|미해당|대상\s*아님|[Xx✗☒]", value):
                     state = "unclear"
@@ -305,12 +356,22 @@ def read_declaration(documents, client, prompt, limit, company, extractor=None):
             entries = rows.setdefault(key, [])
             # Retain conflicting selections. Do not turn a failed verification
             # of an individual role into an automatic exemption.
-            if any(e["file_id"] == record["file_id"] and e["unit_key"] == record["unit_key"]
-                   and (s == decision[0] or (s == "unclear" and key != 5)) for s, _, e in entries):
+            if _SERVICE_NOTE not in decision[2]["condition"] and any(
+                    e["file_id"] == record["file_id"] and e["unit_key"] == record["unit_key"]
+                    and (s == decision[0] or (s == "unclear" and key not in (1, 2, 3, 5)))
+                    for s, _, e in entries):
                 continue
             entries.append(decision)
     if extractor is not None:
-        _recheck_subcontract(rows, documents, records, extractor)
+        for group in ({1, 2, 3}, {5}):
+            if group.intersection(wanted):
+                _recheck_preview(rows, documents, records, extractor, group.intersection(wanted))
+    if rows.get(1):
+        # Native text and image can repeat the preprinted choice without its detail.
+        corrected = {(e["file_id"], e["location"]) for _, _, e in rows[1] if _SERVICE_NOTE in e["condition"]}
+        rows[1] = [(s, n, e) for s, n, e in rows[1]
+                   if (e["file_id"], e["location"]) not in corrected or _SERVICE_NOTE in e["condition"]
+                   or (s == "yes" and re.search("선임완료|선임함|이상", e["evidence_summary"]))]
     return rows
 
 
@@ -338,6 +399,8 @@ def item_scope(item_id, rows):
             state = "unclear"
         statuses.append(state)
         label = {"unclear": "검토 결과 확인 필요", "yes": "대상", "no": "비대상"}[state]
+        if key == 1 and state == "no" and any(_SERVICE_NOTE in e.get("condition", "") for _, _, e in entries):
+            label += f" ({_SERVICE_NOTE} · 대상 표시와 상충)"
         if not entries:
             label = f"하단 {key}행 검토 결과 미확인"
             if isinstance(rows, DeclarationRows):

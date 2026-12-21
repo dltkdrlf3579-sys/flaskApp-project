@@ -18,19 +18,16 @@ class Attendance(FakeAI):
         assert "분할교육" in prompt
         assert "사번" not in prompt and "employee_id" not in prompt
         assert len((prompt + payload).encode()) <= 16000
+        if "same_trainee" in prompt:
+            return dict(same_trainee=[], training_set=[r["id"] for r in json.loads(payload)] if self.linked else [])
         facts = super().read_facts(prompt, payload)["facts"]
         for fact in facts:
             quote = fact["quote"]
             fact["met"] = [2 if "시험지" in quote else 3 if "교안" in quote else 1]
         return dict(facts=facts)
 
-    def score_item(self, item, meta, rows, prompt):
-        assert "사번" not in prompt and "employee_id" not in prompt
-        answer = super().score_item(item, meta, rows, prompt)
-        if self.linked:
-            assert "training_set" in prompt
-            answer["training_set"] = [r["file_id"] for r in rows]
-        return dict(answer, score=self.score, status="scored", reason="모의 응답")
+    def score_item(self, *args):
+        pytest.fail("Python must calculate training points")
 
 
 def lesson(day, hours=4, who="성명: 가나연", **kw):
@@ -60,16 +57,15 @@ def test_similar_name_without_cohort_or_sequence(cases):
 @pytest.mark.parametrize("second,expected", [
     ("김민정", 3),    # one changed syllable needs no model confirmation
     ("김민청", 3),    # one initial consonant changed in each given-name syllable
-    ("김동수", None),
-    ("최정현", None),
+    ("김동수", 0),
+    ("최정현", 0),
 ])
 def test_model_links_only_close_original_names(cases, second, expected):
     class CompareNames(Attendance):
-        def score_item(self, item, meta, rows, prompt):
-            assert "same_trainee" in prompt
-            result = super().score_item(item, meta, rows, prompt)
-            result["same_trainee"] = [r["file_id"] for r in rows if "교육일지" in r["evidence_summary"]]
-            return result
+        def read_facts(self, prompt, payload):
+            if "same_trainee" in prompt:
+                return dict(same_trainee=[r["id"] for r in json.loads(payload)], training_set=[])
+            return super().read_facts(prompt, payload)
 
     rows = [lesson(21, who="성명: 김빈정"), lesson(22, who="성명: " + second)]
     r = grade(cases, 13, rows + EXTRAS, CompareNames(0))
@@ -80,7 +76,7 @@ def test_model_links_only_close_original_names(cases, second, expected):
 
 def test_no_two_syllable_merge_from_spelling_alone(cases):
     rows = [lesson(21, who="성명: 김빈정"), lesson(22, who="성명: 김민청")]
-    assert grade(cases, 13, rows + EXTRAS, Attendance(3))["score"] is None
+    assert grade(cases, 13, rows + EXTRAS, Attendance(3))["score"] == 0
 
 
 def test_name_alone_links_across_partial_class_labels(cases):
@@ -119,9 +115,9 @@ def test_iso_typo_does_not_replace_expiry_check(cases):
     [lesson(21), dict(lesson(22), text=lesson(22)["text"].replace("2026-09-22","2027-09-22"))],
 ])
 @pytest.mark.parametrize("model_score", [0, 3])
-def test_uncertain_link_neither_sums_nor_deducts(cases, rows, model_score):
+def test_unlinked_sessions_do_not_establish_sufficient_hours(cases, rows, model_score):
     r = grade(cases, 13, rows + EXTRAS, Attendance(model_score))
-    assert r["score"] is None and r["status"] == "review_required", r
+    assert r["score"] == 0 and r["status"] == "scored", r
 
 
 def test_missing_name_use_roster_or_independent_completed_sample(cases):
@@ -141,10 +137,10 @@ def test_session_and_cohort_without_name(cases):
     assert "attendance" in training_cues(lesson(21,8)["text"])
 
 
-def test_zero_needs_explicit_failure(cases):
+def test_zero_if_only_four_hours_after_all_files(cases):
     short = unit("신규채용교육 성명: 가나연 2026년 최종 이수시간 4시간")
     assert grade(cases,13,[short],Attendance(0))["score"] == 0
-    assert grade(cases,13,[lesson(21)],Attendance(0))["score"] is None
+    assert grade(cases,13,[lesson(21)],Attendance(0))["score"] == 0
 
 
 class Deductions(Model):

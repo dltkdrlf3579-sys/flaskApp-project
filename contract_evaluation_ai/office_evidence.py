@@ -58,12 +58,75 @@ def office_to_pdf(path, work, config, ext):
     return pdf
 
 
+def render_slides(path, work, config, count):
+    """Return a complete, ordered set or fall back before submitting any images."""
+    from PIL import Image
+
+    section = "CONTRACT_TEXT_EXTRACTOR"
+    node = config.get(section, "pptx_node_path", fallback="").strip()
+    modules = config.get(section, "pptx_node_modules", fallback="").strip()
+    # Use an installed local runtime when available. No package download or
+    # executable lookup under the supplier's upload directory.
+    managed = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/node"
+    if not (node or modules or os.environ.get("NODE_PATH")) and (
+            managed / "node_modules/@oai/artifact-tool/package.json").is_file():
+        modules = str(managed / "node_modules")
+        if (managed / "bin/node.exe").is_file():
+            node = str(managed / "bin/node.exe")
+    node = node or shutil.which("node")
+    if not node:
+        raise RuntimeError("Node.js 실행 경로(pptx_node_path) 미확인")
+    env = os.environ.copy()
+    if modules:
+        env["NODE_PATH"] = modules
+    script = Path(__file__).resolve().with_name("render_slides.cjs")
+    if not script.is_file():
+        raise RuntimeError("render_slides.cjs 누락")
+    cmd = [node, str(script),
+           str(path.resolve()), str(work.resolve()), str(count)]
+    proc = subprocess.run(cmd, env=env, cwd=work, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=positive_int(config, section, "office_convert_seconds", 120),
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if proc.returncode == 2:
+        raise RuntimeError("@oai/artifact-tool 또는 의존 모듈 미확인(pptx_node_modules)")
+    if proc.returncode or not count:
+        raise RuntimeError("슬라이드 전체 이미지 변환 실패")
+    images = [work / f"full-{i}.png" for i in range(1, count + 1)]
+    for raster in images:
+        with Image.open(raster) as image:
+            if image.format != "PNG" or image.width * image.height > 75_000_000:
+                raise RuntimeError("슬라이드 이미지 형식·크기 확인 필요")
+            image.verify()
+    return images
+
+
 def slide_order(archive):
     part = "ppt/presentation.xml"
     root = ET.fromstring(archive.read(part))
     rels = _read_relationships(archive, part)
     return [rels[item.attrib[f"{{{OFFICE_RELATIONSHIP_NS}}}id"]]
             for item in root.findall(".//{*}sldIdLst/{*}sldId")]
+
+
+def declaration_table(archive):
+    """Keep Word's review columns together. A paragraph per cell loses the role."""
+    root = ET.fromstring(archive.read("word/document.xml"))
+    for index, table in enumerate(root.iterfind(".//{*}tbl"), 1):
+        lines = []
+        registration = ""
+        for row in table.iterfind("./{*}tr"):
+            cells = [" ".join("".join(t.text or "" for t in p.iterfind(".//{*}t"))
+                              for p in cell.iterfind("./{*}p")).strip()
+                     for cell in row.iterfind("./{*}tc")]
+            if len(cells) == 3 and "".join(cells[1].split()) in ("사업자번호", "사업자등록번호"):
+                registration = " | ".join(cells[1:])
+            if len(cells) >= 4:
+                line = " | ".join(cells)
+                if lines or all(label in "".join(line.split()) for label in ("제출서류", "판정기준", "검토결과")):
+                    lines.append(line)
+        if lines:
+            yield index, "\n".join(([registration] if registration else []) + lines)
 
 
 def part_evidence(archive, part, include_text):

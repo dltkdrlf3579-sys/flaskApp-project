@@ -568,15 +568,34 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         import json
 
         class Gateway(Model):
+            fact_batches = 0
+
             def route_sources(self, instruction, payload):
                 return dict(routes=[dict(source=r["source"], items=[13]) for r in json.loads(payload)])
+
+            def read_facts(self, instruction, payload):
+                if "평가 업체: " in instruction:
+                    return dict(rows=[])
+                if "분할교육" in instruction:
+                    self.fact_batches += 1
+                facts = []
+                for r in json.loads(payload):
+                    quote = r["text"]
+                    tags = [2] if "시험지" in quote else [3] if "교안" in quote else [1]
+                    facts.append(dict(source=r["source"], quote=quote, met=tags, observed=[]))
+                return dict(facts=facts)
+
+            def score_item(self, *args):
+                pytest.fail("No model score in the internal worker")
 
             def analyze(self, path, name, mime, context):
                 with Image.open(path) as image:
                     image.verify()
                 position = context["location"]
-                return dict(markdown=f"대상|U{position}|2026-01-02|8시간|신규 1회 이수 " + "교육" * 60,
-                            status="ok")
+                page = int(position.removesuffix("쪽"))
+                text = {21:"신규교육 시험지 채점 95점",22:"신규교육 현장 맞춤 교안 제작"}.get(
+                    page, f"신규교육 교육일지 2026-01-{page:02} 8시간 이수 " + "교육" * 60)
+                return dict(markdown=text, status="ok")
 
         gateway = Gateway()
         pdf = BytesIO()
@@ -597,7 +616,7 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
             data = client.get(f"{base}/{key}/ai-status?job_id={job}").json
             training = next(r for r in data["item_results"] if r["item_id"] == "EHS-13")
             assert training["status"] == "scored" and float(training["score"]) == 3, training["reason"]
-            assert gateway.reduced >= 1 and len(training["evidence"]) == 22
+            assert gateway.fact_batches >= 2 and not gateway.grades and len(training["evidence"]) == 22
             assert {e["location"] for e in training["evidence"]} == {f"{i}쪽" for i in range(1, 23)}
             assert client.delete(stop_url, json={key: 1}).status_code == 200
 

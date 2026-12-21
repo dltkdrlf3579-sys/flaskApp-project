@@ -223,18 +223,21 @@ class EvidenceReader:
 
     def read(self, path, name, source_format=None):
         spec = None
+        slides = (source_format or Path(name).suffix.lower().lstrip(".")) == "pptx"
+        if self.item_first and form_name(name):
+            self.cache_tag += "-scope-detail-v2"
         if self.item_first and not is_combined(name) and not form_name(name):
             routes = guide_ids(name)
-            if callable(getattr(self.extractor.analysis_client, "select_pages", None)):
+            if not slides and callable(getattr(self.extractor.analysis_client, "select_pages", None)):
                 spec = montage.plan(self.config, routes)
-            if not spec and len(routes) == 1 and routes <= SINGLE:
+            if not slides and not spec and len(routes) == 1 and routes <= SINGLE:
                 self.target = next(iter(routes))
                 yield from self._until_proven(path, name, source_format)
                 return
             if routes in ({"EHS-13"}, {"EHS-18"}):
                 self.target = next(iter(routes))
                 if self.target == "EHS-18":
-                    self.cache_tag += "-general-roster-v1"
+                    self.cache_tag += "-general-roster-v2"
         maximum = self.parallelism
         timing = getattr(self.extractor, "request_times", None)
         cues = set()
@@ -264,7 +267,7 @@ class EvidenceReader:
                             if (self.target == "EHS-13" and not row.get("reference_only")
                                     and row["status"] == "ok" and eligible(row["text"], name, row["location"])):
                                 cues.update(training_cues(row["text"]))
-                        if cues == {"attendance", "exam", "materials"}:
+                        if not slides and cues == {"attendance", "exam", "materials"}:
                             # Include any in-flight replies, particularly adverse findings.
                             while pending:
                                 yield from self._completed(pending.popleft())
@@ -352,13 +355,15 @@ class EvidenceReader:
             yield _unit(f"{key}-{start}", location, kind, text[start:start + self.chunk_size],
                         status="partial" if warning else "ok", warning=warning, preview=preview)
 
-    def _image(self, path, key, location):
+    def _image(self, path, key, location, *, whole=False):
         try:
             with Image.open(path) as source:
                 if source.width * source.height > 75_000_000:
                     raise ValueError("이미지 픽셀 수가 판독 한도를 초과합니다.")
                 picture = ImageOps.exif_transpose(source)
                 side = max(128, self.image_side)
+                if whole:
+                    picture.thumbnail((side, side), Image.Resampling.LANCZOS)
                 # Adjacent pieces overlap to preserve characters on tile boundaries.
                 step = side - min(64, side // 8)
                 nx = max(1, math.ceil((picture.width - side) / step) + 1)
@@ -411,12 +416,12 @@ class EvidenceReader:
             self.extractor.run_image_calls += 1
 
     @classmethod
-    def recheck_declaration(cls, extractor, path, location):
+    def recheck_declaration(cls, extractor, path, location, *, roles=False):
         reader = cls(extractor, path.parent, path.parent)
         reader.calls = getattr(extractor, "preview_calls", {}).get(path.parent, 0)
         reader._check_budget()
         return extractor.analysis_client.analyze(path, path.name, "image/png", {
-            "source": "declaration_recheck", "location": location,
+            "source": "role_recheck" if roles else "declaration_recheck", "location": location,
             "_before_attempt": reader._reserve_attempt,
         })
 
@@ -524,8 +529,8 @@ class EvidenceReader:
                                 native = textpage.get_text_bounded().strip()
                         except pdfium.PdfiumError:
                             native = ""
-                        visual = _needs_image(page, native, certificate_page=(
-                            total == 1 and not slides and sheet_sections is None))
+                        visual = (self.item_first and slide_numbers is not None) or _needs_image(
+                            page, native, certificate_page=(total == 1 and not slides and sheet_sections is None))
                         if (self.item_first and (self.target == "EHS-18" or (
                                 re.search("일반(?:건강)?검진", "".join(native.split())) and "암검진" in "".join(native.split())))
                                 and re.search(r"수검완료|미수검|대상아님", "".join(native.split()))
@@ -557,7 +562,7 @@ class EvidenceReader:
                         unit["reference_only"] = reference
                         yield unit
                     if visual:
-                        for unit in self._image(raster, f"{key}-visual", location):
+                        for unit in self._image(raster, f"{key}-visual", location, whole=slide_numbers is not None):
                             if isinstance(unit, ImageRequest):
                                 unit.reference_only = reference
                             yield unit
@@ -568,28 +573,45 @@ class EvidenceReader:
                                 warning=f"페이지 처리 실패 ({type(exc).__name__})")
 
     def _office(self, path, ext):
-        from .office_evidence import office_to_pdf, slide_order
+        from .office_evidence import office_to_pdf, slide_order, render_slides, part_evidence, declaration_table
 
         with zipfile.ZipFile(path) as archive:
             slide_paths = slide_order(archive) if ext == ".pptx" else []
             order = list(range(1, len(slide_paths) + 1))
-            if self.item_first:
-                parts = slide_paths if ext == ".pptx" else ["word/document.xml"]
-                # Pure text Office files need no desktop application. Preserve
-                # layout rendering for drawings, controls, tables and signatures.
-                if parts and all(self._plain_part(archive, part) for part in parts):
-                    for index, part in enumerate(parts, 1):
-                        key = f"slide-{index}" if slide_paths else "word"
-                        location = f"슬라이드 {index}" if slide_paths else "본문(쪽 미확정)"
-                        yield from self._office_part(archive, part, key, location, True)
+            slide_error = ""
+            if self.item_first and ext == ".pptx":
+                try:
+                    with _office_slots:
+                        images = render_slides(path, self.temp_dir, self.config, len(slide_paths))
+                except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, Image.DecompressionBombError) as exc:
+                    slide_error = (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__) + " · "
+                    logging.info("계약평가 PPTX %sLibreOffice 변환 시도", slide_error)
+                else:
+                    for index, (part, raster) in enumerate(zip(slide_paths, images), 1):
+                        check_cancelled()
+                        location = f"슬라이드 {index}"
+                        try:
+                            text = "\n".join(v for kind, v in part_evidence(archive, part, True) if kind == "text")
+                        except (KeyError, ValueError, OSError, SyntaxError, zipfile.BadZipFile):
+                            text = ""  # Still submit the complete rendered slide.
+                        for unit in self._image(raster, f"slide-{index}-visual", location, whole=True):
+                            yield from self._text(f"slide-{index}-body", location, "text", text,
+                                                  preview=getattr(unit, "preview", ""))
+                            yield unit
                     return
+            elif self.item_first and self._plain_part(archive, "word/document.xml"):
+                yield from self._office_part(archive, "word/document.xml", "word", "본문(쪽 미확정)", True)
+                return
+            elif self.item_first:
+                for index, table in declaration_table(archive):
+                    yield from self._text(f"word-table-{index}", f"검토표 {index}", "text", table)
             try:
                 with _office_slots:
                     converted = office_to_pdf(path, self.temp_dir, self.config, ext)
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 converted = None
                 yield _unit("office-layout", "문서 전체", "render", status="partial",
-                            warning=f"페이지 변환 실패. 원본 텍스트·그림만 확인합니다. {exc}")
+                            warning=f"페이지 변환 실패. 원본 텍스트·그림만 확인합니다. {slide_error}{exc}")
             if converted:
                 yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order)
             if ext == ".pptx" and not (self.item_first and converted):
@@ -613,6 +635,10 @@ class EvidenceReader:
     def _office_part(self, archive, part, key, location, include_text):
         from .office_evidence import part_evidence
 
+        if self.item_first and key.startswith("slide-") and include_text:
+            text = "\n".join(v for kind, v in part_evidence(archive, part, True) if kind == "text")
+            yield from self._text(f"{key}-body", location, "text", text)
+            include_text = False
         for index, (kind, value) in enumerate(part_evidence(archive, part, include_text), 1):
             unit_key = f"{key}-{kind}-{index}"
             if kind == "text":
