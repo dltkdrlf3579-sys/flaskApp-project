@@ -149,6 +149,26 @@ def test_zero_if_only_four_hours_after_all_files(cases):
     assert grade(cases,13,[lesson(21)],Attendance(0))["score"] == 0
 
 
+@pytest.mark.parametrize("hours,count", [(4, 2), (2, 4)])
+def test_p20_multi_day_log_with_printed_course_options(cases, hours, count):
+    record = ("안전보건교육일지 교육구분 ☑ 신규채용교육 □ 정기교육 □ 특별교육\n"
+              "교육내용: 설비 방호장치 확인 및 비상정지\n성명: 가나연\n" +
+              "\n".join(f"2026-09-{21+i} 교육시간 ({hours}시간) 참석서명" for i in range(count))
+              + "\n미이수자 0명")
+    result = grade(cases, 13, [unit(record)] + EXTRAS, Attendance())
+    assert result["score"] == 3 and "8시간" in result["reason"]
+
+
+def test_unrelated_training_fragment_does_not_cancel_dated_hire_session(cases):
+    other = unit("정기교육 교육일지 성명: 가나연 2026-09-22 4시간 이수", 2)
+    assert grade(cases, 13, [lesson(21, 8), other] + EXTRAS, Attendance())["score"] == 3
+
+
+def test_hours_from_separate_people_in_one_quote_do_not_add_up(cases):
+    row = unit("신규교육 교육일지\n성명: 가나연 2026-09-21 4시간 참석\n성명: 다라미 2026-09-22 4시간 참석")
+    assert grade(cases, 13, [row] + EXTRAS, Attendance())["score"] == 0
+
+
 class Deductions(Model):
     def __init__(self, changes):
         super().__init__()

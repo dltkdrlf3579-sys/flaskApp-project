@@ -11,7 +11,7 @@ from . import criteria, new_hire, risk_facts
 from .certificates import EXAMPLE
 from .cross_checks import compact, inspection_reason, training_report
 from .run_store import RunOwnershipLost
-from .quick_checks import awarded
+from .quick_checks import awarded, unsuitable_special
 
 # An unknown *observation* earns nothing. A failed read is not an observation.
 UNREADABLE = re.compile(r"판독불가|판독실패|열기실패|식별불가|해독불가|미이수여부확인불가")
@@ -30,8 +30,19 @@ def instruction(key):
                  "일부 유형 훈련이나 주기 미상 실적은 7번이다. 게시사진·연간계획·훈련 예정은 실시 실적이 아니다.")
     if key == "EHS-09":
         note += risk_facts.instruction()
+    if key == "EHS-04":
+        note += (" 반기별 자율점검표의 결재와 점검표, 세부 내용은 다른 쪽이어도 따로 수집한다."
+                 " 인쇄된 질문, 서명란, 예/아니오 머리글과 작성 안내는 실적에서 제외한다."
+                 " 아니오도 점검한 표시다. 법 위반 여부는 판단하지 않는다.")
+    if key == "EHS-19":
+        note += (" 검진기관 발급 특수 건강진단 결과표의 실시기간과 건강진단을 받은 근로자 집계를 본다."
+                 " 총근로자수, 대상자 수만 있는 빈 양식·개인 이력·업체 자체집계는 제외한다."
+                 " 개인별 검진 결과나 질병명은 필요 없다.")
     if key == "EHS-23":
-        note += (' 공단 확인서의 연도별로 한 행씩 인용한다. 원문에 있는 연도, 업체 재해율(%), 동종 평균(%), '
+        note += (' 공단 확인서의 연도별로 한 건씩 추출한다. 기업과 동종·동규모 평균의 행과 열을 구별한다.'
+                 ' 연도가 가로인 경우 같은 열의 수치를 짝짓고 표 전체를 원문대로 인용해도 된다.'
+                 ' 사업장 산업재해율 조회 결과는 ② 재해율의 전체 두 열만 비교한다. 2년 평균과 사고·질병 열은 제외한다.'
+                 ' 사고사망만인율을 사망 인원으로 쓰지 않는다. 원문에 있는 연도, 업체 재해율(%), 동종동규모 평균(%), '
                  '사망 인원 수를 annual 배열로 함께 쓴다. 예: "annual":["2025","0.30","0.45","0"]. '
                  '사망자가 없다고 추측하지 않는다. 없는 값은 빈 문자열이다.')
     return note
@@ -45,12 +56,28 @@ def observations(key, candidate, fact):
         return
     if key in criteria.CHECKS:
         marked = candidate.get("met")
+        if marked is None and key in {"EHS-04", "EHS-13"}:
+            marked = []
         if not isinstance(marked, list):
             raise ValueError("조건 목록 형식 오류")
+        if key == "EHS-04":
+            # Old readers used tag 4 for a legal opinion rather than an observation.
+            marked = [i for i in marked if i != 4]
         tags = criteria.tags(key, candidate)
         if any(type(i) is not int or i not in tags for i in marked):
             raise ValueError("조건 번호 오류")
         fact["met"] = tags
+        if key == "EHS-04":
+            q = compact(fact["evidence_summary"])
+            inferred = set(tags)
+            if re.search(r"(?:대표이사|경영책임자|대표자).{0,10}(?:서명|결재|날인)[:：]?(?:확인|완료|있음)", q):
+                inferred.add(1)
+            if re.search(r"(?:예|아니오|점검결과|이행여부)[:：|]?(?:☑|✓|✔|체크|[YN](?![A-Za-z/]))|Y/N[|:：]?[YN]+", q):
+                inferred.add(3)
+            if (re.search(r"세부내용|관리실적", q) and re.search(r"\d+(?:건|회|개소)", q)
+                    and not re.search(r"예정|계획|미작성|미실시", q)):
+                inferred.add(2)
+            fact["met"] = tuple(sorted(inferred))
         if key == "EHS-08" and not tags:
             text = compact(fact["evidence_summary"])
             for n, role in ((1, "안전관리자"), (3, "보건관리자"), (5, "안전보건관리담당자")):
@@ -114,12 +141,7 @@ def _accidents(facts, as_of):
         value = Decimal(own) >= Decimal(mean), int(deaths) if deaths else None
         if entries.setdefault(interval, value) != value:
             return None, "같은 연도 재해율·사망 인원 상충"
-    if any(deaths for n, (_, deaths) in entries.items() if n <= 2):
-        return -10, "최근 2년 사망재해 확인"
-    if len(entries) < 3 or any(entries[n][1] is None for n in (1, 2)):
-        return None, "공단 확인서의 연도별 비교값 또는 사망 인원 판독 필요"
-    count = sum(value[0] for value in entries.values())
-    return (-10 if count >= 2 else -5 if count else 0), f"동종 평균 이상 {count}개년"
+    return criteria.accident_score(entries)
 
 
 def _group(facts):
@@ -231,7 +253,8 @@ def _link_sessions(facts, client, limit):
 
 def _education(key, facts, g, text, client, limit):
     if key == "EHS-13":
-        if g[4] and re.search(r"(?:신규|채용|입사).{0,12}(?:없음|없다|0명|해당없)", text):
+        if any(re.search(r"(?:신규|채용|입사)(?:채용|입사|근로|직원|대상|사원|인원|인력|자|수|[:：])*"
+                         r"(?:없음|없다|0명|해당없)", compact(f["evidence_summary"])) for f in g[4]):
             if g[1]:
                 return None, "신규 입사자 없음과 교육 실적 상충"
             return "na", "신규 입사자 없음"
@@ -249,7 +272,7 @@ def _education(key, facts, g, text, client, limit):
                 return None, "분할교육 기록 연결 요청 실패"
             if linked:
                 ok, note, records = True, detail, proof
-        if not ok or not any(1 in f.get("met", ()) for f in records):
+        if not ok or not any(1 in f.get("met", ()) or new_hire.documented_session(f) for f in records):
             return 0, "신규교육 기본 이수 근거 부족 · 교육일·내용·합산 시간 미충족"
     else:
         if (not g[1] or re.search("미이수|미실시|시간미달", text)
@@ -261,6 +284,29 @@ def _education(key, facts, g, text, client, limit):
     if missing:
         return 1 + len(extras), "·".join(missing) + " 미확인"
     return 3, " · ".join([note.split(" · ")[0]] + extras)
+
+
+def _executive_check(g):
+    # A negative answer is still a completed check. The questions printed
+    # on the form do not establish a breach or an approval.
+    approvals = (compact(f["evidence_summary"]) for f in g[1])
+    if not any(not re.search(r"미결재|결재전|미서명|미날인|(?:서명|결재|날인)(?:란|본)?[:：]?(?:없음|누락|미확인|공란|미기재|빈칸)", q)
+               and not re.fullmatch(r"(?:대표이사|경영책임자|사업장명)?(?:서명란|결재란|\(인\))", q)
+               for q in approvals):
+        return 0, "경영책임자 서명·결재본 미확인"
+    for fact in g[2]:
+        q = compact(fact["evidence_summary"])
+        if re.fullmatch(r"(?:점검항목|점검결과|세부내용|자체관리실적|[yYnN예아니오/|:：✓✔☑])+",
+                        q):
+            continue
+        if re.search(r"파일첨부또는자체실적|(?:실적|세부내용)[:：]?(?:미기재|미작성|없음|공란)|점검미실시", q):
+            continue
+        return 3, "서명·결재 및 항목별 관리 실적 확인"
+    checks = (compact(f["evidence_summary"]) for f in g[3])
+    if (any(not re.search(r"미점검|미체크|점검미실시|체크없음|공란|미표시|미선택", q) for q in checks)
+            or any(re.search(r"y/?n[yn]+", compact(f["evidence_summary"]), re.I) for f in g[2])):
+        return 2, "점검 항목별 관리 실적 미확인"
+    return 0, "점검 결과 및 관리 실적 미확인"
 
 
 def _calculate(key, facts, g, metadata, client, limit):
@@ -275,13 +321,7 @@ def _calculate(key, facts, g, metadata, client, limit):
             return 0, "비상연락처 오류 확인"
         return (0, " · ".join(missing) + " 미확인") if missing else (1, " · ".join(labels) + " 확인")
     if key == "EHS-04":
-        if g[4] or not g[1]:
-            return 0, "법적 요구사항 위반 확인" if g[4] else "경영책임자 서명·결재본 미확인"
-        if g[2] and any(not re.fullmatch("[yYnN예아니오/|:]+", compact(f["evidence_summary"])) for f in g[2]):
-            return 3, "서명·결재 및 항목별 관리 실적 확인"
-        if g[3] or re.search(r"y/?n[yn]+", text, re.I):
-            return 1, "점검 항목별 관리 실적 미확인"
-        return 0, "점검 결과 및 관리 실적 미확인"
+        return _executive_check(g)
     if key in {"EHS-06", "EHS-07", "EHS-08"}:
         return _appointment(key, g, scope)
     if key == "EHS-10":
@@ -314,7 +354,9 @@ def _calculate(key, facts, g, metadata, client, limit):
             return 1, "도급협의체 회의록·합동점검 실적 확인"
         return 0, "·".join(name for i, name in ((1, "협의체 회의록"), (2, "합동점검")) if not g[i]) + " 미확인"
     if key == "EHS-19":
-        return (1, "의료기관 특수검진 실시 결과 확인") if g[1] and "미실시" not in text else (0, "특수검진 실시 근거 미확인")
+        if any(not unsuitable_special(f["evidence_summary"], f["file_name"]) for f in g[1]):
+            return 1, "의료기관 특수검진 실시 결과 확인"
+        return 0, "특수검진 실시 근거 미확인"
     if key == "EHS-20":
         return _emergency(g)
     if key == "EHS-23":

@@ -20,6 +20,29 @@ def is_combined(name):
     return bool(re.search(r"합본|통합본|일괄|전체자료|전체증빙|모음|일체", compact(name)))
 
 
+IMAGE_PROFILES = {
+    "EHS-04": "-executive-check-v1",
+    "EHS-13": "-hire-sessions-v2",
+    "EHS-18": "-general-roster-v4",
+    "EHS-19": "-special-table-v1",
+    "EHS-23": "-accident-table-v2",
+}
+
+
+def image_profile(name):
+    """Use the same version for the saved manifest and the per-image response."""
+    if form_name(name):
+        return None, "-scope-detail-v2"
+    if is_combined(name):
+        return None, ""
+    ids = guide_ids(name)
+    # The word 점검표 by itself adds both inspection routes to the CEO form.
+    if "EHS-04" in ids and ids <= {"EHS-04", "EHS-10", "EHS-11"}:
+        ids = {"EHS-04"}
+    target = next(iter(ids)) if len(ids) == 1 and ids <= IMAGE_PROFILES.keys() else None
+    return target, IMAGE_PROFILES.get(target, "")
+
+
 def primary_keys(name):
     ids = guide_ids(name)
     # An organisation chart gives names for inspection matching. It does not

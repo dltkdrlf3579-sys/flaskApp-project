@@ -29,7 +29,7 @@ from .api_capacity import llm_parallelism
 from .certificates import period
 from .guide import guide_ids
 from .quick_checks import SINGLE, single_proof, eligible, training_cues
-from .item_plan import is_combined, form_name
+from .item_plan import is_combined, form_name, image_profile
 from . import montage
 from .run_store import RunOwnershipLost, check_cancelled
 from .settings import ALLOWED_EXTENSIONS, positive_int
@@ -224,8 +224,9 @@ class EvidenceReader:
     def read(self, path, name, source_format=None):
         spec = None
         slides = (source_format or Path(name).suffix.lower().lstrip(".")) == "pptx"
-        if self.item_first and form_name(name):
-            self.cache_tag += "-scope-detail-v2"
+        if self.item_first:
+            self.target, suffix = image_profile(name)
+            self.cache_tag += suffix
         if self.item_first and not is_combined(name) and not form_name(name):
             routes = guide_ids(name)
             if not slides and callable(getattr(self.extractor.analysis_client, "select_pages", None)):
@@ -234,10 +235,6 @@ class EvidenceReader:
                 self.target = next(iter(routes))
                 yield from self._until_proven(path, name, source_format)
                 return
-            if routes in ({"EHS-13"}, {"EHS-18"}):
-                self.target = next(iter(routes))
-                if self.target == "EHS-18":
-                    self.cache_tag += "-general-roster-v2"
         maximum = self.parallelism
         timing = getattr(self.extractor, "request_times", None)
         cues = set()
@@ -362,7 +359,7 @@ class EvidenceReader:
                     raise ValueError("이미지 픽셀 수가 판독 한도를 초과합니다.")
                 picture = ImageOps.exif_transpose(source)
                 side = max(128, self.image_side)
-                if whole:
+                if whole or self.target in {"EHS-18", "EHS-19", "EHS-23"}:
                     picture.thumbnail((side, side), Image.Resampling.LANCZOS)
                 # Adjacent pieces overlap to preserve characters on tile boundaries.
                 step = side - min(64, side // 8)
@@ -531,13 +528,17 @@ class EvidenceReader:
                             native = ""
                         visual = (self.item_first and slide_numbers is not None) or _needs_image(
                             page, native, certificate_page=(total == 1 and not slides and sheet_sections is None))
-                        if (self.item_first and (self.target == "EHS-18" or (
-                                re.search("일반(?:건강)?검진", "".join(native.split())) and "암검진" in "".join(native.split())))
-                                and re.search(r"수검완료|미수검|대상아님", "".join(native.split()))
-                                and not re.search(r"\||\t", native)):
-                            # A flattened table no longer identifies which of
-                            # the cancer/general columns a completion belongs to.
-                            visual = True
+                        if self.item_first and not visual:
+                            body = "".join(native.split())
+                            if (self.target == "EHS-18" or ("일반검진" in body and re.search("암검진|구강검진", body))):
+                                # Delimiters in a heading do not prove the rows still align.
+                                from .general_exam import MARK, _aligned_column
+                                visual = bool(MARK.search(body) and not _aligned_column([{"text": native}]))
+                            elif self.target == "EHS-23" and "재해율" in body:
+                                from .criteria import _kosha_rows
+                                visual = not any(field == "own" for _, field, _ in _kosha_rows(native))
+                            elif self.target == "EHS-04":
+                                visual = True  # Stamps and checked cells may be vector shapes.
                         # A native source can be shown by the text evidence viewer.
                         image = render_page_image(page) if visual or (self.persistent and not self.item_first) else None
                     if slides and slide_text:

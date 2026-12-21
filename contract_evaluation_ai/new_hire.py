@@ -15,11 +15,19 @@ COURSE = re.compile(r"신규|채용|입사")
 OTHER = re.compile(r"정기(?:안전보건|안전)?교육|특별(?:안전보건|안전)?교육|작업내용변경")
 NEGATIVE = re.compile(r"미이수|불참|결석|미수료|교육예정|계획시간|미실시|시간부족|미충족")
 DATE = re.compile(r"(?<!\d)(?:(20\d\d)[년./-])?(\d{1,2})[월./-](\d{1,2})(?:일|(?!\d|시간|분))")
-HOURS = re.compile(r"(?<![\d.])(\d{1,2}(?:\.\d{1,2})?)시간(?:(\d{1,2})분)?")
+HOURS = re.compile(r"(?<![\d.])(\d{1,2}(?:\.\d{1,2})?)(?:시간|[hH](?![a-zA-Z]))(?:(\d{1,2})분)?")
 GROUP = re.compile(r"(?:제?\d{1,3}기|[A-Za-z0-9]{1,6}(?:반|조|팀)|(?:20\d\d년)?\d{1,2}월(?:신규)?(?:채용자|입사자))")
 SESSION = re.compile(r"(?:제)?(\d+)(?:회차|차시|회|일차|차)(?!량)")
 PERSON = re.compile(r"(?:교육생|성명|수강자|이름)\s*[:：|]\s*([가-힣A-Za-z0-9*○-]+)")
 NOT_ID = re.compile(r"[*○●□×]|미상|불명|흐림|미확인|마스킹|판독|^없음$|^대상자?$|^(?:신규)?(?:채용|입사)(?:자|근로자)?(?:전원)?$")
+
+
+def _lesson_text(quote):
+    # Rev4 p.20 prints every course option on the same sheet. An unchecked
+    # option and an explicit zero count of absentees are not negative records.
+    text = compact(quote)
+    text = re.sub(r"(?:미이수|미수료|불참|결석)자?(?:수|인원)?[:：]?(?:0명|없음)", "", text)
+    return re.sub(r"(?:□|☐|\[\s*\])(?:\d+[.)])?(?:" + OTHER.pattern + r")", "", text)
 
 
 def _minutes(value):
@@ -47,9 +55,18 @@ def _identifier(value):
     return "" if len(value) < 2 or NOT_ID.search(value) else value
 
 
+def documented_session(fact):
+    """An observed short session is evidence even when it was not tagged as 8h."""
+    text = _lesson_text(fact["evidence_summary"])
+    return bool(COURSE.search(text) and "교육" in text and not OTHER.search(text)
+                and not re.search(r"예정|계획|취소|불참|미이수", text)
+                and re.search(r"이수|수료|교육실시|출석확인|참석서명|참석완료", text)
+                and any(identity and day for identity, day, *_ in fact.get("hire_sessions", ())))
+
+
 def sessions(candidate, quote):
     """Accept only identifiers and time values supported by the same quotation."""
-    text = compact(quote)
+    text = _lesson_text(quote)
     spaced = re.sub(r"(?<=\d)\s+(?=\d)", "|", unicodedata.normalize("NFKC", quote))
     spaced = compact(spaced)
     years = set(re.findall(r"(20\d\d)년", spaced))
@@ -57,6 +74,23 @@ def sessions(candidate, quote):
     if OTHER.search(text) or NEGATIVE.search(text):
         return ()
     values = candidate.get("training")
+    # Recover consecutive dated rows even if the reader collapsed them into
+    # one fact. Never pair the date of one row with the hours of another.
+    lines = quote.splitlines()
+    dated = [line for line in lines if DATE.search(line) and HOURS.search(line.replace(" 시간", "시간"))]
+    if len(dated) > 1:
+        names = set(PERSON.findall(quote))
+        shared = next(iter(names)) if len(names) == 1 and not any(PERSON.search(line) for line in dated) else ""
+        combined = []
+        for line in dated:
+            events = sessions({}, line)
+            for identity, day, slot, minutes, daily in events:
+                if shared and _identifier(shared) and not identity:
+                    identity = ("", _identifier(shared))
+                if day:
+                    combined.append((identity, day, slot, minutes, daily))
+        if combined:
+            return tuple(dict.fromkeys(combined))
     records = []
     for event in values if isinstance(values, list) and values else [{}]:
         if not isinstance(event, dict):
@@ -92,19 +126,19 @@ def sessions(candidate, quote):
 
 
 def explicit_lesson(row):
-    """A short, already transcribed single-person record needs no second extraction."""
+    """A short transcribed record with attendance and content needs no second extraction."""
     quote = row["text"].strip()
     if len(quote) > 480 or row.get("reference_only") or row.get("status", "ok") != "ok":
         return ()
-    text = compact(quote)
+    text = _lesson_text(quote)
     if (not COURSE.search(text) or "교육" not in text
-            or not re.search("이수완료|교육완료|수료완료|참석완료|교육실시", text)
+            or not re.search("이수완료|교육완료|수료완료|참석완료|교육실시|참석서명|출석확인", text)
             or not re.search(r"교육내용[:：|].{2}", text)
             or re.search("시험|교안|미달|부족|미참석|취소|예정|계획|명단|누적|총시간|합계|강사|결재|미확인", text)
-            or len(PERSON.findall(quote)) != 1 or not eligible(quote, row["file_name"], row["location"])):
+            or not PERSON.search(quote) or not eligible(quote, row["file_name"], row["location"])):
         return ()
     records = sessions({}, quote)
-    if len(records) == 1 and records[0][0] and records[0][0][1] and records[0][1]:
+    if records and all(identity and identity[1] and day for identity, day, *_ in records):
         return records
     return ()
 
@@ -164,7 +198,7 @@ def _aliases(events, suggested=()):
 
 def confirmed_failure(cited):
     for fact in cited:
-        q = compact(fact["evidence_summary"])
+        q = _lesson_text(fact["evidence_summary"])
         if OTHER.search(q) or re.search("미이수자?[:：]?0명|미이수자?없음|판독불가|불명확|확인불가|미이수여부|미수료여부", q):
             continue
         if re.search("미이수|미수료|교육미실시|교육미제출|시간미달|교육시간부족|교육누락", q):
@@ -183,13 +217,14 @@ def _hours(minutes):
 def duration(facts, *, roster=False, suggested=()):
     """Return (time verified, short public explanation, source rows). No names in explanations."""
     groups = defaultdict(dict)
+    conflicts = set()
     uncertain = False
     rows = []
     for fact in facts:
         if fact["role"] == "reference":
             continue
         quote = fact["evidence_summary"]
-        text = compact(quote)
+        text = _lesson_text(quote)
         if not (COURSE.search(text) or 1 in fact.get("met", ()) or
                 (COURSE.search(fact["file_name"]) and "교육" in text)):
             continue
@@ -221,6 +256,7 @@ def duration(facts, *, roster=False, suggested=()):
         key = (day, slot)
         old = groups[group].get(key)
         if old and old[0] != minutes:
+            conflicts.add(group)
             uncertain = True
         groups[group][key] = (minutes, fact)
     if not groups:
@@ -231,6 +267,8 @@ def duration(facts, *, roster=False, suggested=()):
     if roster and len(groups) != 1:
         return False, "", []
     for group, entries in groups.items():
+        if group in conflicts:
+            continue
         _, daily = group
         entries = sorted(entries.items())
         threshold = 60 if daily else 480
@@ -239,10 +277,12 @@ def duration(facts, *, roster=False, suggested=()):
                            for day in (entries[0][0][0], entries[-1][0][0]))
             if last > first + relativedelta(months=3):
                 uncertain = True
+                continue
             # An unnumbered daily total may repeat a numbered session.
             days = [day for (day, _), _ in entries]
             if any(not slot and days.count(day) > 1 for (day, slot), _ in entries):
                 uncertain = True
+                continue
         total = sum(m for _, (m, _) in entries)
         if total < threshold:
             unmatched = True
@@ -250,7 +290,9 @@ def duration(facts, *, roster=False, suggested=()):
         if best is None or len(entries) > len(best):
             best = entries
             similar = group in aliases
-    if uncertain or best is None:
+    # One unrelated, incomplete attendance record must not invalidate an
+    # independent completed sample. A proposed roster link is checked as a set.
+    if (roster and uncertain) or best is None:
         return False, "분할교육 성명·명단 대조 필요" if len(groups) > 1 else "추가 교육시간 확인 필요", []
     times = [m for _, (m, _) in best]
     detail = " + ".join(_hours(m) for m in times) if len(times) <= 4 else f"{len(times)}회"

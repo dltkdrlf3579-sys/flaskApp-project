@@ -49,6 +49,33 @@ def _date(raw):
         return None
 
 
+def _examined_count(text):
+    """Read the examined group, never the 대상 근로자 or 총근로자수 fields."""
+    body = re.sub(r"\s+", "", text)
+    labelled = re.search(r"(?:건강진단을?받은근로자|총검진인원|실시인원|수검인원)"
+                         r"[|:：]*(?:수|계)?[|:：]*(\d{1,6})(?!\d)", body)
+    if labelled:
+        return int(labelled[1])
+    # Rev4 p.27 has two consecutive 계/남/여 groups. Accept the fourth
+    # numeric cell only when that exact header and the aggregate row exist.
+    if not re.search(r"대상근로자건강진단을?받은근로자.{0,80}계남여계남여", compact(text)):
+        return None
+    for line in text.splitlines():
+        match = re.match(r"^[|\s]*(?:건강\s*진단\s*현황[|\s]*)?계[|\s]+실인원[|\s]+(.+)", line)
+        if match:
+            values = [x.strip() for x in re.split(r"[|\t]", match[1].strip("| \t"))]
+            if len(values) >= 4 and values[0].isdecimal() and values[3].isdecimal():
+                return int(values[3])
+    return None
+
+
+def unsuitable_special(text, name):
+    body = compact(name + " " + text)
+    return _examined_count(text) == 0 or bool(re.search(r"개인(?:별)?(?:건강)?(?:검진|진단)(?:이력|결과)|개인별결과|개인표|"
+                          r"자체(?:집계|관리|작성)|미실시|실시예정|실시계획|"
+                          r"(?:수검|실시|검진|진단)(?:인원|자수|인원수|자)?0명", body))
+
+
 def single_proof(key, text, name, as_of):
     """The reader and the scorer use exactly the same stopping condition."""
     if key not in SINGLE or not eligible(text, name):
@@ -63,11 +90,19 @@ def single_proof(key, text, name, as_of):
         return None
     body = re.sub(r"\s+", "", text)
     if key == "EHS-19":
-        title = re.search(r"(?:특수건강(?:검진|진단)|배치전(?:건강)?(?:검진|진단)).{0,12}결과(?:표|서|통보)", body)
+        if unsuitable_special(text, name):
+            return None
+        title = re.search(r"(?:특수(?:건강)?|배치[전후](?:건강)?)(?:검진|진단).{0,12}결과(?:표|서|통보)", body)
         hospital = re.search(r"병원|의원|의료원|의료재단|검진기관[:：][가-힣]{2,}|건강진단기관[:：][가-힣]{2,}", body)
         actual = re.search(r"(?:수검|실시|검진|진단)(?:인원|자수|인원수|자)?[|:：]*[1-9]\d*명", body)
-        if re.search(r"(?:수검|실시|검진|진단)(?:인원|자수|인원수|자)?[|:：]*0명", body):
-            return None
+        # Rev4 p.27. The headcount at the top is not the number examined.
+        # The lower table reports examined workers separately, often without 명.
+        period_match = re.search(r"실시기간[|:：]*20\d\d[./년-]\d{1,2}[./월-]\d{1,2}", body)
+        reported = _examined_count(text)
+        official = ("건강진단을받은근로자" in compact(body) and "검진기관" in compact(body)
+                    and re.search(r"총근로자수[|:：]*(?:계[|:：]*)?[1-9]\d*", body))
+        if title and period_match and (hospital or official) and reported:
+            return "특수건강진단 결과표 · 실시기간 및 건강진단을 받은 근로자 집계 확인"
         if title and hospital and (actual or re.search(r"(?:검진|진단|실시)일(?:자)?[|:：]*20\d{2}[년./-]\d", body)):
             return "의료기관 발급 특수건강진단 결과표 및 실시 내역 확인"
     if key == "EHS-11" and day and "관리감독자" in body and re.search(r"현장점검|순회점검|순시점검", body):

@@ -12,8 +12,8 @@ CHECKS = {
                "공급자·협력사도 안전방침과 요구사항 준수"),
     "EHS-03": ("위험성평가 목표와 지표", "작업 전 회의(TBM) 목표와 지표",
                "안전보건 예산 집행 목표와 지표", "경영자 검토 목표와 지표"),
-    "EHS-04": ("대표이사 및 경영책임자 서명·결재 확인", "각 점검항목에 자체 관리실적 기입(Y/N만은 제외)",
-               "각 점검항목에 Y/N 등 점검 결과 표시", "법적 요구사항 위반 명시"),
+    "EHS-04": ("대표이사·경영책임자 서명, 날인 또는 결재 확인", "세부 내용에 작성한 관리 실적",
+               "예·아니오, Y/N, 체크 등 실제 점검 표시"),
     "EHS-05": ("업체의 실제 안전보건 조직도에 역할과 조직 배치가 보임",),
     "EHS-06": ("관리책임자 선임증", "동일 직책 교육수료증"),
     "EHS-07": ("관리감독자 선임증", "동일 직책 교육수료증"),
@@ -136,39 +136,172 @@ def plan_result(item, rows):
                        [found[i] for i in range(4)])
 
 
+def _rate_label(cell):
+    label = compact(cell)
+    if re.fullmatch(r"(?:해당|귀|본)?(?:당사|업체|기업체?|사업장|회사)(?:의)?(?:산업)?(?:재해율|산재율)?|재해율", label):
+        return "own"
+    if re.fullmatch(r"동종(?:업종)?(?:동일?규모)?(?:업종)?(?:의)?(?:평균)?(?:산업)?(?:재해율|산재율)?(?:평균)?", label):
+        return "mean"
+    if re.fullmatch(r"(?:사업장|기업)?(?:사망(?:재해)?(?:자|인원|건)?수?|사망재해발생여부)(?:명|건)?", label):
+        return "deaths"
+
+
+_PERIOD = re.compile(
+    r"(?<!\d)(20\d\d)\s*(?:년|[./-])\s*(?:0?[1-9]|1[0-2])\s*월?\s*"
+    r"(?:~|～|∼|–|—|-|부터)\s*(20\d\d)\s*(?:년|[./-])\s*(?:0?[1-9]|1[0-2])(?!\d)\s*월?")
+
+
+def _kosha_rows(text):
+    """KOSHA '사업장 산업재해율 조회 결과': separate the two metric blocks."""
+    block = ""
+    header = ""
+    for raw in text.splitlines():
+        line = raw.replace("*", "").replace("％", "%").strip()
+        token = compact(line)
+        if not token:
+            continue
+        if "산출방식" in token:
+            block = header = ""
+            continue
+        if "사고사망만인율" in token and not _PERIOD.search(line):
+            block, header = "fatal", token
+            continue
+        if re.match(r"^(?:2|기간)?재해율", token) and not _PERIOD.search(line):
+            block, header = "rate", token
+            continue
+        if not block:
+            continue
+        period = _PERIOD.search(line)
+        if not period:
+            header += token
+            continue
+        if period[1] != period[2] or "년평균" in token or "기업" not in header:
+            continue
+        tail = line[period.end():].strip(" |:\t")
+        values = [v.strip() for v in re.split(r"[|\t]", tail)] if re.search(r"[|\t]", tail) else tail.split()
+        values = [re.sub(r"\s*(?:%|‱|‰)$", "", v) for v in values]
+        if not values or not re.fullmatch(r"\d+(?:\.\d+)?", values[0]):
+            continue
+        y = int(period[1])
+        if "동종동규모평균" not in header or header.index("기업") > header.index("동종동규모평균"):
+            continue
+        if block == "fatal" and len(values) == 2:
+            # A positive company rate establishes occurrence, not a headcount.
+            if Decimal(values[0]) > 0:
+                yield y, "fatal", "1"
+        elif (block == "rate" and "전체" in header and not re.search("사고|질병", header.partition("전체")[0])
+              and len(values) in (2, 6) and re.fullmatch(r"\d+(?:\.\d+)?", values[1])):
+            yield y, "own", values[0]
+            yield y, "mean", values[1]
+
+
+def _accident_rows(text):
+    """Map either orientation of the insurer's table without sorting its numbers."""
+    if any(_PERIOD.search(line) for line in text.splitlines()):
+        yield from _kosha_rows(text)
+        return
+    years, columns = {}, {}
+    for raw in text.splitlines():
+        line = raw.replace("％", "%").replace("*", "").strip(" |\t")
+        if not line:
+            continue
+        inline = re.fullmatch(r"(20\d{2})년\s*[|, ]*"
+                              r"(?:당사|업체|사업장|기업)\s*재해율\s*[:= ]\s*(\d+(?:\.\d+)?)\s*%"
+                              r"\s*[|, ]*동종(?:업종)?(?:\s*동규모)?\s*평균(?:재해율)?\s*[:= ]\s*(\d+(?:\.\d+)?)\s*%"
+                              r"(?:\s*[|, ]*사망(?:자|재해)?\s*[:= ]\s*(\d+)\s*(?:명|건))?", line)
+        if inline:
+            for field, value in zip(("own", "mean", "deaths"), inline.groups()[1:]):
+                if value is not None:
+                    yield int(inline[1]), field, value
+            continue
+        if "|" in line or "\t" in line:
+            cells = [c.strip() for c in re.split(r"[|\t]", line)]
+        else:
+            cells = re.split(r"\s+", re.sub(r"(?<=\d)\s+(?=[%명건])", "", line))
+            if years and len(cells) > len(years):
+                combined = "".join(cells[:-len(years)])
+                if _rate_label(combined):
+                    cells = [combined, *cells[-len(years):]]
+        dates = {i: int(m[1]) for i, c in enumerate(cells)
+                 if (m := re.fullmatch(r"(20\d\d)(?:년도?)?", c))}
+        labels = {i: field for i, c in enumerate(cells) if (field := _rate_label(c))}
+        if len(dates) >= 3:
+            years, columns = dates, {}
+        elif {"own", "mean"} <= set(labels.values()):
+            columns, years = labels, {}
+        elif years and len(labels) == 1:
+            field = next(iter(labels.values()))
+            # A header may omit the corner cell entirely.
+            if len(cells) == len(years) + 1 and min(years) in (0, 1) and next(iter(labels)) == 0:
+                for y, value in zip(years.values(), cells[1:]):
+                    yield y, field, value
+        elif columns and 0 in dates and len(cells) > max(i for i, k in columns.items() if k != "deaths"):
+            for i, field in columns.items():
+                if i < len(cells):
+                    yield dates[0], field, cells[i]
+
+
+def accident_score(entries):
+    """Keys are years before assessment. Only the two latest affect fatalities."""
+    if any(deaths for n, (_, deaths) in entries.items() if n <= 2):
+        return -10, "최근 2년 사망재해 확인"
+    count = sum(hit for hit, _ in entries.values())
+    if count >= 2:
+        return -10, f"동종·동규모 평균 이상 {count}개년"
+    if len(entries) < 3:
+        return None, "최근 3개년 기업·동종동규모 평균 재해율 비교값 미확인"
+    # Absence of a fatalities column is not evidence of zero deaths and
+    # does not block the independent three-year rate comparison.
+    return (-5, "동종·동규모 평균 이상 1개년") if count else (0, "3개년 모두 동종·동규모 평균 미만")
+
+
 def accident_result(item, rows, as_of):
     """Only use complete, explicitly labelled annual comparisons in one document."""
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(as_of)):
         return None
     year = int(str(as_of)[:4])
     table = {}
+    cells = {}
+    proof = []
     sources = set()
     for row in rows:
         if row.get("reference_only") or not eligible(row["text"], row["file_name"], row["location"]):
             continue
         text = row["text"]
-        if "근로복지공단" not in text and "안전보건공단" not in text:
+        title = compact(text + " " + row["file_name"])
+        kosha = "사업장산업재해율조회결과" in title
+        if not re.search(r"(?:산업)?재해율|산재율", title) or not (kosha or "확인서" in title):
             continue
-        if "산업재해율" not in text or "확인서" not in text:
+        if not kosha and not re.search("근로복지공단|안전보건공단|kosha|공단발급", title):
             continue
-        for line in text.splitlines():
-            match = re.search(r"(?<!\d)(20\d{2})년\s*[|, ]*"
-                              r"(?:당사|업체|사업장)\s*재해율\s*[:= ]\s*(\d+(?:\.\d+)?)\s*%"
-                              r"\s*[|, ]*동종(?:업종)?\s*평균(?:재해율)?\s*[:= ]\s*(\d+(?:\.\d+)?)\s*%"
-                              r"\s*[|, ]*사망(?:자|재해)?\s*[:= ]\s*(\d+)\s*(?:명|건)", line)
-            if match:
-                y, own, mean, deaths = match.groups()
-                if int(y) in table:
-                    return None
-                sources.add(row["file_id"])
-                table[int(y)] = (Decimal(own) >= Decimal(mean), int(deaths),
-                                 source(row, "공단 재해율 비교", line.strip()[:400]))
-    if len(sources) != 1 or set(table) != {year - i for i in range(1, 4)}:
+        for y, field, value in _accident_rows(text):
+            if not 1 <= year - y <= 3:
+                continue
+            if field == "deaths":
+                value = re.sub(r"[명건]$", "", value).strip()
+                if value in ("없음", "무", "해당없음"):
+                    value = "0"
+                elif value in ("유", "있음", "발생", "발생함"):
+                    value = "1"
+                if not value.isdecimal():
+                    continue
+            elif not re.fullmatch(r"\d+(?:\.\d+)?\s*%?", value):
+                continue
+            number = Decimal(value.rstrip("%").strip())
+            if cells.setdefault((y, field), number) != number:
+                return None
+            sources.add(row["file_id"])
+            if not proof or proof[-1]["unit_key"] != row["unit_key"]:
+                proof.append(source(row, "공단 재해율 비교", text[:1200]))
+    for y in range(year - 3, year):
+        if (y, "own") in cells and (y, "mean") in cells:
+            table[year-y] = (cells[y, "own"] >= cells[y, "mean"],
+                             cells.get((y, "fatal")) or cells.get((y, "deaths")))
+    if len(sources) != 1:
         return None
-    deaths = sum(table[year-i][1] for i in (1, 2))
-    count = sum(v[0] for v in table.values())
-    if table[year-3][0] and count < 3 and not deaths:
-        return None  # The result depends on which observation window is used.
-    points = -10 if deaths or count >= 2 else -5 if count else 0
-    return awarded(item, f"최근 2년 사망재해 {deaths}건" if deaths else f"동종 평균 이상 {count}개년",
-                   [v[2] for v in table.values()], points)
+    if any(cells.get((year-i, k)) for i in (1, 2) for k in ("fatal", "deaths")):
+        return awarded(item, "최근 2년 사망재해 확인", proof, -10)
+    if len(table) != 3:
+        return None
+    points, reason = accident_score(table)
+    return awarded(item, reason, proof, points) if points is not None else None

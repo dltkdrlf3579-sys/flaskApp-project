@@ -41,11 +41,46 @@ def assess(cases, n, tags, **options):
     return grade(cases, n, [unit(q, i) for i, q in enumerate(tags, 1)], Facts(tags), **options)
 
 
+@pytest.mark.parametrize("tags,points", [
+    ({"대표이사 서명 확인": [], "의무 이행 여부 | 아니오 ☑": [4],
+      "세부 내용 | 5월 현장점검 4회 실시": []}, 3),
+    ({"대표이사 날인 확인": [1], "안전·보건 관계 법령에 따른 의무 이행 여부 | 아니오 ☑": [3, 4],
+      "세부 내용 | 5월 현장점검 4회 실시, 방호덮개 교체 완료": [2]}, 3),
+    ({"대표이사 전자결재": [1], "의무 이행 여부 | 아니오 ☑": [3, 4],
+      "해당 이행 내용에 대한 파일 첨부 또는 자체 실적 내용 작성": [2]}, 2),
+    ({"대표이사 서명란 공란": [1], "점검 결과 | 예 ☑": [3], "세부 내용 | 설비 2건 개선": [2]}, 0),
+    ({"경영책임자 서명 확인": [1], "점검 미실시": [3, 4]}, 0),
+    ({"서명 확인": [1], "법적 요구사항 위반": [4]}, 0),
+])
+def test_guide_p12_approval_check_details_not_a_legal_opinion(cases, tags, points):
+    model = Facts(tags)
+    result = grade(cases, 4, [unit(q, i) for i, q in enumerate(tags, 1)], model)
+    assert result["score"] == points
+    assert "법적 요구사항 위반" not in result["reason"]
+    assert "법적 요구사항 위반" not in model.calls[0]
+
+
+@pytest.mark.parametrize("bad", ["개인 검진이력", "업체 자체관리", "미실시", "실시인원 0명"])
+def test_guide_p27_no_credit_for_personal_or_empty_special_exam(cases, bad):
+    assert assess(cases, 19, {SPECIAL + " " + bad: [1]})["score"] == 0
+
+
+def test_unrelated_not_examined_does_not_cancel_hospital_report(cases):
+    assert assess(cases, 19, {"특수검진 실시 결과표 검진기관 기재 및 수검인원 확인": [1],
+                              "다른 서류의 검사 미실시": []})["score"] == 1
+
+
+def test_short_lesson_is_not_individually_required_to_earn_a_full_attendance_tag(cases):
+    records = {"신규채용 교육일지 성명: 가나다 2026-09-21 4시간 이수": [],
+               "신규채용 교육일지 성명: 가나다 2026-09-22 4시간 이수": []}
+    assert assess(cases, 13, records)["score"] == 1
+
+
 @pytest.mark.parametrize("n, records, score", [
     (1, {CERT: []}, 5),
     (2, {"근로자의 생명과 안전 우선": [1], "위험 제거에 자원 지원": [2]}, 0),
     (3, {"목표 위험성평가 연 1회": [1], "목표 TBM 매일": [2], "안전보건 예산 집행 100%": [3]}, 0),
-    (4, {"결재 서명": [1], "점검 항목 Y/N": [3]}, 1),
+    (4, {"결재 서명": [1], "점검 항목 Y/N": [3]}, 2),
     (5, {"환경안전 조직도 관리감독자": [1]}, 1),
     (6, {"책임자 선임증 성명: 시험가": [1]}, 0.5),
     (7, {"관리감독자 선임증": [1], "관리감독자 교육 수료증 성명 흐림": [2]}, 1),

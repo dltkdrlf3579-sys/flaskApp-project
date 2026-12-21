@@ -134,6 +134,67 @@ def test_accident_arithmetic(cases, last, deaths, score):
     assert grade(cases, 23, [unit(text)], ai)["score"] == score and not ai.calls
 
 
+@pytest.mark.parametrize("company, deaths, score", [
+    ("0.12 | 0 | 0.02", "0 | 0 | 0", 0),
+    ("0.12 | 0.20 | 0.02", "0 | 0 | 0", -5),
+    ("0.12 | 0.21 | 0.40", "0 | 0 | 0", -10),
+    ("0.12 | 0 | 0.02", "1 | 0 | 0", -10),
+    ("0.12 | 0 | 0.02", "0 | 0 | 1", 0),
+])
+def test_accident_table_years_across(cases, company, deaths, score):
+    text = ("한국산업안전보건공단 산업재해율 확인서\n"
+            "| 구분 | 2025년 | 2024년 | 2023년 |\n"
+            "| 동종·동규모 평균(%) | 0.13 | 0.20 | 0.30 |\n"
+            f"| 기업(%) | {company} |\n| 사망자수(명) | {deaths} |")
+    ai = FakeAI()
+    r = grade(cases, 23, [unit(text), unit(text, kind="image")], ai)
+    assert r["score"] == score and not ai.calls and r["evidence"]
+
+
+def test_accident_years_down_reversed_columns(cases):
+    text = ("산업안전보건공단 산업재해율 확인서\n"
+            "연도 | 동종동규모 평균 | 기업 | 사망자\n"
+            "2023 | 0.4% | 0.7% | 0명\n2024 | 0.5% | 0.1% | 0명\n2025 | 0.1% | 0% | 0명")
+    assert grade(cases, 23, [unit(text)], FakeAI())["score"] == -5
+
+
+KOSHA_TABLE = """사업장 산업재해율 조회 결과
+① 사고사망만인율
+기간 | 기업 | 동종동규모 평균
+2021년01월~2022년12월(2년 평균) | 0.00 | 0.70
+2021년01월~2021년12월 | 0.00 | 1.05
+2022년01월~2022년12월 | 0.00 | 0.53
+2023년01월~2023년09월 | 0.00 | 1.04
+② 재해율
+기간 | 전체 | 사고 | 질병
+기업 | 동종동규모 평균 | 기업 | 동종동규모 평균 | 기업 | 동종동규모 평균
+2021년01월~2022년12월(2년 평균) | 0.00 | 0.64 | 0.00 | 0.56 | 0.00 | 0.08
+2021년01월~2021년12월 | 0.00 | 0.84 | 0.00 | 0.75 | 0.00 | 0.09
+2022년01월~2022년12월 | 0.00 | 0.54 | 0.00 | 0.47 | 0.00 | 0.07
+2023년01월~2023년09월 | 0.00 | 0.88 | 0.00 | 0.74 | 0.00 | 0.13"""
+
+
+@pytest.mark.parametrize("old,new,expected", [
+    ("", "", 0), ("0.00 | 0.64", "9.99 | 0.64", 0),
+    ("0.00 | 0.74", "2.00 | 0.74", 0), ("0.00 | 0.88", "0.88 | 0.88", -5),
+    ("0.00 | 1.04", "1.00 | 1.04", -10), ("0.00 | 1.05", "1.00 | 1.05", 0),
+])
+def test_kosha_form(cases, old, new, expected):
+    cfg, sheet = cases
+    model = FakeAI()
+    result = evaluate_item(sheet[key(23)], [unit(KOSHA_TABLE.replace(old, new))],
+                           model, cfg, 16000, False, metadata={"assessment_date":"2024-02-14"})
+    assert result["score"] == expected and not model.calls, result
+
+
+def test_no_death_column_is_not_a_reason_to_defer(cases):
+    text = ("한국산업안전보건공단 산업재해율 확인서\n기간|기업|동종동규모 평균\n"
+            "2023년|0|0.10\n2024년|0.21|0.20\n2025년|0.33|0.30")
+    assert grade(cases, 23, [unit(text)], FakeAI())["score"] == -10
+    assert grade(cases, 23, [unit(text.replace("0.21", "0"))], FakeAI())["score"] == -5
+    assert grade(cases, 23, [unit(text.replace("0.21", "0").replace("0.33", "0"))], FakeAI())["score"] == 0
+
+
 def setup_run(monkeypatch, tmp_path, cases, names, selected, before=None, model=None):
     settings = dict(cases[0], selected_ids=[key(i) for i in selected])
     cfg = ConfigParser()
@@ -244,6 +305,10 @@ def test_real_47_page_pdf_stops_and_does_not_cache_a_full_read(tmp_path):
     assert api.calls == ["1쪽","2쪽","3쪽"] and doc["sampled"]
     assert not Path(doc["extracted_text_path"]).with_name("complete.json").exists()
     assert list(evidence_records([doc]))[-1]["text"] == SPECIAL
+    again = prepare_document(reader, a, "e", {}, lambda n: None)
+    assert again["sampled"] and api.calls == ["1쪽", "2쪽", "3쪽"]
+    # A full transcription must not reuse the reduced hospital-only summaries.
+    api.calls.clear()
     reader.item_first = False
     doc2 = prepare_document(reader, a, "e", {}, lambda n: None)
     assert len(api.calls) == 47 and len(list(evidence_records([doc2]))) == 47
@@ -300,7 +365,7 @@ def test_complete_cited_conditions_do_not_need_final_model(cases, number, quotes
 def test_incomplete_tagged_evidence_uses_worksheet(cases, number, quotes):
     ai = Labelled()
     result = grade(cases, number, [unit(t,i) for i,t in enumerate(quotes)], ai)
-    assert result["score"] == {4:1, 6:0.5, 15:0, 17:None}[number] and not ai.scores
+    assert result["score"] == {4:2, 6:0.5, 15:0, 17:None}[number] and not ai.scores
     if number == 17:
         assert result["status"] == "not_applicable"
 
@@ -553,6 +618,98 @@ def test_general_exam_uses_native_heading_and_visual_column_only(cases):
     assert grade(cases,18,rows + [marks],FakeAI())["score"] == 1
     marks["text"] = "일반검진 실시여부: 미수검,미수검,미수검,미수검"
     assert grade(cases,18,rows + [marks],FakeAI())["score"] == 0
+
+
+@pytest.mark.parametrize("values", ["수검완료, 대상아님", "\n1. 수검완료\n2. 대상아님"])
+def test_general_reading_survives_flattened_mixed_pdf(cases, values):
+    native = unit("국민건강보험공단 2026년 일반검진 실시여부 | 암검진\n1 대상 수검완료 미수검\n2 대상아님 미수검")
+    visual = dict(native, kind="image", text="일반검진 실시여부: " + values)
+    r = grade(cases, 18, [native, visual], FakeAI())
+    assert r["score"] == 1 and "기준 1명" in r["reason"] and "대상아님 1명 제외" in r["reason"]
+
+
+def test_markdown_border_does_not_shift_general_column(cases):
+    row = unit("국민건강보험공단 2026년 일반검진\n성명 | 일반검진 실시여부 | 위암\n| 가** | 수검완료 | 미수검 |")
+    assert grade(cases, 18, [row], FakeAI())["score"] == 1
+
+
+def test_general_list_does_not_count_adjacent_exam():
+    from contract_evaluation_ai.general_exam import _status_list
+    assert not _status_list("일반검진 실시여부 | 위암\n미수검 | 수검완료")
+    assert not _status_list("일반검진 실시여부: 수검완료 10명")
+
+
+def test_rev4_p26_nhis_roster_year_and_only_the_general_column(cases):
+    # Guide p.26. Deliberately change oral exam values, which must have no effect.
+    content = """받은일자 2022.12.29 출력일자 2023.09.13
+2022년도 사업장 건강검진 대상자명단(일반/암 검진)
+건강검진 대상인원 | 총검진대상자 | 5명 | 사무직 | 1명 | 비사무직 | 2명
+연번|부서명|증번호|가입자명|주민등록번호|근무구분|일반검진 실시여부|구강검진 실시여부|위암|대장암|유방암|자궁경부암
+1|||||비사무직|수검완료|미수검|대상아님|대상아님|대상아님|대상아님
+2||||||수검완료|미수검|대상아님|대상아님|대상아님|대상아님
+3|||||사무직|대상아님|수검완료|대상아님|본인부담없음2|대상아님|대상아님
+4||||||대상아님|수검완료|대상아님|본인부담없음2|대상아님|대상아님
+5|||||비사무직|수검완료|미수검|수검완료|대상아님|대상아님|대상아님"""
+    cfg, sheet = cases
+    result = evaluate_item(sheet[key(18)], [unit(content)], FakeAI(), cfg, 16000, False,
+                           metadata={"assessment_date": "2023-09-14"})
+    assert result["score"] == 1 and "대상아님 2명 제외" in result["reason"], result
+    assert "기준 3명" in result["reason"] and "2022년 3건" in result["reason"]
+
+
+def test_p26_flattened_oral_column_needs_separate_general_reading(cases):
+    text = "2026년도 사업장 건강검진 대상자명단\n일반검진 실시여부 구강검진 실시여부\n1 미수검 수검완료"
+    row = unit(text)
+    assert grade(cases, 18, [row], FakeAI())["score"] is None
+    image = dict(row, kind="image", text="검진연도 2026\n일반검진\n실시여부: 수검완료, 대상아님")
+    assert grade(cases, 18, [row, image], FakeAI())["score"] == 1
+
+
+def test_rev4_p27_special_exam_table_not_total_headcount(cases):
+    text = """특수 건강진단 결과표
+총근로자수 | 계 | 12 | 남 | 10 | 여 | 2
+실시 기간 | 2022-06-13 ~ 2022-06-13
+대상 근로자 | 2
+건강진단을 받은 근로자 | 계 | 2
+검진기관명 | 시험의료원"""
+    model = FakeAI()
+    assert grade(cases, 19, [unit(text)], model)["score"] == 1 and not model.calls
+    assert grade(cases, 19, [unit(text.replace("계 | 2", "계 | 0"))], model)["score"] == 0
+    table = text.split("대상 근로자")[0] + """구분 | 대상 근로자 | 건강진단을 받은 근로자 | 질병 유소견자
+계 | 남 | 여 | 계 | 남 | 여
+계 | 실인원 | 2 | 2 | | 2 | 2 | |
+검진기관명 | 시험의료원"""
+    direct = FakeAI()
+    assert grade(cases, 19, [unit(table)], direct)["score"] == 1 and not direct.calls
+    assert grade(cases, 19, [unit(table.replace("| | 2 |", "| | 0 |"))], model)["score"] == 0
+
+
+def test_rev4_p31_annual_overall_comparisons_not_multiyear_or_ytd(cases):
+    text = """사업장 산업재해율 조회 결과
+① 사고사망만인율
+기간 | 기업 | 동종동규모 평균
+2020년01월~2022년12월(3년 평균) | 1.00 | 0.17
+2022년01월~2022년12월 | 0.00 | 0.14
+② 재해율
+기간 | 전체 | 사고 | 질병
+기업 | 동종동규모 평균 | 기업 | 동종동규모 평균 | 기업 | 동종동규모 평균
+2020년01월~2022년12월(3년 평균) | 1.00 | 0.63 | 0.00 | 0.58 | 0.00 | 0.06
+2020년01월~2020년12월 | 0.00 | 0.65 | 0.00 | 0.60 | 0.00 | 0.06
+2021년01월~2021년12월 | 0.00 | 0.63 | 0.00 | 0.57 | 0.00 | 0.06
+2022년01월~2022년12월 | 0.00 | 0.61 | 0.00 | 0.56 | 0.00 | 0.05
+2023년01월~2023년06월 | 2.00 | 0.30 | 0.00 | 0.28 | 0.00 | 0.02"""
+    cfg, sheet = cases
+    model = FakeAI()
+    result = evaluate_item(sheet[key(23)], [unit(text)], model, cfg, 16000, False,
+                           metadata={"assessment_date":"2023-09-14"})
+    assert result["score"] == 0 and not model.calls, result
+
+
+def test_structured_exam_column_precedes_incomplete_visual(cases):
+    native = unit("건강보험공단 2026년\n성명|일반검진 실시여부|위암\n가**|수검완료|미수검\n나**|미수검|수검완료")
+    visual = dict(native, kind="image", text="일반검진 실시여부: 수검완료")
+    r = grade(cases, 18, [native, visual], FakeAI())
+    assert r["score"] is None and "기준 2명" in r["reason"]
 
 
 def test_job_prompt_sections_are_isolated(tmp_path):

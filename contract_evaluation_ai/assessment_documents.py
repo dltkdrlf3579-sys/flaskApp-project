@@ -16,7 +16,6 @@ from PIL import Image
 
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
 from .run_store import RunOwnershipLost
-from .guide import guide_ids
 
 
 def stream_sha256(stream):
@@ -137,16 +136,13 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
     directory = root / fingerprint
     directory.mkdir(exist_ok=True, parents=True)
     marker = directory / "complete.json"
-    # Refresh legacy health roster transcriptions only, keeping the original artifact directory.
+    # Refresh only the dedicated forms whose image instructions changed.
     profile = ""
     if getattr(extractor, "item_first", False):
-        from .item_plan import form_name
+        from .item_plan import image_profile
         if detected == "pptx":
             profile = "whole-slides-v2-smartart"
-        if form_name(attachment["file_name"]):
-            profile += "-scope-detail-v2"
-        elif guide_ids(attachment["file_name"]) == {"EHS-18"}:
-            profile += "-general-roster-v2"
+        profile += image_profile(attachment["file_name"])[1]
     summary = None
     if marker.is_file():
         try:

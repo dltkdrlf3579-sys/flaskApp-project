@@ -258,7 +258,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         if mode != "internal":
             result.update(status="review_required", score=None)
         if item["item_id"] == "EHS-18":
-            logging.info("계약평가 job=%s EHS-18 general-roster-v2 facts-v7 status=%s score=%s",
+            logging.info("계약평가 job=%s EHS-18 general-roster-v4 facts-v8 status=%s score=%s",
                          job_id, result["status"], result["score"])
         return result
 
@@ -477,7 +477,7 @@ def _save_item_result(
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-facts-v7",
+                "contract-ehs-facts-v8",
             ),
         )
         conn.commit()

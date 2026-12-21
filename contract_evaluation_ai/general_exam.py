@@ -23,7 +23,7 @@ MARK = re.compile(r"수검완료|검진완료|미수검|미실시|대상아님|�
 GENERAL = re.compile(r"일반(?:건강)?검진(?:(?:실시|수검|검진|완료)(?:여부|상태|결과)?)?")
 STATUS = re.compile(r"(?:실시|수검|검진|완료)(?:여부|상태|결과)")
 ROSTER_COLUMN = re.compile(r"일반(?:건강)?검진(?:실시|수검)(?:여부|상태)")
-OTHER_TEST = re.compile(r"암검진|위암|대장암|유방암|자궁경부암|간암|폐암|특수건강")
+OTHER_TEST = re.compile(r"구강(?:건강)?검진|암검진|위암|대장암|유방암|자궁경부암|간암|폐암|특수건강")
 
 
 def _normal(value):
@@ -54,6 +54,37 @@ def _roster_date(text):
     return date.min
 
 
+def _status_list(text):
+    """Accept a labelled general-only list, even with numbered or wrapped rows."""
+    text = re.sub(r"(일반(?:건강)?검진)\s+(?=(?:실시|수검)(?:여부|상태))", r"\1", text)
+    value = _normal(text.replace("\n", ",")).replace("*", "")
+    header = ROSTER_COLUMN.search(value)
+    if (not header or OTHER_TEST.search(value[header.end():]) or MARK.search(value[:header.start()])
+            or TOTAL.search(value[:header.start()]) or DONE.search(value[:header.start()])):
+        return []
+    tail = value[header.end():].strip("=:：,|")
+    if not tail:
+        return []
+    tail = re.sub(r"(?:^|[,|;])(?:[-•]|\d{1,4}[.)번:：])", ",", tail)
+    if re.sub(r"[,|;/·，]+", "", MARK.sub("", tail)):
+        return []
+    return MARK.findall(tail)
+
+
+def _aligned_column(rows):
+    column = None
+    count = 0
+    for row in rows:
+        for line in row["text"].splitlines():
+            cells = _cells(line)
+            column = _column(cells, column)
+            if MARK.search(_normal(line)):
+                if column is None or not MARK.fullmatch(cells.get(column, "")):
+                    return False
+                count += 1
+    return count > 0
+
+
 def _pages(records):
     # Prefer a single representation of a page. Never count native text and a
     # transcription of the same table twice.
@@ -69,7 +100,12 @@ def _pages(records):
                             for r in variants.get("image", []))
         flattened = (OTHER_TEST.search(raw) or visual_column) and not any(
             re.search(r"\||\t", r["text"]) for r in native)
-        if native and not flattened and (DONE.search(raw) or MARK.search(raw)):
+        # A delimiter in the PDF heading does not imply that individual
+        # flattened rows still align. Prefer a dedicated general-only reading.
+        if (native and any(_status_list(r["text"]) for r in variants.get("image", []))
+                and not _aligned_column(native) and not (TOTAL.search(raw) and DONE.search(raw))):
+            yield [dict(r, header_only=True) for r in native] + variants["image"]
+        elif native and not flattened and (DONE.search(raw) or MARK.search(raw)):
             yield native
         elif native and (flattened or variants.get("image")):
             # The picture may transcribe only status cells. Keep the original
@@ -83,7 +119,10 @@ def _pages(records):
 def _cells(line):
     # Keep Excel column letters even when intermediate cells are empty.
     cells = {}
-    for index, cell in enumerate(re.split(r"[|\t]", line.strip(" "))):
+    line = line.strip(" ")
+    if line.startswith("|") and line.endswith("|"):
+        line = line[1:-1]
+    for index, cell in enumerate(re.split(r"[|\t]", line)):
         coord = re.match(r"^(?:표머리글:|행내용:)?([A-Z]{1,3})\d+=(.*)$", _normal(cell))
         key, value = (coord[1], coord[2]) if coord else (index, _normal(cell))
         cells[key] = value.strip("* ")
@@ -125,7 +164,7 @@ def _marks(line, col, cells, *, single_status=False):
             return []
     # In an unstructured row followed by cancer columns, only a fully
     # identified general-exam column or an explicit status list is usable.
-    line = re.split(r"암검진|위암|대장암|유방암|자궁경부암", _normal(line))[0]
+    line = OTHER_TEST.split(_normal(line), maxsplit=1)[0]
     if DONE.search(line) or "미반영" in line:
         return []
     if single_status and not OTHER_TEST.search(line) and len(MARK.findall(line)) == 1:
@@ -173,6 +212,10 @@ def _read_file(records, years, data, additions):
     col = None
     for page in pages:
         for row in page:
+            ordered = _status_list(row["text"]) if not row.get("header_only") else []
+            if ordered and official and year in years and _year(_normal(row["text"])) in (None, year):
+                data[year][stamp]["marks"].append((row, ordered))
+                continue
             lines = re.split(r"[\r\n]+|(?=(?<!\d)20\d{2}년도?\s*(?:일반|대상))", row["text"])
             for line in lines:
                 raw = _normal(line)
@@ -203,7 +246,7 @@ def _read_file(records, years, data, additions):
                     if marks:
                         summary["marks"].append((row, marks))
                         continue
-                field = re.split(r"암검진(?!대상자)|위암|대장암|유방암|자궁경부암", raw)[0]
+                field = re.split(r"구강검진|암검진(?!대상자)|위암|대장암|유방암|자궁경부암", raw)[0]
                 for name, pattern in (("total", TOTAL), ("done", DONE)):
                     if row.get("header_only") and name == "done":
                         continue
@@ -285,6 +328,8 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
     if not totals:
         if skipped and not data:
             return review("일반검진 · " + " · ".join(sorted(skipped)))
+        if any(MARK.search(_normal(row["text"])) for rows in docs.values() for row in rows):
+            return review("검진 상태 문구는 있으나 일반검진 실시여부 열의 대상 인원 집계 불가")
         return review("일반검진 실시여부 열에서 수검완료·미수검·대상아님을 확인할 수 없습니다." if docs else
                       "일반검진 공단 명단에 해당하는 판독 자료를 찾지 못했습니다.")
     if not totals[max(totals)]:
