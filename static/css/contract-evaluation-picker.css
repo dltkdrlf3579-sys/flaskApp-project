@@ -1,0 +1,212 @@
+/* Only the contract assessment dialog uses these controls. */
+#grading-dialog {
+    --pick-blue: #2f5fd3;
+    --pick-line: #dfe5ed;
+    --pick-muted: #596b82;
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    width: min(816px, calc(100vw - 24px));
+    max-width: none;
+    max-height: calc(100vh - 28px);
+    max-height: calc(100dvh - 28px);
+    padding: 0;
+    border: 0;
+    border-radius: 10px;
+    color: #24354d;
+    background: white;
+    font: 14px/1.5 "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    word-break: keep-all;
+    box-shadow: 0 16px 50px #0d244437;
+    overflow: auto;
+}
+#grading-dialog[open] { display: flex; flex-direction: column; }
+#grading-dialog::backdrop { background: rgba(26,40,61,.42); }
+#grading-dialog * { box-sizing: border-box; }
+#grading-dialog [hidden] { display: none !important; }
+#grading-dialog :is(button, select, input) { font: inherit; color: inherit; margin: 0; }
+#grading-dialog :is(button, select) { cursor: pointer; }
+#grading-dialog button {
+    font-weight: 600;
+    background: white;
+    border: 1px solid #ccd5e2;
+    padding: 7px 14px;
+    border-radius: 5px;
+    white-space: nowrap;
+}
+#grading-dialog button:enabled:hover { color: var(--pick-blue); background: #f3f7ff; }
+#grading-dialog button:disabled { cursor: default; color: #8491a4; background: #f3f5f8; }
+#grading-dialog :is(button, select, input):focus-visible { outline: 2px solid var(--pick-blue); outline-offset: 2px; }
+#grading-dialog svg {
+    width: 22px;
+    height: 22px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+}
+#grading-dialog .pick-top { display: flex; align-items: center; justify-content: space-between; padding: 19px 24px 0; }
+#grading-dialog-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font: bold 20px/1.5 "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    letter-spacing: -.7px;
+    margin: 0;
+    outline: none;
+}
+#grading-dialog #grading-dialog-title svg { color: var(--pick-blue); stroke-width: 2; }
+#grading-dialog #grading-close { color: var(--pick-muted); border: 0; display: flex; padding: 7px; margin-right: -7px; }
+#grading-hint { color: var(--pick-muted); margin: 4px 24px 16px; }
+#grading-dialog .pick-tabs { display: flex; gap: 25px; padding: 0 24px; border-bottom: 1px solid var(--pick-line); }
+#grading-dialog .pick-tabs button {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--pick-muted);
+    border: 0;
+    border-radius: 0;
+    border-bottom: 3px solid transparent;
+    padding: 10px 1px 11px;
+}
+#grading-dialog .pick-tabs button[aria-pressed=true] { color: var(--pick-blue); border-color: var(--pick-blue); }
+#grading-dialog .pick-tabs span {
+    min-width: 23px;
+    border-radius: 13px;
+    background: #eef1f5;
+    font-size: 12px;
+    padding: 1px 7px;
+    color: #55657b;
+}
+#grading-dialog .pick-tabs [aria-pressed=true] span { background: #e6efff; color: #2154c9; }
+#grading-dialog .pick-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 16px 24px 12px; }
+#grading-dialog select, #grading-dialog .pick-find {
+    background: white;
+    border: 1px solid #ccd5e2;
+    border-radius: 5px;
+    padding: 0 9px;
+    min-width: 122px;
+    width: auto;
+    height: 36px;
+}
+#grading-dialog .pick-find {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 252px;
+    flex: 1;
+    margin: 0;
+    color: #758397;
+}
+#grading-dialog .pick-find svg { width: 16px; height: 16px; }
+#grading-dialog .pick-find:focus-within { border-color: var(--pick-blue); }
+#grading-dialog .pick-find input {
+    background: none;
+    outline: none;
+    border: 0;
+    color: #24354d;
+    min-width: 0;
+    width: 100%;
+    padding: 0;
+    font-weight: 400;
+}
+#grading-dialog .pick-find input::placeholder { color: #768599; }
+#grading-dialog .pick-actions { display: flex; gap: 7px; margin-left: auto; }
+#grading-dialog .pick-actions button { height: 36px; padding: 0 12px; font-size: 13px; }
+#grading-dialog #grading-all:enabled { color: var(--pick-blue); border-color: #b0c4ef; }
+#grading-dialog .pick-list {
+    margin: 0 24px 20px;
+    border: 1px solid var(--pick-line);
+    border-radius: 6px;
+    overflow: auto;
+    min-height: 104px;
+    max-height: 410px;
+    overscroll-behavior: contain;
+}
+#grading-dialog .pick-row {
+    display: grid;
+    grid-template-columns: 44px 46px minmax(0, 1fr) 123px 96px;
+    align-items: center;
+    text-align: center;
+    margin: 0;
+}
+#grading-dialog .pick-labels {
+    color: #475972;
+    font-size: 13px;
+    background: #f0f4f9;
+    font-weight: 600;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    min-height: 40px;
+    box-shadow: 0 1px var(--pick-line);
+}
+#grading-dialog label.pick-row { cursor: pointer; min-height: 59px; border-top: 1px solid #e7ebf1; padding: 8px 0; font-weight: 400; }
+#grading-dialog label.pick-row:hover { background: #f7faff; }
+#grading-dialog label.pick-row:has(input:checked) { background: #eef5ff; }
+#grading-dialog .pick-row input { accent-color: var(--pick-blue); width: 16px; height: 16px; justify-self: center; cursor: pointer; }
+#grading-dialog .pick-name { text-align: left; padding-left: 14px; line-height: 1.4; overflow-wrap: anywhere; }
+#grading-dialog .pick-name small:not(:empty) {
+    display: block;
+    color: var(--pick-muted);
+    margin-top: 3px;
+    font-size: 12px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+#grading-dialog :is(.pick-no, .pick-points) { color: #51627a; font-variant-numeric: tabular-nums; }
+#grading-dialog .pick-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 13px;
+    color: #586a81;
+    justify-self: center;
+}
+#grading-dialog .pick-tag::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--dot, #909cb0); }
+#grading-dialog [data-state=review_required] .pick-tag { color: #9e5600; --dot: #e9961d; }
+#grading-dialog [data-state=grading_failed] .pick-tag { color: #b63333; --dot: #dc5151; }
+#grading-dialog [data-state=scored] .pick-tag { color: #14745a; --dot: #259572; }
+#grading-dialog [data-state=not_applicable] .pick-tag { color: #53698f; --dot: #8499ba; }
+#grading-dialog .pick-empty { padding: 35px 10px; text-align: center; color: var(--pick-muted); }
+#grading-error { margin: 0 24px 12px; color: #b63333; }
+#grading-error:empty { display: none; }
+#grading-dialog .pick-footer {
+    padding: 15px 24px;
+    display: flex;
+    gap: 9px;
+    align-items: center;
+    background: #f8fafc;
+    border-top: 1px solid var(--pick-line);
+}
+#grading-dialog .pick-footer strong { margin-right: auto; }
+#grading-count { color: var(--pick-blue); font-size: 17px; }
+#grading-dialog .pick-footer button { min-height: 40px; padding: 8px 19px; }
+#grading-dialog #grading-confirm { background: var(--pick-blue); border-color: var(--pick-blue); color: white; }
+#grading-dialog #grading-confirm:enabled:hover { background: #234dae; }
+#grading-dialog #grading-confirm:disabled { background: #dce3ee; border-color: #dce3ee; color: #586a83; }
+@media (max-width: 660px) {
+    #grading-dialog { font-size: 13px; }
+    #grading-dialog .pick-top { padding: 10px 14px 0; }
+    #grading-dialog-title { font-size: 17px; }
+    #grading-hint { margin: 4px 14px 9px; font-size: 12px; }
+    #grading-dialog .pick-tabs { gap: 14px; padding: 0 14px; }
+    #grading-dialog .pick-tabs button { gap: 4px; }
+    #grading-dialog .pick-tabs span { padding: 1px 5px; min-width: 19px; }
+    #grading-dialog .pick-controls { padding: 11px 14px; gap: 6px; }
+    #grading-dialog .pick-find { max-width: none; }
+    #grading-dialog .pick-actions { width: 100%; justify-content: flex-end; }
+    #grading-dialog .pick-actions button { height: 32px; }
+    #grading-dialog .pick-row { grid-template-columns: 30px 25px minmax(0, 1fr) 75px 48px; }
+    #grading-dialog .pick-name { padding: 0 4px; }
+    #grading-dialog .pick-name small:not(:empty) { font-size: 11px; white-space: normal; }
+    #grading-dialog .pick-tag { font-size: 11px; gap: 3px; }
+    #grading-dialog .pick-list { margin: 0 12px 12px; }
+    #grading-dialog :is(.pick-labels, .pick-points) { font-size: 11px; }
+    #grading-dialog .pick-footer { padding: 12px 14px; gap: 6px; }
+    #grading-dialog .pick-footer button { padding: 7px 12px; }
+}
