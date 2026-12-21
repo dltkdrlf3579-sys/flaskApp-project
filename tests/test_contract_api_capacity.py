@@ -38,6 +38,46 @@ def db(monkeypatch):
         control.close()
 
 
+@pytest.mark.parametrize("mode", ["embedded", "external"])
+@pytest.mark.parametrize("configured,limit", [(None, 2), (1, 1), (4, 4), (8, 4)])
+def test_posts_run_while_next_waits_for_capacity(monkeypatch, mode, configured, limit):
+    from configparser import ConfigParser
+    from threading import Event
+    config = ConfigParser()
+    config["CONTRACT_EVALUATION_AI"] = {"worker_mode": mode, "enabled": "true", "worker_enabled": "true"}
+    if configured is not None:
+        config["CONTRACT_EVALUATION_AI"]["job_parallelism"] = str(configured)
+    config["CONTRACT_EVALUATION_AI"]["poll_seconds"] = "1"
+    release, stop = Event(), Event()
+    started = [Event() for _ in range(limit + 1)]
+    pending = list(range(1, limit + 2))
+    def claim():
+        if pending:
+            return pending.pop(0)
+        stop.set()
+    def execute(number):
+        started[number - 1].set()
+        if number <= limit:
+            release.wait(5)
+    def settings():
+        if stop.is_set():
+            config["CONTRACT_EVALUATION_AI"]["worker_enabled"] = "false"
+        return config
+    monkeypatch.setattr(worker, "load_contract_ai_config", settings)
+    monkeypatch.setattr(worker, "_recover_stale_jobs", lambda _: None)
+    monkeypatch.setattr(worker, "_claim_next_job", claim)
+    monkeypatch.setattr(worker, "_execute_claim", execute)
+    with ThreadPoolExecutor(1) as executor:
+        run = executor.submit(worker._worker_loop, mode)
+        try:
+            assert all(event.wait(2) for event in started[:limit])
+            assert pending == [limit + 1] and not started[-1].is_set()
+        finally:
+            release.set()
+        assert started[-1].wait(3)
+        run.result(timeout=5)
+
+
 def test_capacity_reclaims_crashed_process_but_counts_its_request(db):
     group = uuid4().hex
     script = """

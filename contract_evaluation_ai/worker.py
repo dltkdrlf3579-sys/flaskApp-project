@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from uuid import uuid4
 
 from db.rows import row_to_dict
@@ -96,7 +97,15 @@ def _cleanup_loop(worker_mode="embedded", stop=None):
 
 
 def _worker_loop(worker_mode="embedded"):
+    # Claims must start immediately: a job queued inside the executor would
+    # have no heartbeat. API slots remain shared across jobs via PostgreSQL.
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="contract-job") as pool:
+        _dispatch_jobs(worker_mode, pool)
+
+
+def _dispatch_jobs(worker_mode, pool):
     next_recovery = 0.0
+    active = set()
     while True:
         try:
             config = load_contract_ai_config()
@@ -108,9 +117,17 @@ def _worker_loop(worker_mode="embedded"):
             if time.monotonic() >= next_recovery:
                 _recover_stale_jobs(config)
                 next_recovery = time.monotonic() + 30
+            for task in list(active):
+                if task.done():
+                    active.remove(task)
+                    task.result()
+            limit = min(4, positive_int(config, "CONTRACT_EVALUATION_AI", "job_parallelism", 2))
+            if len(active) >= limit:
+                wait(active, timeout=5, return_when=FIRST_COMPLETED)
+                continue
             job = _claim_next_job()
             if job:
-                _execute_claim(job)
+                active.add(pool.submit(_execute_claim, job))
             else:
                 time.sleep(positive_int(config, "CONTRACT_EVALUATION_AI", "poll_seconds", 2))
         except Exception:
