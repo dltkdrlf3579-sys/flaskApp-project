@@ -101,7 +101,7 @@ def test_numeric_grading_requires_explicit_rules(allowed, rules, scoreable):
     ({"R10": "na", "R4": "fail"}, "12.5"),
     (dict.fromkeys((f"R{i}" for i in range(1, 11)), "fail"), "0"),
     (dict.fromkeys((f"R{i}" for i in range(1, 11)), "na"), None),
-    ({"R1": "review"}, None),
+    ({"R1": "review"}, "15"),
 ])
 def test_final_risk_sheet_from_evidence_to_weighted_score(grades, expected):
     from decimal import Decimal
@@ -113,7 +113,7 @@ def test_final_risk_sheet_from_evidence_to_weighted_score(grades, expected):
             rows = json.loads(payload)
             if '"grade"' in instruction:
                 return dict(grade=grades.get(instruction.split()[0], "pass"),
-                            sources=[r["id"] for r in rows], reason="기록 확인")
+                            sources=[r["id"] for r in rows], reason="기록 확인", deduction_quote="요건 미충족")
             return {"facts": [dict(source=r["source"], quote=r["text"], checks=[r["location"]],
                                    role="photo" if r["kind"] == "image" else "inspection") for r in rows]}
 
@@ -123,20 +123,23 @@ def test_final_risk_sheet_from_evidence_to_weighted_score(grades, expected):
                                                    if n not in (12, 22, 24, 25)]
     item = items[8]
     rows = [dict(file_id="1", file_name="evidence", location=f"R{n}", unit_key=f"u{n}",
-                 text=f"설비A 끼임 덮개 {n}", kind="cells") for n in range(1, 11)]
+                 text=f"설비A 끼임 덮개 {n}" + (" 요건 미충족" if grades.get(f"R{n}") in ("partial", "fail") else ""),
+                 kind="cells") for n in range(1, 11)]
     rows.append(dict(rows[7], kind="image", unit_key="photo", preview="photo.png",
                      text="개선란에 첨부한 현장사진. 설비명 판독 불가"))
     result = evaluate_item(item, rows, Client(), settings, 16000, False)
     assert result["score"] == (Decimal(expected) if expected is not None else None)
     assert result["status"] == ("scored" if expected is not None else "review_required")
-    assert len(result["satisfied_requirements"]) + len(result["missing_requirements"]) == 10
+    assert len(result["satisfied_requirements"]) == 10
+    if "review" in grades.values():
+        assert "R1" in result["missing_requirements"][0]
     limited = evaluate_item(item, rows, Client(), settings, 16000, True)
-    assert limited["score"] == (None if "fail" in grades.values() else result["score"])
+    assert limited["score"] == result["score"] and limited["missing_requirements"]
     if not grades:
         for missing_unit in ("photo", "u8"):
             subset = [row for row in rows if row["unit_key"] != missing_unit]
             held = evaluate_item(item, subset, Client(), settings, 16000, False)
-            assert held["score"] is None
+            assert held["score"] == 15
             assert any("R8" in note for note in held["missing_requirements"])
 
 
@@ -195,7 +198,8 @@ def test_editable_instructions_reach_the_scoring_calls(tmp_path, monkeypatch):
     risk = evaluate_item(items[8], rows, client, settings, 16000, False)
     sent, _ = requests[-1]
     assert "첫 판정 지시" in sent and "수정된 판정 지시" not in sent and "자체 평가표" in sent
-    assert any("교육 대상 인원 확인 필요" in s for s in risk["missing_requirements"])
+    assert any("교육 대상 인원 확인 필요" in s for s in risk["satisfied_requirements"])
+    assert "R1" in risk["missing_requirements"][0]
     result = evaluate_item(items[5], rows, client, settings, 16000, False)
     _, sent = requests[-1]
     assert "성명·직책으로 연결" in sent and "교육 기록" in sent and "{{manual_item}}" not in sent

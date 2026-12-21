@@ -17,6 +17,7 @@ from .run_store import RunOwnershipLost
 from .packets import ordered_packets
 from . import criteria
 from . import general_exam
+from . import new_hire
 from .quick_checks import short_result, certificate_page
 
 
@@ -336,11 +337,18 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                     "판정과 무관한 직인 글자나 연번이 흐린 것은 결격 사유가 아니다. "
                     "context는 같은 파일 표제 참고용이다. 인용은 해당 source의 text에서만 한다. 상충 기록도 보존한다.")
     training = item["item_id"] in TRAINING
-    if training and not (planned and item["item_id"] == "EHS-13"):
-        instruction += EVENT_PROMPT
+    if item["item_id"] == "EHS-13":
+        if planned:
+            instruction += "\n" + prompt_section(settings["classification_prompt"], "training_sample")
+        instruction += (' 분할교육은 날짜별로 짧은 회차도 각각 인용한다. 각 인용에 training 배열을 추가한다.'
+                        ' {"person":"교육생 성명","course":"교육 구분","date":"교육일","session":"회차",'
+                        '"hours":"시간","state":"이수 표시"} 형식이다. 강사와 결재자는 제외한다.'
+                        " 성명란을 다시 대조해 원문 그대로 인용하고 임의로 통일하지 않는다."
+                        " 단체 일지는 명단 표제와 참석 인원을 보존한다. 없는 값은 빈 문자열이다."
+                        " 같은 과정·대상의 교육일, 회차, 시간, 이수 표시를 quote에 남긴다. 누적 합계와 개별 시간을 중복 기록하지 않는다."
+                        " 교육 내용과 실시가 확인되는 분할 회차도 met에 1을 포함한다. 시간 합산은 서버에서 한다.")
     elif training:
-        sample = prompt_section(settings["classification_prompt"], "training_sample")
-        instruction += "\n" + sample + " " + EVENT_PROMPT.partition("모든 대상자")[0]
+        instruction += EVENT_PROMPT
     if item["item_id"] == "EHS-11":
         instruction += " 순회·순시·현장확인·점검표와 관리감독자 점검일지를 재탐색한다. 빈 양식은 reference다."
     if item["item_id"] == "EHS-10":
@@ -397,6 +405,8 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                         continue
                     if planned and item["item_id"] in criteria.CHECKS:
                         fact["met"] = criteria.tags(item["item_id"], candidate)
+                    if item["item_id"] == "EHS-13":
+                        fact["hire_sessions"] = new_hire.sessions(candidate, fact["evidence_summary"])
                     key = tuple(fact.values())
                     if key not in seen:
                         seen.add(key)
@@ -469,7 +479,8 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
                                 limited=limited, progress=settings.get("_risk_progress"),
                                 r10_scope=settings.get("_r10_scope"),
                                 workers=settings.get("_risk_workers", 1), cache=settings.get("_risk_cache"))
-        decision["missing_requirements"].extend(issues)
+        if issues:
+            decision["missing_requirements"].insert(0, f"근거 추출 경고 {len(issues)}건 · {issues[0][:110]}")
         return decision
     sources = []
     seen_quotes = set()
@@ -492,6 +503,18 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
     if item["item_id"] == "EHS-01":
         prompt += " 인증조직 상호의 오독·불일치는 보류나 감점 사유가 아니다. 인증서의 규격과 유효기간으로만 판정한다."
     report, conflict = training_report(facts) if training else ("", False)
+    if item["item_id"] == "EHS-13":
+        hours_ok, hours_note, hours_proof = new_hire.duration(facts)
+        prompt += (" 신규교육은 관련 명단·교육일지를 묶어 판단한다. 이름 흐림·오독·연결 실패로 감점하지 않는다."
+                   " 개인 식별에는 교육생 성명만 비교한다. 서로 다른 날의 성명이 자모만 조금씩 달라 오독으로 보이면"
+                   " 기수나 연속 회차가 없어도 같은 교육생의 원문 file_id 배열을 same_trainee에 반환한다."
+                   " 같은 명단에 별개로 등장하면 연결하지 않는다."
+                   " 동일 대상의 단체 명단으로 확인하면 training_set에 일자별 원문 file_id 배열을 반환한다."
+                   " 단체 명단에 개인별 일지나 다른 교육은 섞지 않는다. 0점은 미이수·최종 시간 부족 등 실제 반대 기록을 인용해야 한다.")
+        if hours_note:
+            prompt += ("\n서버 이수시간 대조 결과 · " + hours_note +
+                       ". 동일 신규과정·대상 집단의 분할교육은 합산한다. 회차 하나만 보고 시간 부족으로 판단하지 않는다."
+                       " 정기교육·다른 대상자·복사본은 합치지 않는다. 대표 기록으로 전원 이수를 단정하지 않는다.")
     if report:
         prompt += "\n" + report + ". 불완전한 명단으로 전원 이수 또는 미이수를 추정하지 않는다."
         result["satisfied_requirements"].append(report)
@@ -544,8 +567,9 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
                 return result
             status, score = "scored", 5 if current else 0
             reason = expiry + (" · 인증기간 내" if current else " · 인증기간 만료")
-        elif status == "scored" and not dates and (
-                score == 5 or any(SYSTEM.search(f["evidence_summary"]) for f in cited)):
+        elif not dates and ((status == "scored" and score == 5)
+                            or any(SYSTEM.search(f["evidence_summary"]) for f in cited)
+                            or re.search(r"상호|업체명|인증조직|회사명|법인명", reason)):
             result["reason"] = "인증서의 만료일 원문 확인 필요"
             return result
         verdict["reason"] = reason
@@ -555,6 +579,30 @@ def _judge(item, facts, issues, scanned, client, settings, byte_limit, incomplet
             result["reason"] = note
             return result
         verdict["reason"] = note
+    if item["item_id"] == "EHS-13":
+        if not hours_ok and not any(new_hire.NEGATIVE.search(f["evidence_summary"]) for f in facts):
+            linked, note, proof = new_hire.linked_person(verdict, by_id)
+            if not linked:
+                linked, note, proof = new_hire.linked_roster(verdict, by_id)
+            if linked:
+                hours_ok, hours_note, hours_proof = linked, note, proof
+                if not limited:
+                    verified = criteria.proven_result(item, facts, linked=(linked, note, proof))
+                    if verified:
+                        return verified
+        if status == "scored" and score == 0 and not new_hire.confirmed_failure(cited):
+            result["reason"] = hours_note or "이수기록 대조 필요 · 교육 미이수 근거 미확인"
+            return result
+        if status == "scored" and type(score) in (float, int) and score > 0:
+            if new_hire.confirmed_failure([f for f in facts if f["role"] != "reference"]):
+                result["reason"] = "교육 이수 판정과 미충족 기록 상충"
+                return result
+            if not hours_ok and hours_note:
+                result["reason"] = hours_note
+                return result
+        if hours_ok and status == "scored" and score and cited:
+            verdict["reason"] = hours_note + " · " + str(verdict.get("reason") or "")
+            cited.extend(f for f in hours_proof if f not in cited)
     if status == "review_required" and isinstance(verdict.get("reason"), str) and verdict["reason"].strip():
         result["reason"] = verdict["reason"].strip()
         return result

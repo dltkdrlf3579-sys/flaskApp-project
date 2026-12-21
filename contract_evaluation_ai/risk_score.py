@@ -4,6 +4,7 @@ from contextvars import copy_context
 from decimal import Decimal
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,6 +20,23 @@ def _related(photo, log):
             return False
     return ((photo["file_id"], photo["location"]) == (log["file_id"], log["location"])
             or any(photo.get(k) and log.get(k) for k in ("work", "measure")))
+
+
+def _short(value, limit=55):
+    text = " ".join(value.split())
+    return text if len(text) <= limit else text[:limit-1] + "…"
+
+
+def _confirmed(answer, cited):
+    """Only charge a deduction backed by a quotation in the resolved sources."""
+    raw = answer.get("deduction_quote")
+    if not isinstance(raw, str):
+        return False
+    quote = "".join(raw.split())
+    reason = "".join(answer["reason"].split())
+    uncertain = r"미발견|판독불가|판독실패|확인불가|확인필요|찾지못|불명확|단정할수없|확인되지않|추정"
+    return (len(quote) >= 2 and not re.search(uncertain, reason)
+            and any(quote in "".join(f["evidence_summary"].split()) for f in cited))
 
 
 def _assign_unmarked(facts, rows, client, limit):
@@ -90,7 +108,10 @@ def _judge(row, facts, client, guidance, prompt, limited, limit, cache, r10_scop
     if not candidates:
         return None, "원본 근거 미발견", []
     instruction = f"{key} {name}\n{rule}\n{guidance}\n{prompt}"
-    instruction += "\ng로 시작하는 ID는 여러 인용을 통합한 묶음이다. 전체 묶음을 합쳐 한 번만 판정한다."
+    instruction += ("\ng로 시작하는 ID는 여러 인용을 통합한 묶음이다. 전체 묶음을 합쳐 한 번만 판정한다."
+                    " partial·fail은 실제 부족·위반이 확인될 때만 선택하고 JSON에 deduction_quote를 추가한다."
+                    " 이 필드는 지적을 뒷받침하는 sources의 원문 구절 그대로다. 미발견·판독 실패는 review다."
+                    " reason은 해당 부적합 사실 한 가지를 50자 이내로 쓴다.")
     if limited:
         instruction += "\n표본·부분 판독이다. 근거 미발견만으로 감점하지 말고 불확실하면 review로 표시한다."
     if key == "R4":
@@ -118,26 +139,25 @@ def _judge(row, facts, client, guidance, prompt, limited, limit, cache, r10_scop
             if not isinstance(answer, dict):
                 return None, "세부 판정 형식 확인 필요", []
             answer = dict(grade=answer.get("grade"), reason=answer.get("reason"),
+                          deduction_quote=answer.get("deduction_quote"),
                           sources=list(resolve(answer.get("sources"), packets)))
         grade, ids, reason = answer["grade"], answer["sources"], answer["reason"]
         cited = [candidates[i] for i in ids]
         if not isinstance(reason, str) or not reason.strip():
             return None, "판정 사유 확인 필요", []
         if grade == "review":
-            return None, reason.strip(), []
+            return "review", reason.strip(), cited
         if not cited or grade not in ("pass", "partial", "fail", "na"):
             return None, "판정 및 근거 확인 필요", []
         if key == "R10" and grade == "na" and r10_scope and r10_scope[0] == "applicable":
             return None, "확인서의 하도사 대상 표시와 재하도급사 미운영 판정 상충", []
-        if limited and grade == "fail":
-            if key == "R4":
-                return None, "부분 판독으로 근로자 미참여 확정 불가 · 공정별 참여자 서명란 확인 필요", []
-            return None, "표본·부분 판독으로 0점 확정 보류", []
+        if grade in ("partial", "fail") and not _confirmed(answer, cited):
+            return None, "감점 사유와 원문 대조 필요", cited
         if key == "R8" and grade == "pass":
             photos = [f for f in cited if f["role"] == "photo"]
             logs = [f for f in cited if f["role"] == "inspection"]
             if not photos or not logs or any(not any(_related(p, log) for log in logs) for p in photos):
-                return None, "같은 작업의 현장사진과 이행 점검기록 확인 필요", []
+                return None, "같은 작업의 현장사진과 이행 점검기록 확인 필요", cited
         if path:
             tmp = path.with_suffix(f".{uuid4().hex}.tmp")
             try:
@@ -158,9 +178,11 @@ def _judge(row, facts, client, guidance, prompt, limited, limit, cache, r10_scop
 
 def apply_risk_score(result, item, client, limit, prompt=None, *, limited=False,
                      progress=None, workers=1, cache=None, r10_scope=None):
-    earned = Decimal(0)
+    deducted = Decimal(0)
+    deductions = []
     applicable = 0
     missing = []
+    errors = []
     details = []
     facts = result["evidence"]
     # Historical jobs have no saved prompt for this stage.
@@ -190,31 +212,50 @@ def apply_risk_score(result, item, client, limit, prompt=None, *, limited=False,
             r10_scope = r10_scope()
         for evidence in r10_scope[2]:
             result["evidence"].append(dict(evidence, condition="R10 · 법적 대상 여부 확인서"))
+    reviewed = False
     for key, weight, name, rule in rows:
         maximum = int(weight)
         grade, reason, cited = decisions[key]
-        if not grade:
-            missing.append(f"{key} {name} — {reason}")
-            continue
         if grade == "na":
-            mark = "N/A"
-        else:
-            points = maximum * {"pass": Decimal(1), "partial": Decimal("0.5"), "fail": Decimal(0)}[grade]
-            applicable += maximum
-            earned += points
-            mark = f"{points:g}/{maximum}점"
-        locations = dict.fromkeys(f"{f['file_name']} {f['location']}" for f in cited)
-        details.append(f"{key} {name} · {mark} — {reason} ({', '.join(locations)})")
-    result.update(satisfied_requirements=details, missing_requirements=missing)
-    if missing or not applicable:
-        result["reason"] = "위험성평가 세부항목 확인 필요" if missing else "전체 N/A · 환산 가능한 배점 없음"
+            details.append(f"{key} {name} · N/A · {_short(reason)}")
+            continue
+        # Only explicit N/A changes the denominator. A warning is not a pass.
+        applicable += maximum
+        if grade and (grade != "review" or cited):
+            reviewed = True
+        if not grade or grade == "review":
+            if reason == "세부 판정 응답 확인 필요" or "API 응답" in reason or "응답 형식" in reason:
+                errors.append(key)
+            else:
+                missing.append(key)
+            details.append(f"{key} {name} · 감점 미적용 · {_short(reason)}")
+            continue
+        if grade == "pass":
+            details.append(f"{key} {name} · 적합")
+            continue
+        amount = Decimal(maximum) * (Decimal("0.5") if grade == "partial" else 1)
+        deducted += amount
+        deductions.append(f"{key} {name} −{amount:g}점 · {_short(reason)}")
+        details.append(deductions[-1])
+    warnings = ["감점 미적용 · " + ", ".join(missing) + " 세부 판정 확인"] if missing else []
+    if errors:
+        warnings.append("AI 판독 오류 · " + ", ".join(errors) + " 감점 미적용")
+    if limited:
+        warnings.append("일부 자료 판독 제한")
+    result.update(satisfied_requirements=details, missing_requirements=warnings)
+    if not applicable or not reviewed:
+        result["reason"] = ("전체 N/A · 환산 가능한 배점 없음" if not applicable
+                            else "위험성평가 판정에 사용할 수 있는 응답 없음")
         return result
     cited_ids = {id(fact) for _, _, sources in decisions.values() for fact in sources}
+    for key, (grade, _, cited) in decisions.items():
+        if grade in ("fail", "partial"):
+            for fact in cited:
+                fact["condition"] = f"{key} 감점 근거 · " + fact.get("condition", "")
     result["evidence"] = [fact for fact in facts if id(fact) in cited_ids or
                           fact.get("condition") == "R10 · 법적 대상 여부 확인서"]
-    raw = earned * 100 / applicable
-    score = earned * 15 / applicable
+    score = (applicable - deducted) * Decimal(15) / applicable
+    summary = f"적용 배점 {applicable} · 총 감점 {deducted:g}점" if deductions else f"적용 배점 {applicable} · 확인된 감점 없음"
     result.update(status="scored", score=score.normalize(),
-                  reason=f"인정 점수 {earned:g} / 적용 배점 {applicable} · 100점 기준 {raw:.6f}".rstrip("0").rstrip(".")
-                         + f" × 0.15 = {score:.6f}".rstrip("0").rstrip(".") + "점")
+                  reason=" / ".join([summary, *deductions]))
     return result

@@ -436,11 +436,13 @@ def _save_item_result(
                 result["score"],
                 result["status"],
                 result["reason"],
-                result["evidence"],
+                [{k: v for k, v in source.items() if k != "hire_sessions"}
+                 if isinstance(source, dict) and "hire_sessions" in source else source
+                 for source in result["evidence"]],
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-item-first-v3",
+                "contract-ehs-item-first-v4",
             ),
         )
         conn.commit()

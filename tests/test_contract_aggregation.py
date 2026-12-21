@@ -174,7 +174,8 @@ def test_risk_all_checks_reduced_and_restart(sheet, tmp_path):
     assert grade(sheet, 9, m, rows, **options)["score"] == 15 and len(m.risk) == 10
     rows[-1]["text"] = "작업B 사진"
     bad = grade(sheet, 9, m, rows, **options)
-    assert bad["score"] is None and "R8" in bad["missing_requirements"][0]
+    assert bad["score"] == 15 and "R8" in bad["missing_requirements"][0]
+    assert "감점 미적용" in bad["satisfied_requirements"][7]
 
 
 def test_full_search_only_zero_and_misroute(sheet, tmp_path):
@@ -398,7 +399,8 @@ def test_r10_conflicting_or_positive_form_never_auto_exempt(sheet, states):
     scope = item_scope(RISK_SUBCONTRACT, {5: [(s, (), evidence) for s in states]})
     m = Reader()
     result = grade(sheet, 9, m, risk_records(), _r10_scope=scope)
-    assert result["score"] is None and "R10" in result["missing_requirements"][0]
+    assert result["score"] == 15 and "R10" in result["missing_requirements"][0]
+    assert "적용 배점 100" in result["reason"]
     assert ("R10" in m.risk) == (states == ("yes",))
 
 
@@ -422,7 +424,7 @@ def test_onsite_counts_and_bad_quote_keep_valid_sources(sheet, number, count, ex
         assert "첨부1.pdf 2쪽" in result["missing_requirements"][0]
 
 
-@pytest.mark.parametrize("grade_value,expected", [("fail", None), ("partial", "13.75")])
+@pytest.mark.parametrize("grade_value,expected", [("fail", "15"), ("partial", "13.75")])
 def test_r4_partial_read_with_r10_exempt(sheet, grade_value, expected):
     class Reader(Model):
         def read_facts(self, instruction, payload):
@@ -430,12 +432,15 @@ def test_r4_partial_read_with_r10_exempt(sheet, grade_value, expected):
             if instruction.startswith("R4 "):
                 assert "참여 서명 기록" in instruction
                 answer["grade"] = grade_value
+                if grade_value == "partial":
+                    answer.update(deduction_quote="참여대상 3명 중 2명 참여", reason="근로자 1명 미참여")
             return answer
 
     scope = item_scope(RISK_SUBCONTRACT, {5: [("no", (), row(5, "하도사 비대상"))]})
-    result = grade(sheet, 9, Reader(), risk_records(), True, _r10_scope=scope)
+    result = grade(sheet, 9, Reader(), risk_records() + [row(3, "참여대상 3명 중 2명 참여")], True, _r10_scope=scope)
     assert "N/A" in result["satisfied_requirements"][-1]
-    if expected is None:
-        assert result["score"] is None and "공정별 참여자 서명란" in result["missing_requirements"][0]
+    assert str(result["score"]) == expected
+    if grade_value == "fail":
+        assert "R4" in result["missing_requirements"][0]
     else:
-        assert str(result["score"]) == expected
+        assert "근로자 1명 미참여" in result["reason"]

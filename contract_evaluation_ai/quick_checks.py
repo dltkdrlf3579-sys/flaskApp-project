@@ -16,8 +16,9 @@ def training_cues(text):
     if re.search("미이수|불참|미수료|결석|시간부족|미실시", value):
         return {"conflict"}
     cues = set()
+    # A short session may continue later, even after the exam and teaching material.
     if (re.search("신규|입사|채용", value) and re.search("이수|수료|교육일지", value)
-            and re.search(r"\d+시간", value) and re.search(r"20\d{2}", value)):
+            and re.search(r"(?<![\d.])(?:[89]|1\d|2[0-4])\s*시간", text) and re.search(r"20\d{2}", value)):
         cues.add("attendance")
     if re.search("시험|답안|평가지", value) and re.search(r"채점완료|[1-9]\d*점|정답표시", value):
         cues.add("exam")

@@ -3,6 +3,7 @@ from decimal import Decimal
 import re
 
 from .cross_checks import training_report
+from .new_hire import duration
 from .quick_checks import awarded, eligible, source
 from .guide import compact
 
@@ -134,7 +135,28 @@ def accident_result(item, rows, as_of):
                    [v[2] for v in table.values()], points)
 
 
-def proven_result(item, facts):
+def _new_hire_result(item, facts, groups, linked):
+    ok, note, records = linked or duration(facts)
+    if not ok or not any(1 in f.get("met", ()) for f in records):
+        return None
+    proof = [dict(f, condition="신규교육 이수시간") for f in records]
+    labels = []
+    for index, label, pattern in ((2, "채점한 시험지", r"채점|[0-9]점"),
+                                  (3, "현장 맞춤 교안", "현장|사업장|맞춤")):
+        example = groups.get(index)
+        if example:
+            if not re.search(pattern, compact(example["evidence_summary"])):
+                return None
+            proof.append(dict(example, condition=label))
+            labels.append(label)
+    # Missing bonus tags on a single record still go through full adjudication.
+    if len(records) == 1 and len(labels) < 2:
+        return None
+    return awarded(item, note + " · " + (" · ".join(labels) + " 확인" if labels else "기본 이수 확인"),
+                   proof, 1 + len(labels))
+
+
+def proven_result(item, facts, *, linked=None):
     """A second adjudication is unnecessary for an unambiguous complete set."""
     key = item["item_id"]
     if key not in {"EHS-02", "EHS-03", "EHS-04", "EHS-05", "EHS-06", "EHS-07", "EHS-13", "EHS-14",
@@ -149,6 +171,11 @@ def proven_result(item, facts):
             return None
         for i in f.get("met", ()):
             groups.setdefault(i, f)
+    if key == "EHS-13":
+        if any(re.search(r"시간미달|교육미실시|교육시간부족|최종이수시간", compact(f["evidence_summary"]))
+               for f in facts if f["role"] != "reference"):
+            return None
+        return _new_hire_result(item, facts, groups, linked)
     labels = CHECKS[key]
     if len(groups) != len(labels):
         return None
@@ -198,7 +225,7 @@ def proven_result(item, facts):
         if not all(re.search(pattern, value) for pattern, value in zip(
                 ("시나리오|유형별", "훈련", "소방서|병원", "책임|권한", "절차|대응", "사후|개선"), texts)):
             return None
-    if key in ("EHS-13", "EHS-14", "EHS-15"):
+    if key in ("EHS-14", "EHS-15"):
         if training_report(facts)[1] or not re.search(r"[1-9]\d*시간", texts[0]):
             return None
         if not re.search(r"20\d\d", texts[0]) or not re.search("이수|수료|교육일지", texts[0]):
