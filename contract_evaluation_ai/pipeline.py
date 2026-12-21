@@ -229,7 +229,8 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         if scope:
             if result["status"] == "not_applicable" and key not in ("EHS-16", "EHS-17"):
                 result.update(status="review_required", score=None, reason="확인서의 대상 표시와 평가 응답이 상충합니다.")
-            result["reason"] = scope[1] + " · " + result["reason"]
+            if key == "EHS-15" or result["status"] != "scored":
+                result["reason"] = scope[1] + " · " + result["reason"]
             result["evidence"].extend(scope[2])
         return result
 
@@ -257,7 +258,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         if mode != "internal":
             result.update(status="review_required", score=None)
         if item["item_id"] == "EHS-18":
-            logging.info("계약평가 job=%s EHS-18 general-roster-v2 facts-v6 status=%s score=%s",
+            logging.info("계약평가 job=%s EHS-18 general-roster-v2 facts-v7 status=%s score=%s",
                          job_id, result["status"], result["score"])
         return result
 
@@ -476,7 +477,7 @@ def _save_item_result(
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-facts-v6",
+                "contract-ehs-facts-v7",
             ),
         )
         conn.commit()

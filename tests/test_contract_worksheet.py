@@ -78,6 +78,50 @@ def test_only_server_points(cases, n, records, score):
 def test_drill_tiers(cases, training, tags, expected):
     result = assess(cases, 20, {"화재 시나리오": [1], training: tags})
     assert result["score"] == expected
+    if expected < 3:
+        assert "시나리오" not in result["reason"]
+        assert "미확인" in result["reason"]
+
+
+@pytest.mark.parametrize("n, facts, expected", [
+    (4, {"결재": [1], "Y/N": [3]}, "점검 항목별 관리 실적 미확인"),
+    (8, {"안전관리자 선임, 수료": [1,2], "보건관리자 선임": [3]}, "보건관리자 교육수료증 미확인"),
+    (15, {"특별교육 이수": [1], "시험지": [2]}, "현장 맞춤 교안 미확인"),
+    (16, {"수의계약 및 선정": [1,4]}, "적격수급 평가표 미확인"),
+    (20, {"화재 대응 훈련 및 사후 조치": [1,2,3,4,6]}, "대응 절차 미확인"),
+])
+def test_only_missing_criteria_on_partial_credit(cases, n, facts, expected):
+    result = assess(cases, n, facts)
+    assert result["reason"] == expected
+    assert 0 < result["score"] < result["max_score"]
+
+
+@pytest.mark.parametrize("comment", [
+    "회사명 표기에 씨엔비/세앤비 등 사소한 차이가 있으나 점수 판정에는 영향이 없습니다.",
+    "상호가 다르게 보이지만 평가에 영향을 주지 않습니다.",
+    "직인 일부가 흐리지만 최종 판정에 영향을 미치지 않음.",
+    "일련번호 오독은 감점 사유가 아닙니다.",
+    "업체명 표기 차이는 점수와 무관합니다.",
+])
+def test_old_result_display_only_hides_irrelevant_comments(comment):
+    from contract_evaluation import _display_result
+    why = "수검률 82.50%로 기준 미달"
+    row = dict(reason=why + ". " + comment, missing_requirements=[why, comment],
+               satisfied_requirements=[comment], evidence=[dict(file_id="2", location="슬라이드 1",
+                                                               evidence_summary=comment)])
+    out = _display_result(row)
+    assert out["reason"] == why and not out["missing_requirements"]
+    assert not out["satisfied_requirements"] and out["evidence"][0]["evidence_summary"] == ""
+    assert out["evidence"][0]["location"] == "슬라이드 1"
+    assert row["evidence"][0]["evidence_summary"] == comment
+
+
+def test_real_deduction_and_technical_error_survive():
+    from contract_evaluation import _score_text
+    assert _score_text("교육일지 미제출 (상호 차이는 평가에 영향 없음)") == "교육일지 미제출"
+    assert _score_text("표기 차이는 판정에 영향이 없으나 훈련 기록 미제출") == "훈련 기록 미제출"
+    for why in ("사업자번호 불일치", "직책과 점검자 불일치", "판정에 영향을 주는 누락", "필수 근거 판독 실패"):
+        assert _score_text(why) == why
 
 
 def test_extra_source_before_deduction(cases):

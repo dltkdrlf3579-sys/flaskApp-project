@@ -142,7 +142,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
     if getattr(extractor, "item_first", False):
         from .item_plan import form_name
         if detected == "pptx":
-            profile = "whole-slides-v1"
+            profile = "whole-slides-v2-smartart"
         if form_name(attachment["file_name"]):
             profile += "-scope-detail-v2"
         elif guide_ids(attachment["file_name"]) == {"EHS-18"}:

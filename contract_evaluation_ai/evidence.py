@@ -344,6 +344,11 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
     instruction = settings["classification_prompt"].rpartition(marker)[2]
     planned = (settings.get("_item_first") and client.mode == "internal"
                and settings.get("execution_mode") == "internal" and not item.get("evidence_only"))
+    if planned and item["item_id"] == "EHS-05":
+        records = list(records)
+        chart = criteria.organization_result(item, records)
+        if chart:
+            return chart
     instruction += "\n" + (_extraction_guide(item) if planned else item["manual_text"])
     instruction += focus(item["item_id"], settings.get("classification_prompt", ""))
     if planned:
@@ -351,6 +356,7 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
         instruction += worksheet.instruction("EHS-09" if item.get("risk_rows") else item["item_id"])
         instruction += "\n평가 기준일 " + str((metadata or {}).get("assessment_date") or "")
     instruction += ("\n이 항목의 핵심 문구·값만 짧게 원문 인용한다. 반복되는 같은 사실은 대표 근거만 남긴다. "
+                    "점수와 무관한 표기 차이·오독 추정 등 평가 의견은 생략한다. "
                     "판정과 무관한 직인 글자나 연번이 흐린 것은 결격 사유가 아니다. "
                     "context는 같은 파일 표제 참고용이다. 인용은 해당 source의 text에서만 한다. 상충 기록도 보존한다.")
     training = item["item_id"] in TRAINING
@@ -368,6 +374,9 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
         instruction += EVENT_PROMPT
     if item["item_id"] == "EHS-11":
         instruction += " 순회·순시·현장확인·점검표와 관리감독자 점검일지를 재탐색한다. 빈 양식은 reference다."
+    if planned and item["item_id"] == "EHS-05":
+        instruction += (" 실제 조직도의 직책과 조직 배치가 보이면 해당 원문을 인용하고 met=[1]로 쓴다."
+                        " 이름의 정확한 판독이나 선임증은 요구하지 않는다. 빈 양식·제출 안내는 reference다.")
     if item["item_id"] == "EHS-10":
         instruction += " 조직도·선임·위임장·점검일지는 직책과 실제 성명·일자·위임범위를 따로 인용한다."
     if item["item_id"] == "EHS-01":

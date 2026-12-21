@@ -119,7 +119,7 @@ def _accidents(facts, as_of):
     if len(entries) < 3 or any(entries[n][1] is None for n in (1, 2)):
         return None, "공단 확인서의 연도별 비교값 또는 사망 인원 판독 필요"
     count = sum(value[0] for value in entries.values())
-    return (-10 if count >= 2 else -5 if count else 0), f"동종 평균 이상 {count}개년 · 최근 2년 사망 0건"
+    return (-10 if count >= 2 else -5 if count else 0), f"동종 평균 이상 {count}개년"
 
 
 def _group(facts):
@@ -172,7 +172,8 @@ def _appointment(key, groups, scope):
                           for a in letters for b in certificates)
             scores.append(1 if matched else 0.5)
             details.append(title + (" 선임·수료 확인" if matched else " 선임·수료 성명 불일치"))
-    return (1 if all(s == 1 for s in scores) else 0.5 if any(scores) else 0), " · ".join(details)
+    missing = [line for line, score in zip(details, scores) if score < 1]
+    return (1 if not missing else 0.5 if any(scores) else 0), " · ".join(missing or details)
 
 
 def _inspection(facts, groups):
@@ -200,11 +201,10 @@ def _emergency(g):
     annual = any(not re.search("계획|예정|미실시|실시하지|미제출|실적없|실시여부", compact(f["evidence_summary"]))
                  for f in g[2])
     if annual and g[3] and plan:
-        return 3, "시나리오·연간 훈련 실적·유관기관 연락처·책임·대응 절차·사후조치 확인"
-    if g[3] or plan:
-        return 2, "시나리오·훈련 및 연락체계 확인 · " + (
-            "연 1회 이상 훈련 실적 미확인" if not annual else "최우수 대응계획 구성 일부 미확인")
-    return 1, "시나리오와 훈련 실적 확인 · 유관기관 연락처 및 대응계획 구성 미흡"
+        return 3, "비상대응계획 및 연 1회 이상 훈련 확인"
+    gaps = [name for name, ok in (("연 1회 이상 훈련 실적", annual), ("유관기관 연락처", g[3]),
+                                 ("책임과 권한", g[4]), ("대응 절차", g[5]), ("사후조치", g[6])) if not ok]
+    return (2 if g[3] or plan else 1), "·".join(gaps) + " 미확인"
 
 
 def _link_sessions(facts, client, limit):
@@ -258,13 +258,17 @@ def _education(key, facts, g, text, client, limit):
         note = "특별교육 기본 이수 확인"
     extras = [label for i, label in ((2, "채점한 시험지"), (3, "현장 맞춤 교안")) if g[i]]
     missing = [label for i, label in ((2, "채점한 시험지"), (3, "현장 맞춤 교안")) if not g[i]]
-    return 1 + len(extras), " · ".join([note] + extras + [name + " 미확인" for name in missing])
+    if missing:
+        return 1 + len(extras), "·".join(missing) + " 미확인"
+    return 3, " · ".join([note.split(" · ")[0]] + extras)
 
 
 def _calculate(key, facts, g, metadata, client, limit):
     text = " ".join(compact(f["evidence_summary"]) for f in facts)
     scope = metadata.get("legal_scope", "")
-    if key in {"EHS-02", "EHS-03", "EHS-05", "EHS-21"}:
+    if key == "EHS-05":
+        return (1, "안전보건 조직도 및 직책별 배치 확인") if g[1] else (0, "안전보건 조직도 미확인")
+    if key in {"EHS-02", "EHS-03", "EHS-21"}:
         labels = criteria.CHECKS[key]
         missing = [name for i, name in enumerate(labels, 1) if not g[i]]
         if key == "EHS-21" and re.search("번호오류|오번호|연락처오류", text):
@@ -276,7 +280,7 @@ def _calculate(key, facts, g, metadata, client, limit):
         if g[2] and any(not re.fullmatch("[yYnN예아니오/|:]+", compact(f["evidence_summary"])) for f in g[2]):
             return 3, "서명·결재 및 항목별 관리 실적 확인"
         if g[3] or re.search(r"y/?n[yn]+", text, re.I):
-            return 1, "점검 결과 표시 확인 · 구체적인 관리 실적 미확인"
+            return 1, "점검 항목별 관리 실적 미확인"
         return 0, "점검 결과 및 관리 실적 미확인"
     if key in {"EHS-06", "EHS-07", "EHS-08"}:
         return _appointment(key, g, scope)
@@ -303,7 +307,7 @@ def _calculate(key, facts, g, metadata, client, limit):
                 return 0, "적격수급 협력사 역량 평가·선정 실적 미확인"
             if not direct:
                 return None, "입찰·수의계약 구분 확인 필요"
-            return (3, "선정 실적 및 평가표 확인") if g[2] else (1, "선정 실적 확인 · 평가표 미확인")
+            return (3, "선정 실적 및 평가표 확인") if g[2] else (1, "적격수급 평가표 미확인")
         if g[1] and g[2]:
             if not direct:
                 return None, "입찰·수의계약 구분 확인 필요"

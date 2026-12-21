@@ -1,6 +1,7 @@
 """Synthetic documents only. No vendor inputs or network calls."""
 from configparser import ConfigParser
 import os
+from zipfile import ZipFile
 
 import pytest
 from PIL import Image
@@ -232,6 +233,76 @@ def test_missing_tools_still_preserves_combined_shape_text(tmp_path, monkeypatch
     units = list(reader.iter_units(path, "환경안전조직도.pptx"))
     assert any(row["text"] == "환경안전 조직도\n관리감독자" for row in units)
     assert any(row["status"] == "partial" and "변환 실패" in row["warning"] for row in units)
+
+
+@pytest.mark.parametrize("source", ["text", "image"])
+def test_chart_proves_itself_before_empty_facts(cases, source):
+    ai = FakeAI()
+    slide = unit("환경안전 조직도\n안전보건관리책임자: 김가람\n관리감독자\n이봄",
+                 kind=source, file_name="첨부A.pptx", location="슬라이드 2")
+    result = grade(cases, 5, [slide], ai)
+    assert result["score"] == 1 and not ai.calls and not ai.scores
+    assert result["evidence"][0]["location"] == "슬라이드 2"
+
+
+@pytest.mark.parametrize("text", [
+    "", "환경안전 조직도", "관리감독자\n안전관리자",
+    "안전보건 조직도 제출 안내\n관리감독자 김가람\n안전관리자 이봄",
+    "위험성평가 조직도\n관리감독자 김가람\n안전관리자 이봄",
+    "환경안전조직도 작성예시\n관리감독자 김가람\n안전관리자 이봄",
+    "환경안전 조직도\n관리감독자: 성명\n안전관리자: 성명",
+])
+def test_chart_name_does_not_award_points(cases, text):
+    rows = [unit(text, file_name="환경안전조직도.pptx")] if text else []
+    assert grade(cases, 5, rows, FakeAI())["score"] == 0
+
+
+@pytest.mark.parametrize("pdf", [False, True])
+def test_smartart_without_node(tmp_path, monkeypatch, cases, pdf):
+    deck = pytest.importorskip("pptx").Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[0])
+    slide.shapes.title.text = "환경안전 조직도"
+    original = tmp_path / "base.pptx"
+    path = tmp_path / "첨부01.pptx"
+    deck.save(original)
+    # The chart lives in a separate data model, not the slide's text boxes.
+    with ZipFile(original) as z, ZipFile(path, "w") as out:
+        for part in z.namelist():
+            raw = z.read(part)
+            if part == "ppt/slides/slide1.xml":
+                raw = raw.replace(b"</p:spTree>", b'<a:graphic><a:graphicData>'
+                    b'<dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" '
+                    b'r:dm="rIdChart"/></a:graphicData></a:graphic></p:spTree>')
+            if part == "ppt/slides/_rels/slide1.xml.rels":
+                raw = raw.replace(b"</Relationships>", b'<Relationship Id="rIdChart" '
+                    b'Target="../diagrams/data2.xml" Type="diagramData"/></Relationships>')
+            out.writestr(part, raw)
+        out.writestr("ppt/diagrams/data2.xml", """<dataModel><ptLst>
+            <pt><t><p><r><t>관리감독자 김가람</t></r></p></t></pt>
+            <pt><t><p><r><t>안전관리자 이봄</t></r></p></t></pt>
+            <pt><prSet phldr="1"/><t><p><r><t>빈자리</t></r></p></t></pt>
+            </ptLst></dataModel>""")
+        out.writestr("ppt/diagrams/data1.xml", "<dataModel>다른 슬라이드</dataModel>")
+    def fail(*args):
+        raise RuntimeError("no renderer")
+    def fallback(src, work, cfg, ext):
+        Image.new("RGB", (640,480)).save(work / "chart.pdf")
+        return work / "chart.pdf"
+    class Client(FakeAI):
+        def analyze(self, *args):
+            return dict(markdown="슬라이드", status="ok")
+    monkeypatch.setattr(office_evidence, "render_slides", fail)
+    monkeypatch.setattr(office_evidence, "office_to_pdf", fallback if pdf else fail)
+    ai = Client()
+    reader = HybridDocumentTextExtractor(ConfigParser(), ai)
+    reader.item_first = True
+    doc = prepare_document(reader, dict(id=1, file_path=str(path), file_name=path.name), "e", {}, lambda _: None)
+    index_document(ai, doc, [], [cases[1][key(5)]], cases[0], 16000)
+    from contract_evaluation_ai.evidence import evaluate_item
+    result = evaluate_item(cases[1][key(5)], item_records([doc], key(5)), ai, cases[0], 16000, not pdf)
+    assert result["score"] == 1 and not ai.calls, result
+    quote = result["evidence"][0]["evidence_summary"]
+    assert "이봄" in quote and "빈자리" not in quote and "다른 슬라이드" not in quote
 
 
 @pytest.mark.parametrize("label", ["26년 일반검진.pdf", "2026 일반건강검진.pdf", "올해 일반검진.pdf"])

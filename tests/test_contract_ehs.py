@@ -410,11 +410,17 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         partial_page = client.get(f"/contract-evaluation/{evaluation}?panel=grading").json["html"]
         assert f"/jobs/{second}/attachments/" in partial_page and "이전 자료 기준" in partial_page
         assert state(third)["job"]["retained"]["EHS-09"]["job_id"] == second
+        old_reason = "점검기록 미제출. 회사명 표기에 차이가 있으나 점수 판정에는 영향이 없습니다."
         with get_db_connection() as database:
-            database.execute("UPDATE contract_evaluation_item_results SET score=14.625,status='scored' "
-                             "WHERE job_id=%s AND item_id='EHS-09'", (third,))
+            database.execute("UPDATE contract_evaluation_item_results SET score=14.625,status='scored',reason=%s "
+                             "WHERE job_id=%s AND item_id='EHS-09'", (old_reason, third))
         scored_panel = client.get(f"/contract-evaluation/{evaluation}?panel=grading").json["html"]
         assert 'class="sheet-allocation">15</td><td class="sheet-score">14.625</td>' in scored_panel
+        assert "점검기록 미제출" in scored_panel and "회사명 표기에" not in scored_panel
+        with get_db_connection() as database:
+            stored = database.execute("SELECT reason FROM contract_evaluation_item_results "
+                                      "WHERE job_id=%s AND item_id='EHS-09'", (third,)).fetchone()
+            assert stored["reason"] == old_reason
         monkeypatch.setattr(board, "get_user_permission_level", lambda *a: 0)
         reader = client.get(f"/contract-evaluation/{evaluation}?popup=1").get_data(as_text=True)
         assert 'id="save-button"' not in reader and 'id="add-file-button"' not in reader

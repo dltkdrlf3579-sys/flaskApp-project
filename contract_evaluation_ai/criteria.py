@@ -65,6 +65,42 @@ TARGET = re.compile(r"\d+(?:[.,]\d+)?\s*(?:%|％|회|건|만원|억원|원|천�
 NEGATIVE = re.compile(r"미실시|미이수|미수료|미구성|미작성|누락|미확인|없음|해당없|불참|예시|양식|미충족|미제출")
 
 
+_CHART_TITLE = re.compile(r"(?:환경안전|안전환경|안전보건|보건안전|ehs)(?:관리)?조직도")
+_CHART_ROLE = re.compile(
+    r"안전보건(?:총괄)?관리책임자|안전보건총괄책임자|안전보건관리담당자|"
+    r"관리감독자|안전관리자|보건관리자|안전담당자|보건담당자|대표이사|현장소장")
+_CHART_HOLDER = re.compile(
+    r"(?:대표이사|대표|이사|부장|팀장|과장|차장|대리|사원)?\s*([가-힣]{2,4})(?=$|[|,\s()·])")
+_EMPTY_BOX = re.compile(
+    r"성명|이름|담당|직책|입력|작성|대상|선임|지정|확인|필수|배치|미정|부서|조직|안전|보건|대표|역할|업무|교육|공석|예정|미배정")
+_CHART_EXCLUDE = re.compile(
+    r"작성예|예시|견본|양식|서식|참고자료|가상예|변경이력|구성계획|편성계획|"
+    r"조직도(?:제출|첨부|작성|필요|없|미보유)|제출서류|법적대상|위험성평가(?:실시|수행)?조직도")
+
+
+def organization_result(item, rows):
+    """One populated chart in one source unit. Never infer appointments from it."""
+    for row in rows:
+        text, name = row["text"], row["file_name"]
+        if row.get("reference_only") or not eligible(text, name, row["location"]):
+            continue
+        body = compact(text)
+        if NEGATIVE.search(body) or _CHART_EXCLUDE.search(compact(name) + " " + body):
+            continue
+        if not ("조직도" in body[:180] or _CHART_TITLE.search(compact(name))):
+            continue
+        roles = set(_CHART_ROLE.findall(body))
+        if len(roles) < 2 or roles <= {"대표이사", "현장소장"}:
+            continue
+        # A rights/obligations list or a collection of unfilled boxes isn't a chart.
+        boxes = _CHART_ROLE.split(text)
+        holders = [_CHART_HOLDER.match(box.lstrip(" \t\n\r:：|*-")) for box in boxes[1:]]
+        if not any(m and not _EMPTY_BOX.search(m[1]) for m in holders):
+            continue
+        return awarded(item, "안전보건 조직도 및 직책별 배치 확인",
+                       [source(row, "안전보건 조직도", text.strip()[:600])])
+
+
 def plan_result(item, rows):
     # In a continued table the source header can live on a previous page.
     found = {}
@@ -134,5 +170,5 @@ def accident_result(item, rows, as_of):
     if table[year-3][0] and count < 3 and not deaths:
         return None  # The result depends on which observation window is used.
     points = -10 if deaths or count >= 2 else -5 if count else 0
-    return awarded(item, f"동종 평균 이상 {count}개년 · 최근 2년 사망 {deaths}건",
+    return awarded(item, f"최근 2년 사망재해 {deaths}건" if deaths else f"동종 평균 이상 {count}개년",
                    [v[2] for v in table.values()], points)

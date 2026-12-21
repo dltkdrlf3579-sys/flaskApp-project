@@ -5,6 +5,7 @@ import json
 import logging
 import mimetypes
 import math
+import re
 from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
@@ -353,6 +354,59 @@ def _attachment_status(job, document, included: bool, same_company: bool) -> str
     return "평가 완료" if document and document["extraction_status"] == "completed" else "확인 필요"
 
 
+_NO_EFFECT = re.compile(
+    r"(?:점수|평가|판정|채점|등급|감점|배점)(?:결과|산정|여부|기준|결정|판정)?(?:에|에는|엔|과|와|의|상)?"
+    r"(?:별다른|직접적인|아무런|아무|큰|실질적인|유의미한)?"
+    r"(?:영향(?:이|은|을|도)?(?:없|미치지않|주지않|끼치지않|미치지못|미치지아니)|무관|관련없)"
+    r"|(?:점수|평가|판정|채점|등급|배점)(?:에|에는)?(?:반영되지않|반영하지않|변동없)"
+    r"|감점(?:사유|요인|대상)(?:에해당하지않|[이가]아[님니닙])")
+_NOTE_SPLIT = re.compile(r"\.(?=\s|$)|[!?\n;]+|\s+·\s+")
+
+
+def _score_text(value):
+    """Suppress incidental model commentary on read, including retained older results."""
+    if not isinstance(value, str) or not _NO_EFFECT.search("".join(value.split())):
+        return value
+    value = re.sub(r"[(（][^()（）\n]*[)）]",
+                   lambda m: "" if _NO_EFFECT.search("".join(m[0].split())) else m[0], value)
+    kept = []
+    for part in _NOTE_SPLIT.split(value):
+        part = part.strip()
+        if not part:
+            continue
+        if _NO_EFFECT.search("".join(part.split())):
+            # A remark can follow the finding in parentheses or after a comma.
+            prefix = re.split(r",\s*|(?:\s+다만\s+)", part, maxsplit=1)[0].strip()
+            if (prefix != part and not _NO_EFFECT.search("".join(prefix.split()))
+                    and re.search(r"미확인|미제출|미충족|미흡|미실시|누락|부족|확인$|만료|미만|\d[%점]$", prefix)):
+                kept.append(prefix)
+            for pivot in re.finditer(r"(?:없|않|아니|무관)(?:으나|지만|고|하며|으며|하나|하지만|습니다만)[, ]*", part):
+                if _NO_EFFECT.search("".join(part[:pivot.end()].split())):
+                    suffix = part[pivot.end():].strip()
+                    if suffix:
+                        kept.append(suffix)
+                    break
+            continue
+        kept.append(part)
+    return " · ".join(kept)
+
+
+def _display_result(row):
+    item = dict(row)
+    item["reason"] = _score_text(item.get("reason"))
+    for key in ("satisfied_requirements", "missing_requirements"):
+        values = item.get(key)
+        if isinstance(values, list):
+            item[key] = [s for s in map(_score_text, values) if s and
+                         not (key == "missing_requirements" and isinstance(s, str) and s in (item["reason"] or ""))]
+    if isinstance(item.get("evidence"), list):
+        fields = {"condition", "evidence_summary", "summary", "status"}
+        item["evidence"] = [
+            {k: _score_text(v) if k in fields else v for k, v in ev.items()}
+            if isinstance(ev, dict) else _score_text(ev) for ev in item["evidence"]]
+    return item
+
+
 def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = None) -> dict[str, Any] | None:
     conn = get_db_connection()
     try:
@@ -494,7 +548,7 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
         elif info.get("reused"):
             attachment["assessment_note"] = "기존 판독본 재사용"
 
-    results = [row_to_dict(row) for row in item_rows]
+    results = [_display_result(row_to_dict(row)) for row in item_rows]
     for item in results:
         if item["item_id"] == "EHS-09" and item["status"] == "scored":
             item["deductions"] = deduction_lines(item.get("satisfied_requirements"))

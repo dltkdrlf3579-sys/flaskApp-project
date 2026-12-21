@@ -129,6 +129,29 @@ def declaration_table(archive):
             yield index, "\n".join(([registration] if registration else []) + lines)
 
 
+def _smartart_text(archive, root, rels):
+    """Resolve only the SmartArt data actually referenced by this slide."""
+    seen = set()
+    for ids in root.iterfind(".//{*}relIds"):
+        data = rels.get(ids.get(f"{{{OFFICE_RELATIONSHIP_NS}}}dm"))
+        if not data or not data.startswith("ppt/diagrams/") or data in seen:
+            continue
+        seen.add(data)
+        try:
+            diagram = ET.fromstring(archive.read(data))
+        except (KeyError, ET.ParseError):
+            continue  # Keep the slide body and rendered image available.
+        for node in diagram.iterfind("./{*}ptLst/{*}pt"):
+            props = node.find("./{*}prSet")
+            if node.get("type", "node") not in ("node", "asst") or (
+                    props is not None and props.get("phldr") in ("1", "true")):
+                continue
+            for para in node.iterfind("./{*}t/{*}p"):
+                text = "".join(t.text or "" for t in para.iterfind(".//{*}t"))
+                if text.strip():
+                    yield "text", text
+
+
 def part_evidence(archive, part, include_text):
     root = ET.fromstring(archive.read(part))
     rels = _read_relationships(archive, part)
@@ -139,6 +162,8 @@ def part_evidence(archive, part, include_text):
                 text = "".join(child.text or "" for child in para.iterfind(".//{*}t"))
             if text.strip():
                 yield "text", text
+        if part.startswith("ppt/slides/"):
+            yield from _smartart_text(archive, root, rels)
     for blip in root.iter(f"{{{DRAWING_NS}}}blip"):
         image = rels.get(blip.get(f"{{{OFFICE_RELATIONSHIP_NS}}}embed"))
         if image:

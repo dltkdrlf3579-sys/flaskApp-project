@@ -315,4 +315,6 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
     pct = Decimal(min(completed, base)) * 100 / base
     cap = " (상한 적용)" if completed > base else ""
     reason = f"{basis} · {counts} · 총 {completed}건 · 실시율 {pct:.2f}%{cap}"
+    if not passed:
+        reason += " (90% 미만)"
     return awarded(item, reason, proof, int(passed)) or review("평가표 허용 점수 확인 필요")

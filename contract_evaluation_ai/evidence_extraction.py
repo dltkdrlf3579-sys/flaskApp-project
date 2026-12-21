@@ -492,7 +492,7 @@ class EvidenceReader:
             yield _unit(request.key, request.location, "image", status="partial", warning=failure,
                     preview=request.preview)
 
-    def _pdf(self, path, *, slides=False, slide_numbers=None, sheet_sections=None):
+    def _pdf(self, path, *, slides=False, slide_numbers=None, sheet_sections=None, slide_text=None):
         import pypdfium2 as pdfium
         from .pdf_render import PDFIUM_LOCK, open_pdf, render_page_image
 
@@ -540,6 +540,14 @@ class EvidenceReader:
                             visual = True
                         # A native source can be shown by the text evidence viewer.
                         image = render_page_image(page) if visual or (self.persistent and not self.item_first) else None
+                    if slides and slide_text:
+                        # Some converters flatten SmartArt into paths or a bitmap.
+                        original = slide_text(index)
+                        if original and "".join(original.split()) not in "".join(native.split()):
+                            if not native or "".join(native.split()) in "".join(original.split()):
+                                native = original
+                            else:
+                                yield from self._text(f"slide-{number}-body", location, "text", original)
                     preview = ""
                     if image:
                         with closing(image):
@@ -578,6 +586,13 @@ class EvidenceReader:
         with zipfile.ZipFile(path) as archive:
             slide_paths = slide_order(archive) if ext == ".pptx" else []
             order = list(range(1, len(slide_paths) + 1))
+            def slide_text(index):
+                try:
+                    return "\n".join(v for kind, v in part_evidence(archive, slide_paths[index], True)
+                                     if kind == "text")
+                except (KeyError, ValueError, OSError, SyntaxError, zipfile.BadZipFile):
+                    return ""  # Still submit the complete rendered slide.
+
             slide_error = ""
             if self.item_first and ext == ".pptx":
                 try:
@@ -587,13 +602,10 @@ class EvidenceReader:
                     slide_error = (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__) + " · "
                     logging.info("계약평가 PPTX %sLibreOffice 변환 시도", slide_error)
                 else:
-                    for index, (part, raster) in enumerate(zip(slide_paths, images), 1):
+                    for index, raster in enumerate(images, 1):
                         check_cancelled()
                         location = f"슬라이드 {index}"
-                        try:
-                            text = "\n".join(v for kind, v in part_evidence(archive, part, True) if kind == "text")
-                        except (KeyError, ValueError, OSError, SyntaxError, zipfile.BadZipFile):
-                            text = ""  # Still submit the complete rendered slide.
+                        text = slide_text(index - 1)
                         for unit in self._image(raster, f"slide-{index}-visual", location, whole=True):
                             yield from self._text(f"slide-{index}-body", location, "text", text,
                                                   preview=getattr(unit, "preview", ""))
@@ -613,7 +625,8 @@ class EvidenceReader:
                 yield _unit("office-layout", "문서 전체", "render", status="partial",
                             warning=f"페이지 변환 실패. 원본 텍스트·그림만 확인합니다. {slide_error}{exc}")
             if converted:
-                yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order)
+                yield from self._pdf(converted, slides=ext == ".pptx", slide_numbers=order,
+                                     slide_text=slide_text if self.item_first and slide_paths else None)
             if ext == ".pptx" and not (self.item_first and converted):
                 for index, part in enumerate(slide_paths, 1):
                     yield from self._office_part(archive, part, f"slide-{index}", f"슬라이드 {index}",

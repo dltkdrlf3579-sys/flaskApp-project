@@ -45,13 +45,18 @@ def test_split_across_files_with_repeated_scan(cases, hours, bonus):
     model = Attendance()
     r = grade(cases, 13, rows + EXTRAS[:bonus], model)
     assert r["score"] == 1+bonus and not model.scores
-    assert "= 8시간" in r["reason"] and "가나연" not in r["reason"]
+    assert "가나연" not in r["reason"]
+    if bonus == 2:
+        assert "= 8시간" in r["reason"]
+    else:
+        expected = "채점한 시험지·현장 맞춤 교안" if not bonus else "현장 맞춤 교안"
+        assert r["reason"] == expected + " 미확인"
     assert len(r["evidence"]) == len(hours)+bonus
 
 
 def test_similar_name_without_cohort_or_sequence(cases):
     r = grade(cases, 13, [lesson(21), lesson(26, who="성명: 가나다")] + EXTRAS, Attendance(0))
-    assert r["score"] == 3 and "유사 성명 연결" in r["reason"]
+    assert r["score"] == 3 and "유사 성명" not in r["reason"] and "8시간" in r["reason"]
 
 
 @pytest.mark.parametrize("second,expected", [
@@ -71,7 +76,7 @@ def test_model_links_only_close_original_names(cases, second, expected):
     r = grade(cases, 13, rows + EXTRAS, CompareNames(0))
     assert r["score"] == expected
     if expected:
-        assert "유사 성명 연결" in r["reason"] and "8시간" in r["reason"]
+        assert "유사 성명" not in r["reason"] and "8시간" in r["reason"]
 
 
 def test_no_two_syllable_merge_from_spelling_alone(cases):
@@ -123,10 +128,11 @@ def test_unlinked_sessions_do_not_establish_sufficient_hours(cases, rows, model_
 def test_missing_name_use_roster_or_independent_completed_sample(cases):
     a, b = lesson(21, who="교육 참석 명단"), lesson(22, who="교육 참석 명단")
     r = grade(cases, 13, [a,b], Attendance(1, linked=True))
-    assert r["score"] == 1 and "명단 기준" in r["reason"] and "8시간" in r["reason"]
+    assert r["score"] == 1 and r["reason"] == "채점한 시험지·현장 맞춤 교안 미확인"
+    assert len(r["evidence"]) == 2
     rows = [lesson(21), lesson(22, who="성명: 나다라"), lesson(24, 8, who="성명: 다다호")]
     r = grade(cases, 13, rows + EXTRAS, Attendance(0))
-    assert r["score"] == 3 and "대표 이수" in r["reason"]
+    assert r["score"] == 3 and "8시간" in r["reason"] and "연결 불명" not in r["reason"]
 
 
 def test_session_and_cohort_without_name(cases):
