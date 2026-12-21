@@ -160,6 +160,64 @@ def test_word_cells_form_one_review_table(tmp_path, monkeypatch):
         assert item_scope(key(n), choices)[0] == "not_applicable"
 
 
+def _section_deck(path, *, broken=False, strict=False):
+    from xml.etree import ElementTree as ET
+    deck = pytest.importorskip("pptx").Presentation()
+    for title in ("추가자료", "환경안전 조직도"):
+        slide = deck.slides.add_slide(deck.slide_layouts[0])
+        slide.shapes.title.text = title
+        slide.placeholders[1].text = "관리감독자 김가람\n안전관리자 이봄"
+    base = path.with_name("base.pptx")
+    deck.save(base)
+    with ZipFile(base) as src, ZipFile(path, "w") as dst:
+        for part in src.namelist():
+            data = src.read(part)
+            if part == "ppt/presentation.xml":
+                root = ET.fromstring(data)
+                slides = root.find("./{*}sldIdLst")
+                slides[:] = list(reversed(slides))
+                rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                if broken:
+                    del slides[0].attrib[rid]
+                elif strict:
+                    for slide in slides:
+                        slide.set("{http://purl.oclc.org/ooxml/officeDocument/relationships}id",
+                                  slide.attrib.pop(rid))
+                root.append(ET.fromstring(b'<p:extLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    b'xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
+                    b'<p:ext uri="section"><p14:sectionLst><p14:section name="A"><p14:sldIdLst>'
+                    b'<p14:sldId id="256"/><p14:sldId id="257"/></p14:sldIdLst></p14:section>'
+                    b'</p14:sectionLst></p:ext></p:extLst>'))
+                data = ET.tostring(root, encoding="utf-8")
+            dst.writestr(part, data)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_section_ids_are_not_slide_relationships(tmp_path, monkeypatch, cases, strict):
+    path = tmp_path / "조직도.pptx"
+    _section_deck(path, strict=strict)
+    with ZipFile(path) as archive:
+        assert office_evidence.slide_order(archive) == ["ppt/slides/slide2.xml", "ppt/slides/slide1.xml"]
+    def unavailable(*args):
+        raise RuntimeError("no renderer")
+    monkeypatch.setattr(office_evidence, "render_slides", unavailable)
+    monkeypatch.setattr(office_evidence, "office_to_pdf", unavailable)
+    client = FakeAI()
+    reader = HybridDocumentTextExtractor(ConfigParser(), client)
+    reader.item_first = True
+    doc = prepare_document(reader, dict(id=1, file_path=str(path), file_name=path.name), "e", {}, lambda _: None)
+    index_document(client, doc, [key(5)], [cases[1][key(5)]], cases[0], 16000)
+    result = grade(cases, 5, item_records([doc], key(5)), client)
+    assert result["score"] == 1 and result["evidence"][0]["location"] == "슬라이드 1"
+
+
+def test_missing_main_relationship_never_silently_shifts_pages(tmp_path):
+    path = tmp_path / "missing.pptx"
+    _section_deck(path, broken=True)
+    with ZipFile(path) as archive, pytest.raises(ValueError, match="슬라이드 1의 본문 연결"):
+        office_evidence.slide_order(archive)
+
+
 @pytest.mark.parametrize("variant", ["direct", "fallback", "real"])
 def test_full_pptx_and_cache(tmp_path, monkeypatch, variant, cases):
     if variant == "real" and not os.getenv("EHS_TEST_PPTX"):

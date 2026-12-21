@@ -105,8 +105,20 @@ def slide_order(archive):
     part = "ppt/presentation.xml"
     root = ET.fromstring(archive.read(part))
     rels = _read_relationships(archive, part)
-    return [rels[item.attrib[f"{{{OFFICE_RELATIONSHIP_NS}}}id"]]
-            for item in root.findall(".//{*}sldIdLst/{*}sldId")]
+    # PowerPoint sections have nested p14:sldIdLst entries with numeric IDs
+    # only. The presentation's direct child is the authoritative slide order.
+    parts = set(archive.namelist())
+    slides = []
+    for index, item in enumerate(root.findall("./{*}sldIdLst/{*}sldId"), 1):
+        rid = (item.get(f"{{{OFFICE_RELATIONSHIP_NS}}}id") or
+               item.get("{http://purl.oclc.org/ooxml/officeDocument/relationships}id"))
+        target = rels.get(rid)
+        if not target or target not in parts:
+            raise ValueError(f"PPTX 슬라이드 {index}의 본문 연결 정보를 확인할 수 없습니다.")
+        slides.append(target)
+    if not slides:
+        raise ValueError("PPTX에 표시할 슬라이드 목록이 없습니다.")
+    return slides
 
 
 def declaration_table(archive):
