@@ -81,7 +81,6 @@ def test_all_items_have_a_plan(cases):
 
 @pytest.mark.parametrize("n,text,points", [
     (1, CERT, 5),
-    (11, "관리감독자 현장점검일지 점검일자 2026-06-17 점검결과 양호", 3),
     (19, SPECIAL, 1),
 ])
 def test_sufficient_finding_never_opens_next_file(cases, n, text, points):
@@ -103,7 +102,7 @@ def test_sufficient_finding_never_opens_next_file(cases, n, text, points):
 ])
 def test_no_shortcut_from_invalid_values(cases, n, text):
     assert not single_proof(key(n), text, "첨부.pdf", DAY)
-    expected = None if n == 18 else 0
+    expected = None if n == 18 else 1 if n == 11 else 0
     assert grade(cases, n, [unit(text)], FakeAI())["score"] == expected
 
 
@@ -733,4 +732,5 @@ def test_job_prompt_sections_are_isolated(tmp_path):
     image.write_bytes(b"mock")
     for source in sections:
         client.analyze(image, image.name, "image/png", {"source":source})
-    assert observed == list(sections.values())
+    assert observed[0] == sections["image"]
+    assert observed[1].startswith(sections["declaration_recheck"]) and "DS 계약" in observed[1]

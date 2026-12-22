@@ -7,7 +7,7 @@ import re
 
 from dateutil.relativedelta import relativedelta
 
-from . import criteria, new_hire, risk_facts
+from . import criteria, new_hire, risk_facts, supervisor_logs
 from .certificates import EXAMPLE
 from .cross_checks import compact, inspection_reason, training_report
 from .run_store import RunOwnershipLost
@@ -32,6 +32,8 @@ def instruction(key):
         note += risk_facts.instruction()
     if key == "EHS-04":
         note += (" 반기별 자율점검표의 결재와 점검표, 세부 내용은 다른 쪽이어도 따로 수집한다."
+                 " 대표자 확인란이나 사업장명 (인)에 찍힌 도장·직인·인감, 자필 서명, 전자승인 중 하나만 있어도 met에 1을 넣는다."
+                 " 날인 시 서명이나 별도 결재본, 인영 글자 판독을 요구하지 않는다. 담당자 도장만 있으면 제외한다."
                  " 인쇄된 질문, 서명란, 예/아니오 머리글과 작성 안내는 실적에서 제외한다."
                  " 아니오도 점검한 표시다. 법 위반 여부는 판단하지 않는다.")
     if key == "EHS-19":
@@ -48,6 +50,35 @@ def instruction(key):
     return note
 
 
+_APPROVAL = re.compile(r"직인|인감|도장|날인|서명|사인|전자결재|전자승인|결재|승인")
+_EMPTY = re.compile(r"(?:란|본|칸)?[:：|은는이가]*(?:없|누락|미확인|확인불가|공란|미기재|빈칸|미완료|전$|필요|예정|요망|하지않|안됨|안찍|미날인|여부)")
+_EXECUTIVE = re.compile(r"대표이사|경영책임자|대표자|대표|사업장명|법인|회사|최종결재")
+_SEAL_LETTERS = re.compile(r"(?:인영|직인|인감|도장)(?:의|내부|속)?(?:글자|문자|글씨|내용|성명)(?:가|는|이)?(?:판독|식별)불가")
+
+
+def executive_approval(q, tagged=False):
+    """Test each approval mark independently. An absent signature cannot veto a seal."""
+    if re.search(r"작성예시|작성방법|작성안내|서명(?:또는|/|및)날인(?:필수|필요|요망|$)", q):
+        return False
+    if re.search(r"(?:대표이사|경영책임자|대표자)(?:의)?확인(?:완료|필(?!요))", q):
+        return True
+    for match in _APPROVAL.finditer(q):
+        before, after = q[:match.start()], q[match.end():]
+        if before.endswith(("미", "비", "무", "대리")) or _EMPTY.match(after):
+            continue
+        if re.search(r"(?:담당자|점검자|작성자|병원|교육기관|발급기관|공단)(?:의|란|[:：|])?$", before):
+            continue
+        if re.match(r"(?:란|칸)(?:$|[:：|]?$)", after):
+            continue
+        explicit = re.match(r"(?:란|칸)?[이가은는:：|]?(?:확인|있|보임|찍|완료|기재됨|날인|선명|존재)", after)
+        seal = match[0] in {"인감", "직인", "도장"} and not after
+        if not tagged and not explicit and not seal:
+            continue
+        if tagged or _EXECUTIVE.search(before[-22:]) or match[0] == "직인":
+            return True
+    return False
+
+
 def observations(key, candidate, fact):
     if fact["role"] == "reference":
         return
@@ -56,7 +87,7 @@ def observations(key, candidate, fact):
         return
     if key in criteria.CHECKS:
         marked = candidate.get("met")
-        if marked is None and key in {"EHS-04", "EHS-13"}:
+        if marked is None and key in {"EHS-04", "EHS-07", "EHS-11", "EHS-13"}:
             marked = []
         if not isinstance(marked, list):
             raise ValueError("조건 목록 형식 오류")
@@ -70,14 +101,29 @@ def observations(key, candidate, fact):
         if key == "EHS-04":
             q = compact(fact["evidence_summary"])
             inferred = set(tags)
-            if re.search(r"(?:대표이사|경영책임자|대표자).{0,10}(?:서명|결재|날인)[:：]?(?:확인|완료|있음)", q):
+            if executive_approval(q, tagged=1 in inferred):
                 inferred.add(1)
+            else:
+                inferred.discard(1)
             if re.search(r"(?:예|아니오|점검결과|이행여부)[:：|]?(?:☑|✓|✔|체크|[YN](?![A-Za-z/]))|Y/N[|:：]?[YN]+", q):
                 inferred.add(3)
             if (re.search(r"세부내용|관리실적", q) and re.search(r"\d+(?:건|회|개소)", q)
                     and not re.search(r"예정|계획|미작성|미실시", q)):
                 inferred.add(2)
             fact["met"] = tuple(sorted(inferred))
+        if key == "EHS-07":
+            q = compact(fact["evidence_summary"])
+            signs = set(tags)
+            if re.search("작성예|미작성양식|제출필요|제출요청|제출목록|제출하여야|발급예정", q):
+                signs.clear()
+            else:
+                for i, pattern, negative in ((1, "선임증|선임장|지정서|임명장", "미선임"),
+                                             (2, "수료증|이수증|수료확인서|이수확인서", "미수료|미이수")):
+                    if re.search(negative + rf"|(?:{pattern})[은는이가:：|]*(?:없|미확인|미제출|미발급|누락)", q):
+                        signs.discard(i)
+                    elif "관리감독자" in q and re.search(pattern, q):
+                        signs.add(i)
+            fact["met"] = tuple(sorted(signs))
         if key == "EHS-08" and not tags:
             text = compact(fact["evidence_summary"])
             for n, role in ((1, "안전관리자"), (3, "보건관리자"), (5, "안전보건관리담당자")):
@@ -289,11 +335,8 @@ def _education(key, facts, g, text, client, limit):
 def _executive_check(g):
     # A negative answer is still a completed check. The questions printed
     # on the form do not establish a breach or an approval.
-    approvals = (compact(f["evidence_summary"]) for f in g[1])
-    if not any(not re.search(r"미결재|결재전|미서명|미날인|(?:서명|결재|날인)(?:란|본)?[:：]?(?:없음|누락|미확인|공란|미기재|빈칸)", q)
-               and not re.fullmatch(r"(?:대표이사|경영책임자|사업장명)?(?:서명란|결재란|\(인\))", q)
-               for q in approvals):
-        return 0, "경영책임자 서명·결재본 미확인"
+    if not g[1]:
+        return 0, "대표자 서명·도장·전자승인 미확인"
     for fact in g[2]:
         q = compact(fact["evidence_summary"])
         if re.fullmatch(r"(?:점검항목|점검결과|세부내용|자체관리실적|[yYnN예아니오/|:：✓✔☑])+",
@@ -301,7 +344,7 @@ def _executive_check(g):
             continue
         if re.search(r"파일첨부또는자체실적|(?:실적|세부내용)[:：]?(?:미기재|미작성|없음|공란)|점검미실시", q):
             continue
-        return 3, "서명·결재 및 항목별 관리 실적 확인"
+        return 3, "대표자 확인 및 항목별 관리 실적 확인"
     checks = (compact(f["evidence_summary"]) for f in g[3])
     if (any(not re.search(r"미점검|미체크|점검미실시|체크없음|공란|미표시|미선택", q) for q in checks)
             or any(re.search(r"y/?n[yn]+", compact(f["evidence_summary"]), re.I) for f in g[2])):
@@ -326,13 +369,12 @@ def _calculate(key, facts, g, metadata, client, limit):
         return _appointment(key, g, scope)
     if key == "EHS-10":
         return _inspection(facts, g)
-    if key in {"EHS-11", "EHS-14"}:
-        label = "관리감독자 현장점검" if key == "EHS-11" else "정기교육"
-        recent = any(_recent(compact(f["evidence_summary"]), metadata.get("assessment_date"),
-                             semester=key == "EHS-14")
+    if key == "EHS-11":
+        return supervisor_logs.assess(g[1], metadata.get("assessment_date"))
+    if key == "EHS-14":
+        recent = any(_recent(compact(f["evidence_summary"]), metadata.get("assessment_date"), semester=True)
                      for f in g[1])
-        return ((3 if key == "EHS-11" else 1) if recent else 0,
-                f"최근 6개월 {label} 실적 " + ("확인" if recent else "미확인"))
+        return (1 if recent else 0, "정기교육 실적 " + ("확인" if recent else "미확인"))
     if key in {"EHS-13", "EHS-15"}:
         return _education(key, facts, g, text, client, limit)
     if key in {"EHS-16", "EHS-17"}:
@@ -374,8 +416,10 @@ def evaluate(item, facts, issues, settings, incomplete, metadata, client, limit)
     failed = incomplete or bool(issues)
     if item.get("risk_rows"):
         return risk_facts.evaluate(item, facts, settings, result, failed)
+    if key == "EHS-13":
+        new_hire.reconcile(facts)
     groups = _group(facts)
-    if key in {"EHS-13", "EHS-14", "EHS-15"} and training_report(facts)[1]:
+    if key in {"EHS-14", "EHS-15"} and training_report(facts)[1]:
         result["reason"] = "동일 교육 회차의 이수 기록 상충"
         return result
     score, why = _calculate(key, facts, groups, metadata or {}, client, limit)
@@ -388,12 +432,22 @@ def evaluate(item, facts, issues, settings, incomplete, metadata, client, limit)
     if score not in item["allowed_scores"]:
         raise ValueError("평가시트 허용 점수와 계산식 불일치")
     if score < item["max_score"] or key == "EHS-23":
-        unclear = any(UNREADABLE.search(compact(f["evidence_summary"])) for f in facts)
-        if failed or unclear:
+        quotes = (compact(f["evidence_summary"]) for f in facts)
+        if key == "EHS-04" and groups[1]:
+            quotes = (_SEAL_LETTERS.sub("", q) for q in quotes)
+        unclear = any(UNREADABLE.search(q) for q in quotes)
+        # Missing additional proof is a deduction, not a veto of a confirmed
+        # lower band. Preserve a failed read as a warning with the evidence.
+        partial = key in {"EHS-07", "EHS-11", "EHS-13"} and score > 0
+        if (failed or unclear) and not partial:
             result["reason"] = ("필수 근거 판독 실패 · " + (issues[0] if issues else why))
             return result
         if score < item["max_score"]:
-            result["missing_requirements"] = [why]
+            result["missing_requirements"] = [why, *issues]
+            if partial and (failed or unclear):
+                why += " · 확인된 자료 기준 잠정 점수"
+                if not issues:
+                    result["missing_requirements"].append("일부 자료 판독 불완전")
     if score > 0:
         result["satisfied_requirements"] = [why]
     if not facts and not score:
@@ -407,8 +461,9 @@ def evaluate(item, facts, issues, settings, incomplete, metadata, client, limit)
         for f in facts:
             if f.get("hire_sessions"):
                 by_session.setdefault(f["hire_sessions"], f)
-        proof = list(by_session.values()) + [groups[i][0] for i in (2, 3) if groups[i]]
-    elif key in ("EHS-10", "EHS-06", "EHS-07", "EHS-08", "EHS-23") or score < item["max_score"]:
+        proof = [f for f in facts if f.get("hire_header") and not f.get("hire_sessions")]
+        proof += list(by_session.values()) + [groups[i][0] for i in (2, 3) if groups[i]]
+    elif key in ("EHS-10", "EHS-11", "EHS-06", "EHS-07", "EHS-08", "EHS-23") or score < item["max_score"]:
         proof = facts
     result.update(status="scored", score=score, reason=why, evidence=proof or facts)
     return result

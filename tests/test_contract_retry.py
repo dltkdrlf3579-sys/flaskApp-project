@@ -48,7 +48,7 @@ def extract(client, route, count=12):
 
 @pytest.mark.parametrize("route", ["evidence", "declaration"])
 @pytest.mark.parametrize("failure", [ReadTimeout("Read timed out."), ReadTimeout(), ConnectTimeout(),
-                                     TimeoutError(), 408, 429, 500, 502, 503, 504])
+                                     TimeoutError(), 408, 429, 500, 502, 503, 504, 605])
 def test_transient_failure_never_creates_child_batches(gateway, route, failure):
     client, post, sleep = gateway
     if isinstance(failure, int):
@@ -57,7 +57,11 @@ def test_transient_failure_never_creates_child_batches(gateway, route, failure):
         post.side_effect = failure
     assert len(extract(client, route)) == 1
     assert post.call_count == 3
-    assert sleep.call_args_list == [call(30), call(30)]
+    if failure in (429, 504, 605):
+        assert 30 <= sleep.call_args_list[0].args[0] <= 35
+        assert 60 <= sleep.call_args_list[1].args[0] <= 65
+    else:
+        assert sleep.call_args_list == [call(30), call(30)]
     for attempt in post.call_args_list:
         assert len(json.loads(attempt.kwargs["json"]["messages"][1]["content"])) == 12
 
@@ -90,3 +94,91 @@ def test_timeout_then_recovery(gateway):
     assert not extract(client, "evidence")
     assert post.call_count == 2
     sleep.assert_called_once_with(30)
+
+
+def _risk_decision(client, raw):
+    settings = _snapshot_settings(ConfigParser())
+    settings.update(_item_first=True, execution_mode="internal")
+    item = next(i for i in parse_active_manual_items(settings["manual_text"]) if i["item_id"] == "EHS-09")
+    units = [dict(file_id="1", file_name="SOP.pdf", location=f"{i}쪽", text=text, kind="text",
+                  unit_key=str(i)) for i, text in enumerate(raw, 1)]
+    return evidence.evaluate_item(item, units, client, settings, 16000, False)
+
+
+def _hit(text, code):
+    return response(text=json.dumps({"facts":[{"source":"0","quote":text,"observed":[code]}]}))
+
+
+def test_504_recovery_splits_only_failed_packet_and_keeps_citations(gateway):
+    client, post, _ = gateway
+    post.side_effect = [response(504)]*3 + [_hit("실시규정", "R2.1"), _hit("개선대책", "R7.1")]
+    result = _risk_decision(client, ["실시규정", "개선대책"])
+    assert result["status"] == "scored" and "잠정" not in result["reason"], result
+    assert {e["location"] for e in result["evidence"]} == {"1쪽","2쪽"}
+    batches = [json.loads(c.kwargs["json"]["messages"][1]["content"]) for c in post.call_args_list]
+    assert [len(b) for b in batches] == [2,2,2,1,1]
+
+
+def test_invalid_risk_code_reclassifies_only_original_quote(gateway):
+    client, post, _ = gateway
+    first = [{"source":"0", "quote":"실시규정", "observed":["R2.1"]},
+             {"source":"1", "quote":"개선대책", "observed":["R7.92"]}]
+    correction = [{"source":"1","quote":"대체할 수 없는 원문","observed":["R7.1"]},
+                  {"source":"0","observed":["R9.1"]}]
+    post.side_effect = [response(text=json.dumps(dict(facts=f))) for f in (first,correction)]
+    out = _risk_decision(client, ["실시규정","개선대책"])
+    retry = json.loads(post.call_args_list[1].kwargs["json"]["messages"][1]["content"])
+    assert retry == [dict(source="1",quote="개선대책",kind="text")]
+    assert {f["evidence_summary"] for f in out["evidence"]} == {"실시규정","개선대책"}
+    assert "잠정" not in out["reason"] and not any("R9" in f["condition"] for f in out["evidence"])
+
+
+def test_one_half_fails_without_recursive_retry_or_losing_other_points(gateway):
+    client, post, _ = gateway
+    post.side_effect = [response(504)]*3 + [_hit("개선대책", "R7.1"),response(504)]
+    result = _risk_decision(client, ["개선대책","기타"])
+    assert post.call_count == 5 and result["score"] > 0 and "잠정" in result["reason"]
+    assert any("2쪽" in m and "504" in m for m in result["missing_requirements"])
+    assert result["evidence"][0]["location"] == "1쪽"
+
+
+@pytest.mark.parametrize("code,count", [(429,4),(504,5),(605,4),(403,1)])
+def test_persistent_gateway_failure_is_bounded_never_a_false_zero(gateway,code,count):
+    client, post, _ = gateway
+    post.return_value = response(code)
+    if code == 403:
+        with pytest.raises(RuntimeError, match="인증"):
+            _risk_decision(client, ["항목1","항목2"])
+    else:
+        out = _risk_decision(client, ["항목1","항목2"])
+        assert out["score"] is None and out["status"] == "review_required"
+    assert post.call_count == count
+
+
+def test_rate_limit_respects_retry_after_and_reuses_packet(gateway):
+    client, post, sleep = gateway
+    busy = response(429)
+    busy.headers = {"Retry-After":"90"}
+    post.side_effect = [busy]*3 + [_hit("실시규정","R2.1")]
+    out = _risk_decision(client, ["실시규정","참여표"])
+    assert out["score"] > 0 and post.call_count == 4
+    assert all(c.args[0] >= 90 for c in sleep.call_args_list)
+    assert len({c.kwargs["json"]["messages"][1]["content"] for c in post.call_args_list}) == 1
+
+
+def test_rate_response_shared_across_jobs_then_recovers(monkeypatch):
+    from contract_evaluation_ai import api_capacity
+    now = [10.0]
+    monkeypatch.setattr(api_capacity, "monotonic", lambda: now[0])
+    gates = [api_capacity.SharedApiCapacity("shared-api",80,200) for _ in range(4)]
+    other = api_capacity.SharedApiCapacity("separate-api",80,200)
+    for gate in gates:
+        gate.pressure.feedback(429,45,80)
+    assert all(g.pressure.until == 55 and g.pressure.factor == .5 for g in gates)
+    assert other.pressure.until == 0 and other.pressure.factor == 1
+    now[0] = 56
+    for _ in range(80*4):
+        gates[0].pressure.feedback(200,0,80)
+    assert gates[-1].pressure.factor == 1
+    gates[1].pressure.feedback(504,0,80)
+    assert gates[2].pressure.factor == .75

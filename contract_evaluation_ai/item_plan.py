@@ -21,9 +21,11 @@ def is_combined(name):
 
 
 IMAGE_PROFILES = {
-    "EHS-04": "-executive-check-v1",
-    "EHS-13": "-hire-sessions-v2",
-    "EHS-18": "-general-roster-v4",
+    "EHS-04": "-executive-check-v2",
+    "EHS-07": "-supervisor-appointment-v1",
+    "EHS-11": "-supervisor-months-v1",
+    "EHS-13": "-hire-sessions-v3",
+    "EHS-18": "-general-roster-v5",
     "EHS-19": "-special-table-v1",
     "EHS-23": "-accident-table-v2",
 }
@@ -32,13 +34,15 @@ IMAGE_PROFILES = {
 def image_profile(name):
     """Use the same version for the saved manifest and the per-image response."""
     if form_name(name):
-        return None, "-scope-detail-v2"
+        return None, "-scope-detail-v3"
     if is_combined(name):
         return None, ""
     ids = guide_ids(name)
     # The word 점검표 by itself adds both inspection routes to the CEO form.
     if "EHS-04" in ids and ids <= {"EHS-04", "EHS-10", "EHS-11"}:
         ids = {"EHS-04"}
+    if ids == {"EHS-10", "EHS-11"}:
+        return None, "-inspection-months-v1"
     target = next(iter(ids)) if len(ids) == 1 and ids <= IMAGE_PROFILES.keys() else None
     return target, IMAGE_PROFILES.get(target, "")
 

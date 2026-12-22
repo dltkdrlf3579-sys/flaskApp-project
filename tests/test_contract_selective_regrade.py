@@ -53,6 +53,65 @@ def test_renamed_declaration_uses_previous_body_hint():
     assert bank.form_files() == ["3"]
 
 
+@pytest.mark.parametrize("rows", [
+    "일반검진 실시여부\n1 | 수검완료\n2 | 수검완료\n3 | 대상아님",
+    "일반 검진 (실시 여부)\n1 가** 수검 완료\n2 나** 수검완료\n3 다** 대상 아님",
+    "연번 1 일반검진 실시여부: 수검완료 | 구강검진 실시여부: 미수검\n"
+    "연번 2 일반검진 실시여부: 수검완료 | 구강검진 실시여부: 미수검\n"
+    "연번 3 일반검진 실시여부: 대상아님 | 구강검진 실시여부: 수검완료",
+])
+def test_nhis_roster_without_printed_counts(cases, rows):
+    record = unit("2026년도 사업장 건강검진 대상자명단(일반/암 검진)\n" + rows)
+    out = grade(cases, 18, [record], FakeAI())
+    assert out["score"] == 1 and "기준 2명" in out["reason"] and "총 2건" in out["reason"], out
+
+
+def test_scan_general_statuses_from_image_reader_across_pages(tmp_path, cases):
+    from contract_evaluation_ai.clients import InternalContractLlmClient
+    client = object.__new__(InternalContractLlmClient)
+    image = tmp_path / "scan.png"
+    Image.new("RGB", (40, 20)).save(image)
+    def read(prompt, *_):
+        assert "general_rows" in prompt and "구강검진" in prompt
+        return dict(text="검진연도 2026\n일반검진 실시여부: 수검완료,수검완료,미수검,대상아님",
+                    general_rows=["수검완료", "수검완료", {"status":"미수검"}, "대상아님"])
+    client._invoke_json = read
+    result = client.analyze(image, image.name, "image/png", {"target": "EHS-18"})
+    rows = [unit(result["markdown"], i, kind="image") for i in (1, 2)]
+    rows.append(unit("2025년 일반검진 실시여부: 수검완료,수검완료", file_id="old"))
+    out = grade(cases, 18, rows, FakeAI())
+    assert out["score"] == 1 and "기준 6명" in out["reason"] and "총 6건" in out["reason"], out
+    assert "대상아님 2명 제외" in out["reason"]
+
+
+def test_pdfium_coordinates_count_nhis_without_ai_or_total(cases, tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    from test_contract_evidence import ReaderAPI
+    path = tmp_path / "일반건강검진 명단.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 70), "2026년도 사업장 건강검진 대상자명단", fontname="korea")
+        for j, row in enumerate([
+            ["연번", "근무구분", "일반검진", "구강검진", "위암"],
+            ["", "", "실시여부", "실시여부", "실시여부"],
+            ["1", "사무직", "수검완료", "미수검", "미수검"],
+            ["2", "사무직", "대상아님", "수검완료", "수검완료"],
+            ["3", "사무직", "수검완료", "미수검", "미수검"],
+        ]):
+            for i, value in enumerate(row):
+                page.insert_text((40+i*90, 110+j*18), value, fontname="korea", fontsize=10)
+        doc.save(path)
+    client = ReaderAPI()
+    reader = HybridDocumentTextExtractor(ConfigParser(), client)
+    reader.item_first = True
+    rows = [dict(row, file_id="1", file_name=path.name) for row in reader.iter_units(path, path.name)]
+    assert not client.calls
+    column, = [r for r in rows if "-general-column-" in r["unit_key"]]
+    assert column["text"] == "일반검진 실시여부: 수검완료,대상아님,수검완료"
+    out = grade(cases, 18, rows + [dict(column, kind="image")], FakeAI())
+    assert out["score"] == 1 and "기준 2명" in out["reason"] and "총 2건" in out["reason"], out
+
+
 def test_two_level_general_column(cases):
     text = ("2026년 국민건강보험공단 일반검진\n성명|일반검진||암검진\n"
             "성명|대상여부|실시여부|실시여부\n가**|대상|수검완료|미수검\n나**|대상|대상아님|수검완료")

@@ -60,6 +60,44 @@ def test_guide_p12_approval_check_details_not_a_legal_opinion(cases, tags, point
     assert "법적 요구사항 위반" not in model.calls[0]
 
 
+@pytest.mark.parametrize("approval,tags,score", [
+    ("대표이사 도장 확인, 서명 없음", [], 2),
+    ("대표자 도장이 찍혀 있음. 별도 결재본 미확인", [], 2),
+    ("사업장명 (인) 법인 직인 날인, 서명란 공란", [], 2),
+    ("대표자 서명 없음, 도장 확인, 인영 글자 판독 불가", [], 2),
+    ("대표자 자필 서명 확인, 직인 없음", [], 2),
+    ("대표이사 전자승인 완료. 자필서명 없음", [], 2),
+    ("대표이사 확인 완료", [], 2),
+    ("대표자 확인 필요", [1], 0),
+    ("대표이사 도장", [], 2),
+    ("대표자 도장 미확인, 서명 없음", [1], 0),
+    ("대표이사 도장 확인 불가", [1], 0),
+    ("사업장명 (인)", [1], 0),
+    ("대표자 서명란 공란, 담당자 도장 확인", [1], 0),
+    ("대표이사 서명 또는 날인 필요", [1], 0),
+    ("대표자 도장 없음", [1], 0),
+])
+def test_approval_methods_are_alternatives(cases, approval, tags, score):
+    result = assess(cases, 4, {approval: tags, "점검 결과 | 예 ☑": [3]})
+    assert result["score"] == score, result
+
+
+def test_seal_from_image_survives_second_pass_omission(cases):
+    class MissedSeal(Facts):
+        def read_facts(self, prompt, payload):
+            result = super().read_facts(prompt, payload)
+            for fact in result["facts"]:
+                if "도장" in fact["quote"]:
+                    fact["quote"] = "자필 서명 없음"
+            return result
+    records = [unit("자필 서명 없음, 사업장명 (인) 도장 확인", kind="image"),
+               unit("점검 결과 | 예 ☑", 2), unit("세부내용 | 방호덮개 3건 설치", 3)]
+    result = grade(cases, 4, records, MissedSeal({}))
+    assert result["score"] == 3 and any("도장" in r["evidence_summary"] for r in result["evidence"])
+    records[0]["reference_only"] = True
+    assert grade(cases, 4, records, MissedSeal({}))["score"] == 0
+
+
 @pytest.mark.parametrize("bad", ["개인 검진이력", "업체 자체관리", "미실시", "실시인원 0명"])
 def test_guide_p27_no_credit_for_personal_or_empty_special_exam(cases, bad):
     assert assess(cases, 19, {SPECIAL + " " + bad: [1]})["score"] == 0
@@ -86,7 +124,7 @@ def test_short_lesson_is_not_individually_required_to_earn_a_full_attendance_tag
     (7, {"관리감독자 선임증": [1], "관리감독자 교육 수료증 성명 흐림": [2]}, 1),
     (8, {"안전관리자 선임증": [1], "안전관리자 수료증": [2]}, 0.5),
     (10, {"조직도 안전보건관리책임자 시험가": [1], "현장점검일지 점검자 시험가": [2]}, 1),
-    (11, {"관리감독자 현장점검일지 점검일 2026-10-11 점검결과 적합": []}, 3),
+    (11, {"관리감독자 현장점검일지 점검일 2026-10-11 점검결과 적합": []}, 1),
     (13, {"신규채용교육 교육일지 2026-10-17 8시간 이수": [1]}, 1),
     (14, {"정기교육 명단 2026-08-05 교육실시 4시간": [1]}, 1),
     (15, {"특별교육 16시간 이수율 100%": [1], "시험지 채점 90점": [2]}, 2),

@@ -5,12 +5,14 @@ from contextlib import contextmanager, nullcontext
 import hashlib
 import logging
 import threading
+from time import monotonic
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from .database import get_db_connection
 
 from .settings import positive_int
-from .run_store import check_active_request
+from .run_store import check_active_request, check_cancelled
 
 
 def llm_parallelism(config):
@@ -18,10 +20,51 @@ def llm_parallelism(config):
                positive_int(config, "CONTRACT_LLM", "calls_per_minute", 25))
 
 
+class _GatewayPressure:
+    """Shared by all in-process jobs using one PostgreSQL quota group."""
+    _groups = WeakValueDictionary()
+    _registry = threading.Lock()
+
+    @classmethod
+    def for_group(cls, key):
+        with cls._registry:
+            group = cls._groups.get(key)
+            if group is None:
+                group = cls._groups[key] = cls()
+            return group
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.until = 0.0
+        self.next_cut = 0.0
+        self.factor = 1.0
+        self.successes = 0
+
+    def feedback(self, status, delay, maximum):
+        now = monotonic()
+        with self.lock:
+            if status in (429, 504):
+                if status == 429:
+                    self.until = max(self.until, now + delay)
+                # One wave of simultaneous failures is one congestion signal.
+                if now >= self.next_cut:
+                    self.factor = max(1 / maximum, self.factor * (.5 if status == 429 else .75))
+                    self.next_cut = now + 15
+                    logging.warning("계약평가 HTTP %s · 동시 호출 목표 %d/%d", status,
+                                    max(1, int(maximum * self.factor)), maximum)
+                self.successes = 0
+            elif status == 200 and self.factor < 1 and now >= max(self.until, self.next_cut):
+                self.successes += 1
+                if self.successes >= max(1, int(maximum * self.factor)):
+                    self.factor = min(1.0, self.factor + .125)
+                    self.successes = 0
+
+
 class SharedApiCapacity:
     def __init__(self, group, parallelism, calls_per_minute):
         digest = hashlib.sha256(("contract-evaluation:" + group).encode("utf-8")).digest()
         self.quota_key = int.from_bytes(digest[:8], "big", signed=True)
+        self.pressure = _GatewayPressure.for_group(self.quota_key)
         self.slot_group = int.from_bytes(digest[:4], "big") & 0x7fffffff
         self.parallelism = parallelism
         self.calls_per_minute = calls_per_minute
@@ -29,6 +72,8 @@ class SharedApiCapacity:
         # One connection per client with in-flight requests, including concurrent image threads.
         self.connection = None
         self.active = 0
+        self._retry_at = 0.0
+        self.rate_limited = False
 
     @classmethod
     def from_config(cls, config, section, endpoint):
@@ -47,12 +92,24 @@ class SharedApiCapacity:
         metrics = getattr(self, "metrics", None)
         with metrics.during("waiting") if metrics else nullcontext(), self.condition:
             while True:
-                slot, delay = self._reserve(before_request)
-                if slot is not None:
-                    break
+                check_cancelled()
+                cooldown = self.pressure.until - monotonic()
+                if cooldown > 0:
+                    with metrics.during("rate_wait") if metrics else nullcontext():
+                        self.condition.wait(timeout=min(cooldown, 3.0))
+                    continue
+                # All waiters on this client would see the same saturated
+                # quota. Let one recheck instead of polling PostgreSQL per page.
+                delay = self._retry_at - monotonic()
+                if delay <= 0:
+                    slot, delay = self._reserve(before_request)
+                    if slot is not None:
+                        break
+                    delay = min(delay, 3.0)
+                    self._retry_at = monotonic() + delay
                 key = "rate_wait" if self.rate_limited else "slot_wait"
                 with metrics.during(key) if metrics else nullcontext():
-                    self.condition.wait(timeout=min(delay, 3.0))
+                    self.condition.wait(timeout=delay)
         try:
             yield
         finally:
@@ -65,6 +122,8 @@ class SharedApiCapacity:
                 finally:
                     self.active -= 1
                     self._close_when_idle()
+                    if not self.rate_limited:
+                        self._retry_at = 0.0
                     self.condition.notify(1)
 
     def _reserve(self, before_request=None):
@@ -101,7 +160,7 @@ class SharedApiCapacity:
                          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
                          AND l.classid::bigint = %s AND l.objid::bigint = n AND l.objsubid = 2
                    ) LIMIT 1""",
-                (self.parallelism, self.slot_group),
+                (max(1, int(self.parallelism * self.pressure.factor)), self.slot_group),
             ).fetchone()
             if not free:
                 conn.commit()

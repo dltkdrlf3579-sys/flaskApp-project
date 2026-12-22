@@ -521,14 +521,25 @@ class EvidenceReader:
                     key = f"xl-print-{number}"
                 try:
                     with PDFIUM_LOCK, closing(document[index]) as page:
+                        general_column = None
                         try:
                             with closing(page.get_textpage()) as textpage:
                                 native = textpage.get_text_bounded().strip()
+                                if (self.item_first and "일반검진" in native and "구강검진" in native
+                                        and (self.target == "EHS-18" or "대상자명단" in "".join(native.split()))):
+                                    from .general_exam import pdf_column
+                                    try:
+                                        general_column = pdf_column(textpage)
+                                    except (pdfium.PdfiumError, ValueError, IndexError):
+                                        # Unusable coordinates fall through to the image reader.
+                                        general_column = None
                         except pdfium.PdfiumError:
                             native = ""
                         visual = (self.item_first and slide_numbers is not None) or _needs_image(
                             page, native, certificate_page=(total == 1 and not slides and sheet_sections is None))
-                        if self.item_first and not visual:
+                        if general_column:
+                            visual = False
+                        elif self.item_first and not visual:
                             body = "".join(native.split())
                             if (self.target == "EHS-18" or ("일반검진" in body and re.search("암검진|구강검진", body))):
                                 # Delimiters in a heading do not prove the rows still align.
@@ -568,6 +579,10 @@ class EvidenceReader:
                                          for n in names) or "작성예시" in native.replace(" ", "")
                                      or "참고예시" in native.replace(" ", ""))
                     for unit in self._text(f"{key}-body", location, "text", native, preview=preview):
+                        unit["reference_only"] = reference
+                        yield unit
+                    if general_column:
+                        unit = _unit(f"{key}-general-column-0", location, "text", general_column)
                         unit["reference_only"] = reference
                         yield unit
                     if visual:

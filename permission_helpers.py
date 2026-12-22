@@ -402,6 +402,10 @@ def get_user_accessible_menus():
         if not login_id:
             return []
 
+        # Resolve the top bar once per render. Route and write checks still run
+        # against the current session and never trust a cached menu.
+        from scoped_permission_check import get_user_permission_summary
+        levels = get_user_permission_summary(login_id, session.get('deptid'), menu_only=True)
         menus = []
         seen_codes = set()
         for section in MENU_CONFIG:
@@ -410,8 +414,9 @@ def get_user_accessible_menus():
                 code = resolve_menu_code(slug)
                 if not code or code in seen_codes:
                     continue
-                read_level = get_user_permission_level(code, 'read')
-                write_level = get_user_permission_level(code, 'write')
+                level = levels.get(code, {})
+                read_level = level.get('read_level', 0)
+                write_level = level.get('write_level', 0)
                 if read_level <= 0:
                     continue
                 seen_codes.add(code)

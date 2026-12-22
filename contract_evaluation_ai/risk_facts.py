@@ -29,19 +29,33 @@ def instruction():
         'R1.2와 R4.2는 전체 범위가 실제 확인된 경우만 기재한다. R6는 실제 도출된 위험만, '
         'R8.1은 role=photo, R8.2는 role=inspection으로 작업명과 대책을 함께 인용한다. '
         '해당 항목 자체가 적용 제외라고 명시한 원문은 R1.na, R8.na, 하도사 미운영은 R10.na로 표기한다.\n'
-        + "\n".join(k + " " + " / ".join(f"{n} {label}" for n, label in enumerate(labels, 1))
+        + "\n".join(" / ".join(f"{k}.{n} {label}" for n, label in enumerate(labels, 1))
                     for k, labels in FIELDS.items()))
+
+
+_VALID = {f"{k}.{i}" for k, labels in FIELDS.items() for i in range(1, len(labels)+1)}
+_VALID.update(("R1.na", "R8.na", "R10.na"))
 
 
 def observed(candidate):
     values = candidate.get("observed")
+    if isinstance(values, str):
+        values = re.split(r"[,;，]", values)
     if not isinstance(values, list):
         raise ValueError("위험성평가 사실 코드 형식 오류")
-    valid = {f"{k}.{i}" for k, labels in FIELDS.items() for i in range(1, len(labels)+1)}
-    valid.update(("R1.na", "R8.na", "R10.na"))
-    if any(not isinstance(v, str) or v not in valid for v in values):
+    valid = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        match = re.fullmatch(r"R(10|[1-9])\s*[._-]\s*([1-9]|N/?A)", value.strip(), re.I)
+        if match:
+            code = f"R{match[1]}." + match[2].lower().replace("/", "")
+            if code in _VALID:
+                valid.add(code)
+    # A spurious extra code must not discard other valid codes in the quote.
+    if values and not valid:
         raise ValueError("위험성평가 사실 코드 범위 오류")
-    return tuple(sorted(set(values)))
+    return tuple(sorted(valid))
 
 
 def _conditions(facts):
@@ -121,11 +135,17 @@ def evaluate(item, facts, options, result, limited):
     result.update(evidence=proof, satisfied_requirements=details)
     if not total:
         result.update(status="not_applicable", reason="위험성평가 적용 항목 없음")
-    elif limited and earned < total:
-        result["reason"] = "위험성평가 자료 일부 판독 실패 · 확인한 세부 근거 보존"
+    elif limited and not any(f.get("observed") for f in facts):
+        result["reason"] = "위험성평가 실적 판독 실패 · 확인 가능한 사실 근거 없음"
+        result["satisfied_requirements"] = []
     else:
         score = (earned * Decimal(15) / total).normalize()
         summary = f"적용 배점 {total:g} · 총 감점 {total-earned:g}점"
+        warnings = list(result["missing_requirements"])
+        if limited and earned < total:
+            summary = "일부 판독 실패 · 확인된 자료 기준 잠정 점수 · " + summary
+            warnings = warnings or ["일부 증빙 판독 실패 · 누락된 근거에 따라 점수가 달라질 수 있습니다."]
+            details.insert(0, "일부 판독 실패 · 확인된 자료 기준 잠정 점수")
         result.update(status="scored", score=score, reason=" / ".join([summary, *deductions]),
-                      missing_requirements=deductions)
+                      missing_requirements=warnings + deductions)
     return result

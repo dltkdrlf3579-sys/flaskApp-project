@@ -38,6 +38,57 @@ def db(monkeypatch):
         control.close()
 
 
+@pytest.mark.parametrize("dept", ["leaf", ""])
+def test_navigation_matches_individual_checks_with_one_connection(db, monkeypatch, dept):
+    from flask import Flask, session
+    import permission_helpers as menus
+    import scoped_permission_check as scoped
+
+    with get_db_connection() as conn:
+        conn.execute("""CREATE TABLE user_menu_permissions
+            (menu_code text, login_id text, read_level int, write_level int, is_active boolean);
+            CREATE TABLE departments_external
+            (dept_id text, dept_code text, dept_full_path text, is_active boolean);
+            CREATE TABLE dept_menu_roles
+            (menu_code text, dept_id text, dept_code text, dept_full_path text, read_level int,
+             write_level int, is_active boolean, can_delete boolean, updated_at timestamp);
+            INSERT INTO departments_external VALUES ('leaf','B','A|B',true);
+            INSERT INTO user_menu_permissions VALUES
+            ('CONTRACT_EVALUATION','test-user',1,2,true),
+            ('ACCIDENT_MGT','test-user',3,3,false),('ACCIDENT_MGT','other-user',3,3,true);
+            INSERT INTO dept_menu_roles VALUES
+            ('CONTRACT_EVALUATION','parent','A','A',3,3,true,false,now()),
+            ('CONTRACT_EVALUATION','leaf','B','A|B',2,1,true,false,now()),
+            ('ACCIDENT_MGT','parent','A','A',1,0,true,false,now())""")
+    monkeypatch.setattr(menus, "PERMISSION_ENABLED", True)
+    monkeypatch.setattr(menus, "is_super_admin", lambda: False)
+    connections = []
+    def connect():
+        connections.append(True)
+        return get_db_connection()
+    monkeypatch.setattr(scoped, "get_db_connection", connect)
+    monkeypatch.setattr(menus, "get_db_connection", connect)
+    app = Flask(__name__)
+    app.secret_key = "local-tests"
+    with app.test_request_context("/"):
+        session.update(user_id="test-user", deptid=dept)
+        expected = {}
+        for section in menus.MENU_CONFIG:
+            for link in section.get("submenu", []):
+                code = menus.resolve_menu_code(link.get("url", ""))
+                if code:
+                    levels = tuple(menus.get_user_permission_level(code, a) for a in ("read", "write"))
+                    if levels[0]:
+                        expected[code] = levels
+        assert expected["CONTRACT_EVALUATION"] == (2 if dept else 1, 2)
+        assert ("ACCIDENT_MGT" in expected) == bool(dept)
+        assert len(connections) > 1
+        connections.clear()
+        actual = menus.get_user_accessible_menus()
+        assert {r["code"]: (r["read_level"], r["write_level"]) for r in actual} == expected
+        assert len(connections) == 1
+
+
 @pytest.mark.parametrize("mode", ["embedded", "external"])
 @pytest.mark.parametrize("configured,limit", [(None, 2), (1, 1), (4, 4), (8, 4)])
 def test_posts_run_while_next_waits_for_capacity(monkeypatch, mode, configured, limit):
@@ -76,6 +127,39 @@ def test_posts_run_while_next_waits_for_capacity(monkeypatch, mode, configured, 
             release.set()
         assert started[-1].wait(3)
         run.result(timeout=5)
+
+
+def test_saturated_client_rechecks_once_for_all_waiting_pages(monkeypatch):
+    from threading import Event
+    gate = SharedApiCapacity("test", 1, 100)
+    attempts = []
+    waiting = Event()
+    blocked = []
+    normal_wait = gate.condition.wait
+    def wait_for_slot(timeout):
+        blocked.append(True)
+        if len(blocked) == 20:
+            waiting.set()
+        return normal_wait(timeout)
+    monkeypatch.setattr(gate.condition, "wait", wait_for_slot)
+    def reserve(before_request):
+        attempts.append(True)
+        if gate.active:
+            return None, 3.0
+        gate.active += 1
+        return 1, 0
+    monkeypatch.setattr(gate, "_reserve", reserve)
+    monkeypatch.setattr(gate, "_unlock", lambda slot: None)
+    def request():
+        with gate.acquire():
+            return True
+    with ThreadPoolExecutor(20) as pool:
+        with gate.acquire():
+            pending = [pool.submit(request) for _ in range(20)]
+            assert waiting.wait(1)
+            assert len(attempts) == 2
+        assert all(t.result(2) for t in pending)
+    assert len(attempts) == 22
 
 
 def test_capacity_reclaims_crashed_process_but_counts_its_request(db):

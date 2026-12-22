@@ -13,7 +13,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 
-from flask import Blueprint, abort, jsonify, render_template, request, send_file, session, url_for
+from flask import Blueprint, abort, current_app, jsonify, render_template, request, send_file, session, url_for
 
 from audit_logger import record_menu_view
 from db.rows import row_to_dict
@@ -552,6 +552,8 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
     for item in results:
         if item["item_id"] == "EHS-09" and item["status"] == "scored":
             item["deductions"] = deduction_lines(item.get("satisfied_requirements"))
+            if "잠정 점수" in (item.get("reason") or ""):
+                item["deductions"].insert(0, "일부 판독 실패 · 확인된 자료 기준 잠정 점수")
     return {
         "evaluation": evaluation,
         "attachments": attachments,
@@ -745,7 +747,10 @@ def contract_evaluation_detail_page(evaluation_id: str):
     if not detail:
         abort(404)
     if request.args.get("panel") == "grading":
-        return jsonify(html=render_template("includes/contract_evaluation_results.html", **detail,
+        # The fragment has no navigation. Keep Flask's Jinja environment (including
+        # autoescape and url_for) without running whole-page menu processors.
+        panel = current_app.jinja_env.get_template("includes/contract_evaluation_results.html")
+        return jsonify(html=panel.render(**detail,
                            can_edit=get_user_permission_level(CONTRACT_EVALUATION_MENU_CODE, "write") > 0),
                        grading_key=str(uuid4()),
                        files=[{"id": a["id"], "status": a["assessment_status"], "note": a["assessment_note"]}

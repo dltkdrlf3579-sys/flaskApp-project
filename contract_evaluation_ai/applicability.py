@@ -112,6 +112,18 @@ _SELECTION = re.compile(
 
 _NEXT_ROLE = re.compile(r"(?:[1-6][.)]?\|*)?(?:" + "|".join(_LABEL.values()) + ")")
 _SERVICE_NOTE = "세부 검토 결과 우선 · 서비스업 상시근로자 50명 미만"
+_DS_NOTE = "세부 검토 결과 · DS 계약과 무관"
+
+
+def _outside_ds(detail):
+    """Only an explicit exclusion of this contract, never a missing file or another customer."""
+    text = re.sub(r"[\s|:·*=,()]", "", detail).upper()
+    if re.search(r"예시|예를들|가정|경우|작성방법|여부|무관하지|무관한것이아|무관하나|무관하지만|관련없지", text):
+        return False
+    return bool(re.search(
+        r"(?:삼성전자)?DS(?:부문|사업부|사업장)?(?:와의|와|의|사)?(?:본|해당|금번|현재)?(?:도급)?계약"
+        r"(?:과는|에는|과|은|에|건과|건은|건)?(?:직접)?(?:무관|관련(?:이)?없|관계(?:가)?없|해당(?:이)?없|미해당|비대상|하도사미운영)",
+        text))
 
 
 def _manager_detail(detail):
@@ -154,6 +166,16 @@ def _explicit_choices(record):
                     or (not result["mark"] and re.match(r"[/,]|[|·]*" + _EMPTY, tail))):
                 continue
             state = "no" if choice in ("비대상", "해당없음", "미해당") else "yes"
+            if key == 5 and state == "yes":
+                # The explanation can repeat '하도사', so do not split at its
+                # second occurrence. Never read into the medical examination row.
+                segment = re.split(r"(?:6[.)]?\|*)?특수(?:건강)?(?:검진|진단)|(?:[1-6][.)]?\|)", tail[:160], maxsplit=1)[0]
+                if _outside_ds(segment):
+                    end = indices[result.end() + len(segment) - 1] + 1
+                    evidence = _evidence(record, original[start:end].rstrip(" |\t\r\n"))
+                    evidence["condition"] += " · " + _DS_NOTE
+                    yield key, ("no", (), evidence)
+                    continue
             if key == 1 and choice == "대상":
                 segment = _NEXT_ROLE.split(tail[:150], maxsplit=1)[0]
                 detail = _manager_detail(segment)
@@ -268,6 +290,10 @@ def _recheck_preview(rows, documents, records, extractor, wanted):
                 if all(any(s != "unclear" for s, _, _ in rows.get(k, ())) for k in unresolved):
                     return
                 continue
+            for k, decision in _explicit_choices(dict(record, text=result["markdown"])):
+                if k == 5 and _DS_NOTE in decision[2]["condition"]:
+                    rows.setdefault(5, []).append(decision)
+                    return
             match = re.fullmatch(r"하도사운영여부[|:](비대상|대상)", _compact(result["markdown"]))
             if match:
                 state = "no" if match[1] == "비대상" else "yes"
@@ -290,7 +316,9 @@ def read_declaration(documents, client, prompt, limit, company, extractor=None, 
     rows = DeclarationRows()
     instruction = (prompt + "\n1~3행은 직책, 검토 결과와 세부 검토 결과를 같은 행에서 확인한다. "
                    "사유와 표시가 다르면 사유도 포함해 원문 그대로 인용한다. 괄호, 표 구분 기호와 열을 생략하거나 "
-                   "다른 행과 섞지 않는다. 2행 안전관리자와 3행 보건관리자는 각각 읽는다.\n평가 업체: " + _wire(company))
+                   "다른 행과 섞지 않는다. 2행 안전관리자와 3행 보건관리자는 각각 읽는다. "
+                   "5행 하도사는 선택한 대상 여부와 DS 계약 관련 세부 검토 결과를 같은 행에서 함께 인용한다."
+                   "\n평가 업체: " + _wire(company))
     budget = limit - len(instruction.encode("utf-8")) - 512
     if budget < 512:
         raise ValueError("법적 대상 여부 확인서 판독 요청 한도가 부족합니다.")
@@ -356,12 +384,16 @@ def read_declaration(documents, client, prompt, limit, company, extractor=None, 
             entries = rows.setdefault(key, [])
             # Retain conflicting selections. Do not turn a failed verification
             # of an individual role into an automatic exemption.
-            if _SERVICE_NOTE not in decision[2]["condition"] and any(
+            if not any(note in decision[2]["condition"] for note in (_SERVICE_NOTE, _DS_NOTE)) and any(
                     e["file_id"] == record["file_id"] and e["unit_key"] == record["unit_key"]
                     and (s == decision[0] or (s == "unclear" and key not in (1, 2, 3, 5)))
                     for s, _, e in entries):
                 continue
             entries.append(decision)
+    if rows.get(5):
+        corrected = {(e["file_id"], e["location"]) for _, _, e in rows[5] if _DS_NOTE in e["condition"]}
+        rows[5] = [(s, n, e) for s, n, e in rows[5]
+                   if (e["file_id"], e["location"]) not in corrected or _DS_NOTE in e["condition"]]
     if extractor is not None:
         for group in ({1, 2, 3}, {5}):
             if group.intersection(wanted):
@@ -401,6 +433,8 @@ def item_scope(item_id, rows):
         label = {"unclear": "검토 결과 확인 필요", "yes": "대상", "no": "비대상"}[state]
         if key == 1 and state == "no" and any(_SERVICE_NOTE in e.get("condition", "") for _, _, e in entries):
             label += f" ({_SERVICE_NOTE} · 대상 표시와 상충)"
+        if key == 5 and state == "no" and any(_DS_NOTE in e.get("condition", "") for _, _, e in entries):
+            label += " (DS 계약과 무관)"
         if not entries:
             label = f"하단 {key}행 검토 결과 미확인"
             if isinstance(rows, DeclarationRows):

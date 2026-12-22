@@ -13,6 +13,8 @@ from .assessment_documents import prepare_document
 from .applicability import ITEM_ROWS, RISK_SUBCONTRACT, item_scope, read_declaration
 from .clients import InternalContractLlmClient, create_llm_client, create_text_extractor
 from .packets import PacketPool
+from .shared_pool import SharedPool
+from .supervisor_logs import chart_sample
 from .evidence import evaluate_item
 from .manual import parse_active_manual_items
 from .item_plan import DocumentBank, dispatch, incomplete_for
@@ -203,7 +205,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
 
         def supplement():
             # This branch is never opened when primary evidence already suffices.
-            extra = bank.extra(key, opened, exhaustive=not partial_run and key in {"EHS-01", "EHS-11", "EHS-23"})
+            extra = bank.extra(key, opened, exhaustive=not partial_run and key in {"EHS-01", "EHS-23"})
             more = bank.get(extra)
             opened.update(more)
             options["_no_candidates"] = not opened
@@ -226,6 +228,19 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                 options["_r10_scope"] = lambda: scope_for(RISK_SUBCONTRACT)
         result = evaluate_item(item, item_records(documents, key), client, options, limit,
                                limited, metadata=context)
+        if (selective and key == "EHS-11" and result.get("score")
+                and any(i["item_id"] == "EHS-05" for i in items)):
+            # Share the chart already requested by item 5, never open unrelated
+            # attachments on an inspection-only reassessment.
+            try:
+                charts = bank.get([fid for fid in bank.files if "EHS-05" in bank.strong[fid] and fid not in bank.forms])
+                sample = chart_sample(item_records([d for d in charts.values() if d], "EHS-05"), result["evidence"])
+                if sample:
+                    result["evidence"].append(sample)
+            except RunOwnershipLost:
+                raise
+            except Exception:
+                logging.warning("계약평가 job=%s 조직도 표본 대조 생략", job_id)
         if scope:
             if result["status"] == "not_applicable" and key not in ("EHS-16", "EHS-17"):
                 result.update(status="review_required", score=None, reason="확인서의 대상 표시와 평가 응답이 상충합니다.")
@@ -258,7 +273,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         if mode != "internal":
             result.update(status="review_required", score=None)
         if item["item_id"] == "EHS-18":
-            logging.info("계약평가 job=%s EHS-18 general-roster-v4 facts-v8 status=%s score=%s",
+            logging.info("계약평가 job=%s EHS-18 general-roster-v5 facts-v10 status=%s score=%s",
                          job_id, result["status"], result["score"])
         return result
 
@@ -267,8 +282,8 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     monitor = selective and isinstance(client, InternalContractLlmClient)
     with (timing.reporting(job_id) if monitor else nullcontext(),
           PacketPool(concurrency, timing) as packets,
-          ThreadPoolExecutor(max_workers=concurrency) as images,
-          ThreadPoolExecutor(max_workers=file_workers) as files,
+          SharedPool("contract-image", concurrency) as images,
+          SharedPool("contract-file", file_workers) as files,
           ThreadPoolExecutor(max_workers=2) as lookup):
         extractor.image_pool = images
         if selective:
@@ -477,7 +492,7 @@ def _save_item_result(
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-facts-v8",
+                "contract-ehs-facts-v10",
             ),
         )
         conn.commit()

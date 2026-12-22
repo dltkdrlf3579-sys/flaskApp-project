@@ -25,6 +25,13 @@ try:
     # Disable debug mode in production
     app.debug = False
     app.testing = False
+    # Resume pending work on Waitress startup, even before the first request.
+    # The same idempotent entry point is used by app.py and the upload route.
+    from contract_evaluation_ai import start_contract_evaluation_worker
+    try:
+        start_contract_evaluation_worker()
+    except Exception:
+        app.logger.exception("계약평가 워커 시작 실패. 포털은 계속 실행합니다.")
     
     if __name__ == "__main__":
         print("🚀 Flask Portal - Production WSGI Server")

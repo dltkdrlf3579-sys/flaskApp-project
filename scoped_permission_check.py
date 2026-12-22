@@ -292,16 +292,18 @@ def get_data_filter_condition(login_id, dept_id, menu_code):
     else:  # ALL
         return "1=1", []  # 모든 데이터
 
-def get_user_permission_summary(login_id, dept_id):
+def get_user_permission_summary(login_id, dept_id, *, menu_only=False):
     """사용자의 전체 권한 요약"""
+    conn = cursor = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
         # 개인 권한
+        delete_column = "FALSE AS can_delete" if menu_only else "can_delete"
         cursor.execute(
-            """
-            SELECT menu_code, read_level, write_level, can_delete
+            f"""
+            SELECT menu_code, read_level, write_level, {delete_column}
             FROM user_menu_permissions
             WHERE login_id = %s AND is_active = true
             """,
@@ -344,7 +346,7 @@ def get_user_permission_summary(login_id, dept_id):
 
                 cursor.execute(
                     f"""
-                    SELECT menu_code, read_level, write_level, can_delete, dept_full_path, updated_at
+                    SELECT menu_code, read_level, write_level, {delete_column}, dept_full_path, updated_at
                     FROM dept_menu_roles
                     WHERE is_active = true AND menu_code IS NOT NULL
                       AND ({where_sql})
@@ -365,9 +367,6 @@ def get_user_permission_summary(login_id, dept_id):
                         'write_level': _row_value(row, 2, 'write_level') or 0,
                         'can_delete': bool(_row_value(row, 3, 'can_delete')),
                     }
-
-        cursor.close()
-        conn.close()
 
         all_codes = set(personal.keys()) | set(dept_perms.keys())
         permissions = {}
@@ -392,6 +391,13 @@ def get_user_permission_summary(login_id, dept_id):
     except Exception as e:
         logger.error(f"Error getting permission summary: {e}")
         return {}
+    finally:
+        try:
+            if cursor is not None:
+                cursor.close()
+        finally:
+            if conn is not None:
+                conn.close()
 
 # Flask decorator용 함수들
 def require_read_permission(menu_code, level=PermissionLevel.SELF):

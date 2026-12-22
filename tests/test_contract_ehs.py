@@ -207,6 +207,13 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         app.jinja_env.filters["date_only"] = lambda d: str(d)[:10] if d else ""
         app.config.update(TESTING=True, SECRET_KEY="local-test-only")
         app.register_blueprint(board.contract_evaluation_bp)
+        rendered_pages = []
+
+        @app.context_processor
+        def count_navigation_builds():
+            rendered_pages.append(True)
+            return {}
+
         client = app.test_client()
         monkeypatch.setattr(board, "enforce_permission", lambda *a, **k: None)
         monkeypatch.setattr(board, "get_user_permission_level", lambda *a: 3)
@@ -368,7 +375,10 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         assert page.count('대시보드 등에서 별도로 확인 필요') == 4
         assert all(f'value="{item_id}" checked' not in page for item_id in fixed_na)
         assert 'id="attempt-select"' not in page and page.count('class="attachments-table ') == 1
+        assert rendered_pages
+        rendered_pages.clear()
         panel = client.get(f"/contract-evaluation/{evaluation}?panel=grading").json
+        assert not rendered_pages  # no rebuilding the entire menu on each poll
         assert all(f["status"] == "평가 완료" for f in panel["files"])
         # Add a test item without duplicating the following active catalogue entries.
         from contract_evaluation_ai.settings import project_path

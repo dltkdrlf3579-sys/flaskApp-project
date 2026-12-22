@@ -62,6 +62,8 @@ def parse_active_manual_items(manual_text: str, *, include_fixed_na: bool = Fals
         # distributed manual only after validating the original rule set.
         if item_id == "EHS-04" and max_score == 3 and allowed_scores == [0, 1, 3]:
             allowed_scores = [0.0, 2.0, 3.0]
+        if item_id == "EHS-11" and max_score == 3 and allowed_scores == [0, 3]:
+            allowed_scores = [0.0, 1.0, 3.0]
         items.append({
             "item_id": item_id,
             "item_name": item_name,

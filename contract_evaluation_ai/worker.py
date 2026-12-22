@@ -39,6 +39,14 @@ def start_contract_evaluation_worker() -> bool:
                for key in ("enabled", "worker_enabled")):
         return False
     with _worker_lock:
+        if config.getboolean("CONTRACT_EVALUATION_AI", "worker_process", fallback=True):
+            if _worker_thread is None or not _worker_thread.is_alive():
+                from .managed_worker import supervise
+                _worker_thread = threading.Thread(
+                    target=supervise, name="contract-worker-supervisor", daemon=True,
+                )
+                _worker_thread.start()
+            return True
         if _cleanup_thread is None or not _cleanup_thread.is_alive():
             _cleanup_thread = threading.Thread(
                 target=_cleanup_loop, name="contract-evaluation-cleanup", daemon=True,
@@ -96,17 +104,18 @@ def _cleanup_loop(worker_mode="embedded", stop=None):
         retry_delay = min(60, retry_delay * 2) if pending else 5
 
 
-def _worker_loop(worker_mode="embedded"):
+def _worker_loop(worker_mode="embedded", stop=None):
     # Claims must start immediately: a job queued inside the executor would
     # have no heartbeat. API slots remain shared across jobs via PostgreSQL.
     with ThreadPoolExecutor(max_workers=4, thread_name_prefix="contract-job") as pool:
-        _dispatch_jobs(worker_mode, pool)
+        _dispatch_jobs(worker_mode, pool, stop)
 
 
-def _dispatch_jobs(worker_mode, pool):
+def _dispatch_jobs(worker_mode, pool, stop=None):
     next_recovery = 0.0
     active = set()
-    while True:
+    stop = stop or threading.Event()
+    while not stop.is_set():
         try:
             config = load_contract_ai_config()
             if config.get("CONTRACT_EVALUATION_AI", "worker_mode", fallback="embedded").strip().lower() != worker_mode:
@@ -125,14 +134,16 @@ def _dispatch_jobs(worker_mode, pool):
             if len(active) >= limit:
                 wait(active, timeout=5, return_when=FIRST_COMPLETED)
                 continue
+            if stop.is_set():
+                break
             job = _claim_next_job()
             if job:
                 active.add(pool.submit(_execute_claim, job))
             else:
-                time.sleep(positive_int(config, "CONTRACT_EVALUATION_AI", "poll_seconds", 2))
+                stop.wait(positive_int(config, "CONTRACT_EVALUATION_AI", "poll_seconds", 2))
         except Exception:
             logging.exception("계약평가 워커 처리 오류")
-            time.sleep(5)
+            stop.wait(5)
 
 
 def run_external_worker():

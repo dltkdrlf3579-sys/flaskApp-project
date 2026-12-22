@@ -7,7 +7,7 @@ from .guide import compact, guide_ids
 
 
 EXCLUDED = re.compile(r"작성예|견본|참고예시|수검가이드|작성방법|준비가이드|sample|미실시|실시예정|미수검|실시계획|가상예시", re.I)
-SINGLE = {"EHS-01", "EHS-11", "EHS-19"}
+SINGLE = {"EHS-01", "EHS-19"}
 
 
 def training_cues(text):
@@ -105,16 +105,6 @@ def single_proof(key, text, name, as_of):
             return "특수건강진단 결과표 · 실시기간 및 건강진단을 받은 근로자 집계 확인"
         if title and hospital and (actual or re.search(r"(?:검진|진단|실시)일(?:자)?[|:：]*20\d{2}[년./-]\d", body)):
             return "의료기관 발급 특수건강진단 결과표 및 실시 내역 확인"
-    if key == "EHS-11" and day and "관리감독자" in body and re.search(r"현장점검|순회점검|순시점검", body):
-        from dateutil.relativedelta import relativedelta
-        matches = re.findall(r"(?:점검일(?:자|시)?|실시일(?:자)?)[|:：]*(20\d{2})[년./-](\d{1,2})[월./-](\d{1,2})(?!\d)", body)
-        if len(matches) == 1 and re.search(r"(?:점검결과|조치결과)[|:：]*(?:양호|적합|이상없음|조치완료)", body):
-            try:
-                checked = date(*map(int, matches[0]))
-            except ValueError:
-                return None
-            if day - relativedelta(months=6) <= checked <= day:
-                return f"관리감독자 현장점검 실적 확인 · {checked}"
     return None
 
 

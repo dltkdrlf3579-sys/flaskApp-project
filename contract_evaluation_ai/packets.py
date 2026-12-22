@@ -1,14 +1,14 @@
 """Bounded look-ahead on a shared pool. All validation and merging stay on the caller."""
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 
 from .run_store import check_cancelled
+from .shared_pool import SharedPool
 
 
-class PacketPool(ThreadPoolExecutor):
+class PacketPool(SharedPool):
     def __init__(self, workers, metrics):
-        super().__init__(max_workers=workers, thread_name_prefix="contract-text")
+        super().__init__("contract-text", workers)
         self.metrics = metrics
 
     def submit(self, fn, *args, **kwargs):

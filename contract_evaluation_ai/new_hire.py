@@ -13,6 +13,9 @@ from .quick_checks import eligible
 
 COURSE = re.compile(r"신규|채용|입사")
 OTHER = re.compile(r"정기(?:안전보건|안전)?교육|특별(?:안전보건|안전)?교육|작업내용변경")
+REGULAR = re.compile(r"정기(?:안전보건|안전)?교육|안전보건정기교육")
+CONFIRMATION = re.compile(r"(?:교육)?(?:이수|수료)확인서|교육이수증|교육수료증")
+HIRE_TITLE = re.compile(r"(?:신규|채용|입사자|신입).{0,12}교육")
 NEGATIVE = re.compile(r"미이수|불참|결석|미수료|교육예정|계획시간|미실시|시간부족|미충족")
 DATE = re.compile(r"(?<!\d)(?:(20\d\d)[년./-])?(\d{1,2})[월./-](\d{1,2})(?:일|(?!\d|시간|분))")
 HOURS = re.compile(r"(?<![\d.])(\d{1,2}(?:\.\d{1,2})?)(?:시간|[hH](?![a-zA-Z]))(?:(\d{1,2})분)?")
@@ -28,6 +31,43 @@ def _lesson_text(quote):
     text = compact(quote)
     text = re.sub(r"(?:미이수|미수료|불참|결석)자?(?:수|인원)?[:：]?(?:0명|없음)", "", text)
     return re.sub(r"(?:□|☐|\[\s*\])(?:\d+[.)])?(?:" + OTHER.pattern + r")", "", text)
+
+
+def title_or_confirmation(text):
+    q = _lesson_text(text)
+    if re.search(r"작성안내|예시|예정|계획|미실시|대상자없음|□신규|☐신규", q):
+        return False
+    return bool((HIRE_TITLE.search(q) and not OTHER.search(q))
+                or (REGULAR.search(q) and CONFIRMATION.search(q) and HOURS.search(q)))
+
+
+def reconcile(facts):
+    """Allow a mislabeled completion sheet only within its own new-hire document."""
+    headers = defaultdict(list)
+    for fact in facts:
+        q = _lesson_text(fact["evidence_summary"])
+        if HIRE_TITLE.search(q) and not OTHER.search(q) and title_or_confirmation(q):
+            headers[fact["file_id"]].append(fact)
+    for fact in facts:
+        raw = fact["evidence_summary"]
+        text = _lesson_text(raw)
+        if (not REGULAR.search(text) or not CONFIRMATION.search(text)
+                or re.search("특별교육|특별안전보건|작업내용변경|미이수|불참|미수료|예정|계획", text)):
+            continue
+        sources = headers.get(fact["file_id"], [])
+        if not sources:
+            continue
+        names = {name for f in sources for name in PERSON.findall(f["evidence_summary"]) if _identifier(name)}
+        people = {name for name in PERSON.findall(raw) if _identifier(name)}
+        if names and people and not any(a == b or (len(a) == len(b) >= 3 and
+                sum(x != y for x, y in zip(a, b)) == 1) for a in names for b in people):
+            continue
+        # Parse the actual hours and dates, preserving the original quote for display.
+        events = sessions({}, re.sub(r"정기\s*(?:안전\s*(?:보건\s*)?)?교육|안전보건\s*정기\s*교육", "교육", raw))
+        if not events or not all(day for _, day, *_ in events):
+            continue
+        fact.update(hire_context=True, hire_sessions=events, met=tuple(sorted({1, *fact.get("met", ())})))
+        sources[0]["hire_header"] = True
 
 
 def _minutes(value):
@@ -228,7 +268,7 @@ def duration(facts, *, roster=False, suggested=()):
         if not (COURSE.search(text) or 1 in fact.get("met", ()) or
                 (COURSE.search(fact["file_name"]) and "교육" in text)):
             continue
-        if OTHER.search(text):
+        if OTHER.search(text) and not fact.get("hire_context"):
             uncertain = True
             continue
         if not eligible(quote, fact["file_name"], fact["location"]):

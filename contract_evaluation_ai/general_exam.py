@@ -1,5 +1,6 @@
 """Worksheet 18: public insurer rosters. No identity matching or individual health fields."""
 from collections import defaultdict
+from contextlib import closing
 from datetime import date
 from decimal import Decimal
 import re
@@ -22,12 +23,74 @@ DONE = re.compile(r"(?<!미)(?:수검완료|수검인원|수검자|수검|검진
 MARK = re.compile(r"수검완료|검진완료|미수검|미실시|대상아님|비대상|불명|판독불가")
 GENERAL = re.compile(r"일반(?:건강)?검진(?:(?:실시|수검|검진|완료)(?:여부|상태|결과)?)?")
 STATUS = re.compile(r"(?:실시|수검|검진|완료)(?:여부|상태|결과)")
-ROSTER_COLUMN = re.compile(r"일반(?:건강)?검진(?:실시|수검)(?:여부|상태)")
+ROSTER_COLUMN = re.compile(r"일반(?:건강)?검진[([|:]?(?:실시|수검)(?:여부|상태)[)\]]?")
 OTHER_TEST = re.compile(r"구강(?:건강)?검진|암검진|위암|대장암|유방암|자궁경부암|간암|폐암|특수건강")
 
 
 def _normal(value):
     return re.sub(r"\s+|(?<=\d),(?=\d{3}(?!\d))", "", unicodedata.normalize("NFKC", value))
+
+
+def image_column(answer):
+    """Normalize a one-value-per-person response before storing the reading."""
+    rows = answer.get("general_rows")
+    if not isinstance(rows, list) or not rows:
+        return None
+    values = []
+    for row in rows:
+        value = row.get("status") if isinstance(row, dict) else row
+        value = _normal(value) if isinstance(value, str) else ""
+        values.append(value if MARK.fullmatch(value) else "불명")
+    if all(v in {"불명", "판독불가"} for v in values):
+        return None
+    header = str(answer.get("text") or "")
+    # Do not save a second transcription of the same rows or personal fields.
+    header = [line for line in header.splitlines() if not MARK.search(_normal(line))
+              and not ROSTER_COLUMN.search(_normal(line))]
+    if not _year(_normal(" ".join(header))):
+        year = _year(_normal(str(answer.get("text") or "")))
+        if year:
+            header.append(f"검진연도 {year}")
+    return "\n".join(header + ["일반검진 실시여부: " + ",".join(values)])
+
+
+def pdf_column(page):
+    """Read the guide p.26 column by coordinates when the PDF has real text."""
+    def headings(label):
+        with closing(page.search(label)) as search:
+            while hit := search.get_next():
+                start, size = hit
+                left, bottom, _, top = page.get_charbox(start)
+                right = page.get_charbox(start + size - 1)[2]
+                if right > left:
+                    yield (left + right) / 2, bottom, top - bottom
+
+    # Pair headings on the same line, not the occurrence in a page title.
+    oral = list(headings("구강검진"))
+    for x, y, height in headings("일반검진"):
+        for other, bottom, _ in oral:
+            gap = other - x
+            if gap <= 0 or abs(bottom - y) > height:
+                continue
+            def column(center):
+                return _normal(page.get_text_bounded(left=center - gap * .48, right=center + gap * .48,
+                                                     top=min(y, bottom)))
+            values = column(x)
+            if "실시여부" not in values or "대상여부" in values:
+                continue
+            marks = MARK.findall(values)
+            # Avoid accepting only part of the column when a row did not
+            # extract. The neighbouring exam is never counted for scoring.
+            if not marks or len(MARK.findall(column(other))) > len(marks):
+                continue
+            for index, row_y, _ in headings("연번"):
+                if index < x and abs(row_y - y) <= height * 3:
+                    numbers = page.get_text_bounded(left=index-gap*.22, right=index+gap*.22, top=min(row_y, y))
+                    rows = re.findall(r"(?<!\d)\d{1,5}(?!\d)", numbers)
+                    if rows and len(rows) != len(marks):
+                        return None
+            return "일반검진 실시여부: " + ",".join(marks)
+    return None
 
 
 def _year(text):
@@ -65,7 +128,7 @@ def _status_list(text):
     tail = value[header.end():].strip("=:：,|")
     if not tail:
         return []
-    tail = re.sub(r"(?:^|[,|;])(?:[-•]|\d{1,4}[.)번:：])", ",", tail)
+    tail = re.sub(r"(?:^|[,|;])(?:[-•]|\d{1,5}(?:[.)번:：]|\||(?=수검완료|미수검|대상아님)))", ",", tail)
     if re.sub(r"[,|;/·，]+", "", MARK.sub("", tail)):
         return []
     return MARK.findall(tail)
@@ -95,17 +158,22 @@ def _pages(records):
             pages[r["location"]][r["kind"]].append(r)
     for variants in pages.values():
         native = variants.get("text") or variants.get("cells") or []
+        column = [r for r in native if "-general-column-" in str(r.get("unit_key", ""))]
+        if column:
+            yield [dict(r, header_only=True) for r in native if r not in column] + column
+            continue
         raw = _normal("\n".join(r["text"] for r in native))
         visual_column = any(ROSTER_COLUMN.search(compact(r["text"])) and MARK.search(_normal(r["text"]))
                             for r in variants.get("image", []))
-        flattened = (OTHER_TEST.search(raw) or visual_column) and not any(
+        after_label = ROSTER_COLUMN.split(raw, maxsplit=1)[-1]
+        flattened = (OTHER_TEST.search(after_label) or visual_column) and not any(
             re.search(r"\||\t", r["text"]) for r in native)
         # A delimiter in the PDF heading does not imply that individual
         # flattened rows still align. Prefer a dedicated general-only reading.
         if (native and any(_status_list(r["text"]) for r in variants.get("image", []))
                 and not _aligned_column(native) and not (TOTAL.search(raw) and DONE.search(raw))):
             yield [dict(r, header_only=True) for r in native] + variants["image"]
-        elif native and not flattened and (DONE.search(raw) or MARK.search(raw)):
+        elif native and (not flattened or any(_status_list(r["text"]) for r in native)) and (DONE.search(raw) or MARK.search(raw)):
             yield native
         elif native and (flattened or variants.get("image")):
             # The picture may transcribe only status cells. Keep the original
@@ -145,6 +213,14 @@ def _column(cells, previous):
 
 
 def _marks(line, col, cells, *, single_status=False):
+    # Some readers repeat the field label on *each* row, including next to
+    # the oral exam. Only use the value immediately following our label.
+    raw = _normal(line)
+    label = ROSTER_COLUMN.search(raw)
+    if label:
+        field = OTHER_TEST.split(raw[label.end():], maxsplit=1)[0].strip(":：=|*;,")
+        if MARK.fullmatch(field):
+            return [field]
     if "암검진" in line and "일반검진" not in line:
         return []
     if col is not None and not re.search("일반(?:건강)?검진", line):
@@ -208,7 +284,8 @@ def _read_file(records, years, data, additions):
         year = stamp.year
     if year not in years and (year or not any(str(y) in body for y in years)):
         return "검진연도 미확인 또는 평가기간 밖"
-    single_status = bool(roster and not OTHER_TEST.search(text))
+    # "(일반/암 검진)" in the report title is not an adjacent cancer column.
+    single_status = bool(roster and not OTHER_TEST.search(ROSTER_COLUMN.split(text, maxsplit=1)[-1]))
     col = None
     for page in pages:
         for row in page:
@@ -329,7 +406,7 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
         if skipped and not data:
             return review("일반검진 · " + " · ".join(sorted(skipped)))
         if any(MARK.search(_normal(row["text"])) for rows in docs.values() for row in rows):
-            return review("검진 상태 문구는 있으나 일반검진 실시여부 열의 대상 인원 집계 불가")
+            return review("검진 상태는 보이지만 일반검진 열과 다른 열을 구분할 수 없습니다.")
         return review("일반검진 실시여부 열에서 수검완료·미수검·대상아님을 확인할 수 없습니다." if docs else
                       "일반검진 공단 명단에 해당하는 판독 자료를 찾지 못했습니다.")
     if not totals[max(totals)]:
