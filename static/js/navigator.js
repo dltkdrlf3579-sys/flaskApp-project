@@ -14,7 +14,7 @@
   let points = [];
   let focused = '';
   const series = [
-    ['partners', '관리 대상 협력사', '#2743aa'], ['완료', '완료', '#198852'],
+    ['완료', '완료', '#198852'], ['partners', '관리 협력사', '#2743aa'],
     ['진행중', '진행중', '#548dff'], ['미완료', '미완료', '#e34b52'], ['기한초과', '기한초과', '#c98600']
   ];
   let downloading = false;
@@ -38,21 +38,30 @@
     });
     return wrapper;
   }
-  function track(counts, showNumbers = true) {
+  function track(counts) {
     const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    const summary = el('div', undefined, 'nv-work-summary');
+    const numbers = el('div', undefined, 'nv-work-counts');
     const bar = el('div', undefined, 'nv-track');
-    bar.setAttribute('role', 'img');
-    bar.setAttribute('aria-label', data.statuses.map(s => `${s.label} ${count(counts[s.key])}`).join(', '));
+    bar.setAttribute('aria-hidden', 'true');
     data.statuses.forEach(status => {
-      const n = counts[status.key];
-      if (!n) return;
-      const segment = el('span', showNumbers && n / total >= 0.08 ? fmt(n) : '', 'nv-segment');
-      segment.style.width = `${100 * n / total}%`;
+      const amount = counts[status.key];
+      const item = el('span');
+      const dot = el('i', undefined, 'nv-dot');
+      dot.style.background = status.color;
+      item.append(dot, status.label + ' ', el('strong', fmt(amount)));
+      if (status.key === '기한초과' && amount) item.classList.add('nv-overdue');
+      item.title = `${status.label} ${count(amount)} (${rate(amount, total)})`;
+      numbers.append(item);
+      if (!amount) return;
+      const segment = el('span', undefined, 'nv-segment');
+      segment.style.width = `${100 * amount / total}%`;
       segment.style.background = status.color;
-      segment.title = `${status.label} ${count(n)} (${rate(n, total)})`;
+      segment.title = item.title;
       bar.append(segment);
     });
-    return bar;
+    summary.append(bar, numbers);
+    return summary;
   }
   function bars(rows) {
     const wrapper = el('div', undefined, 'nv-bars');
@@ -88,7 +97,7 @@
       link.setAttribute('aria-label', link.title);
       label.append(link);
       name.title = row.scope ? `${row.name} · ${row.scope === 'company' ? '업체 공통' : '사업장 단위'}` : row.name;
-      line.append(label, track(row.counts), el('span', fmt(row.total), 'nv-bar-total'));
+      line.append(label, track(row.counts));
       wrapper.append(line);
     });
     if (!rows.length) empty(wrapper);
@@ -197,7 +206,6 @@
       body.append(el('h2', card.label), value, el('small', card.note)); article.append(dot, body);
       return article;
     }));
-    $('nv-legend').replaceChildren(...legend().childNodes);
     const rowLimit = window.innerHeight < 800 ? 3 : 4;
     const workRows = data.work_bars || data.work;
     $('nv-work').replaceChildren(bars(workRows));
@@ -314,36 +322,33 @@
     }
     const lines = series.filter(([key]) => !focused || key === focused);
     const value = (point, key) => key === 'partners' ? point.partners : point.counts[key] || 0;
-    const maximum = Math.max(1, ...points.flatMap(point => lines.map(([key]) => value(point, key))));
-    const steps = Math.min(4, maximum);
-    const ceiling = Math.ceil(maximum / steps) * steps;
-    const digitsWidth = fmt(ceiling).length * 8;
-    const left = 18 + Math.max(24, digitsWidth);
+    const endpoints = [points[0], points[points.length - 1]];
+    const margin = Math.max(36, ...endpoints.flatMap(point =>
+      lines.map(([key]) => fmt(value(point, key)).length * 8 + 8)));
     const unit = $('nv-unit').value;
     const {labels, groups} = trendAxis(unit);
-    const minStep = {day: 24, week: 24, month: 28, quarter: 24, year: 36}[unit];
+    const minStep = {day: 20, week: 20, month: 27, quarter: 24, year: 36}[unit];
     const groupIndex = group => (group.start + group.end) / 2;
     const gap = groups.slice(1).reduce((smallest, group, index) =>
       Math.min(smallest, groupIndex(group) - groupIndex(groups[index])), Infinity);
-    const step = Math.max((chart.clientWidth - left - 20) / 30, minStep, focused ? digitsWidth + 8 : 0, 38 / gap);
-    const position = index => left + (index + 0.5) * step;
+    const step = Math.max((chart.clientWidth - margin * 2) / 30, minStep, 38 / gap);
+    const position = index => margin + (index + 0.5) * step;
     const compact = gap * step < (unit === 'day' || unit === 'week' ? 78 : 48);
-    const lastGroup = groups[groups.length - 1];
-    const groupEdge = lastGroup && !compact ? position(groupIndex(lastGroup)) + 38 : 0;
-    const width = Math.max(chart.clientWidth, left + points.length * step + 20, groupEdge);
+    const width = Math.max(chart.clientWidth, margin * 2 + points.length * step);
     plot.style.width = width + 'px';
     chart.replaceChildren(plot);
     chart.scrollLeft = width - chart.clientWidth;
     const height = chart.clientHeight;
     plot.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    const baseline = height - (groups.length ? 44 : 26);
-    const vertical = number => baseline - number / ceiling * (baseline - (focused ? 25 : 13));
-    for (let index = 0; index <= steps; index++) {
-      const number = index * ceiling / steps;
-      const ordinate = vertical(number);
-      shape('line', {x1: left, x2: width - 20, y1: ordinate, y2: ordinate, stroke: '#e3ebf6'});
-      shape('text', {x: left - 8, y: ordinate + 4, 'text-anchor': 'end'}, fmt(number));
-    }
+    const baseline = height - (groups.length ? 40 : 24);
+    const rowHeight = baseline / lines.length;
+    const names = $('nv-trend-names');
+    names.style.height = baseline + 'px';
+    names.replaceChildren(...lines.map(([, name, color]) => {
+      const label = el('div', name);
+      label.style.setProperty('--series', color);
+      return label;
+    }));
     for (const group of groups) {
       const boundary = position(group.start) - step / 2;
       if (group.start) {
@@ -353,17 +358,28 @@
       shape('text', {x: position(groupIndex(group)), y: height - 6, 'text-anchor': 'middle', 'font-weight': 600},
         compact ? group.short : group.title);
     }
-    for (const [key, , color] of lines) {
-      const coords = points.map((point, index) => [position(index), vertical(value(point, key))]);
+    lines.forEach(([key, , color], row) => {
+      const values = points.map(point => value(point, key));
+      const low = Math.min(...values);
+      const high = Math.max(...values);
+      const middle = (row + 0.5) * rowHeight;
+      const range = Math.max(0, rowHeight - 20);
+      const coords = values.map((amount, index) => {
+        const offset = high === low ? 0 : (0.5 - (amount - low) / (high - low)) * range;
+        return [position(index), middle + offset];
+      });
+      const bottom = (row + 1) * rowHeight;
+      shape('line', {x1: 0, x2: width, y1: bottom, y2: bottom, stroke: '#e3ebf6'});
       shape('polyline', {points: coords.join(' '), stroke: color, fill: 'none', 'stroke-width': 2.3});
       coords.forEach(([cx, cy], index) => {
-        shape('circle', {cx, cy, r: 3.5, fill: color, stroke: 'white'});
-        if (focused) {
-          shape('text', {x: cx, y: cy - 9, 'text-anchor': 'middle', class: 'nv-point-value'},
-            fmt(value(points[index], key)));
+        const endpoint = index === 0 || index === coords.length - 1;
+        shape('circle', {cx, cy, r: endpoint ? 4 : 2.6, fill: color, stroke: 'white'});
+        if (endpoint) {
+          shape('text', {x: cx + (index ? 8 : -8), y: cy + 4, 'text-anchor': index ? 'start' : 'end',
+            class: 'nv-point-value'}, fmt(values[index]));
         }
       });
-    }
+    });
     const tooltip = el('div', '', 'nv-tooltip');
     tooltip.hidden = true;
     points.forEach((point, index) => {
@@ -377,7 +393,9 @@
       hot.onfocus = hot.onmouseenter = () => {
         tooltip.textContent = label;
         tooltip.hidden = false;
-        tooltip.style.left = Math.max(0, Math.min(center + 10, width - tooltip.offsetWidth)) + 'px';
+        const right = chart.scrollLeft + chart.clientWidth;
+        tooltip.style.left = Math.max(chart.scrollLeft, center + 10 + tooltip.offsetWidth > right
+          ? center - tooltip.offsetWidth - 10 : center + 10) + 'px';
       };
       hot.onblur = hot.onmouseleave = () => { tooltip.hidden = true; };
     });
@@ -389,8 +407,9 @@
     const url = withWork(root.dataset.trend, selectedWork);
     url.searchParams.set('unit', unit);
     const basis = {day: '일별', week: '금요일 기준', month: '월말 기준', quarter: '분기 말 기준', year: '연말 기준'};
-    $('nv-unit-note').textContent = data.history_failed ? '저장 실패 · 이전 자료 표시' : basis[unit] + ' · 최근 30개 기간';
+    $('nv-unit-note').textContent = data.history_failed ? '저장 실패 · 이전 자료 표시' : basis[unit] + ' · 최근 30개 기간 · 지표별 독립 눈금';
     points = [];
+    $('nv-trend-names').replaceChildren();
     empty($('nv-chart'), '추이를 불러오는 중입니다.');
     try {
       const response = await fetch(url, {cache: 'no-store'});
