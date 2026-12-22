@@ -1,6 +1,7 @@
 import json
 from collections import Counter
 from datetime import timedelta
+from functools import lru_cache
 
 from db_connection import get_db_connection
 
@@ -61,21 +62,37 @@ def summarize(rows, work_id, use_roster):
     return {'partners': len(partners), 'counts': dict(counts)}
 
 
-def read_trend(settings, unit, today, work_id, visible):
+def load_trends(settings, today, scope_rows):
     source = settings['source']
     use_roster = any(work['id'].casefold() == 'contract_evaluation' for work in settings['works'])
     with get_db_connection() as conn:
         days = conn.execute(
             'SELECT snapshot_day FROM navigator_daily_snapshot WHERE source = %s', (source,)
         ).fetchall()
-        dates = period_dates([row['snapshot_day'] for row in days], unit, today)
-        if not dates:
-            return []
-        placeholders = ', '.join(['%s'] * len(dates))
-        records = conn.execute(f"""
-            SELECT snapshot_day, metrics FROM navigator_daily_snapshot
-            WHERE source = %s AND snapshot_day IN ({placeholders}) ORDER BY snapshot_day
-        """, (source, *dates))
-        return [{'date': row['snapshot_day'].isoformat(),
-                 **summarize(visible(row['metrics']), work_id, use_roster)}
-                for row in records.fetchall()]
+        available = [row['snapshot_day'] for row in days]
+        periods = {unit: period_dates(available, unit, today)
+                   for unit in ('day', 'week', 'month', 'quarter', 'year')}
+        dates = sorted(set().union(*periods.values()))
+        metrics = {}
+        if dates:
+            placeholders = ', '.join(['%s'] * len(dates))
+            records = conn.execute(f"""
+                SELECT snapshot_day, metrics FROM navigator_daily_snapshot
+                WHERE source = %s AND snapshot_day IN ({placeholders})
+            """, (source, *dates))
+            metrics = {row['snapshot_day']: row['metrics'] for row in records.fetchall()}
+
+    @lru_cache(maxsize=4096)
+    def point(day, work_id, level, user_id, dept_id):
+        rows = scope_rows(metrics[day], level, user_id, dept_id)
+        return {'date': day.isoformat(), **summarize(rows, work_id, use_roster)}
+
+    def read(unit, work_id, level, user_id, dept_id):
+        if level >= 3:
+            level, user_id, dept_id = 3, None, None
+        return [point(day, work_id, level, user_id, dept_id)
+                for day in periods[unit] if day in metrics]
+
+    for day in metrics:
+        point(day, None, 3, None, None)
+    return read

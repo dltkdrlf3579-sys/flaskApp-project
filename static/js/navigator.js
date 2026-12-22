@@ -50,7 +50,6 @@
       const dot = el('i', undefined, 'nv-dot');
       dot.style.background = status.color;
       item.append(dot, status.label + ' ', el('strong', fmt(amount)));
-      if (status.key === '기한초과' && amount) item.classList.add('nv-overdue');
       item.title = `${status.label} ${count(amount)} (${rate(amount, total)})`;
       numbers.append(item);
       if (!amount) return;

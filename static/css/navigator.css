@@ -15,7 +15,6 @@ body:has(.navigator){background:#f4f8fc;color:#183054}
 .nv-work-counts{display:flex;flex-wrap:wrap;justify-content:space-between;gap:3px 8px;margin-top:4px;color:#294769;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums}
 .nv-work-counts span{white-space:nowrap}
 .nv-work-counts .nv-dot{width:8px;height:8px;margin-right:4px}
-.nv-work-counts .nv-overdue{background:#fff5d9;border-radius:4px;padding:0 4px}
 #nv-work{container-type:inline-size}
 @container(max-width:510px){#nv-work .nv-bar-row{grid-template-columns:1fr;gap:4px}}
 .nv-unmarked .nv-track{opacity:.35;filter:grayscale(.65)}

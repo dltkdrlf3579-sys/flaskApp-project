@@ -131,7 +131,7 @@ class NavigatorTests(unittest.TestCase):
              patch.object(navigator, 'query_rows', return_value=(rows, list(rows[0]))) as query:
             self.assertEqual(client.get(url).status_code, 202)
             query.assert_not_called()
-            with patch.object(navigator, 'save_daily') as save:
+            with patch.object(navigator, 'save_daily') as save, patch.object(navigator, 'load_trends'):
                 cache.snapshot = navigator.load_dashboard_snapshot()
                 save.assert_called_once()
             cache.snapshot[2]['queried_at'] = 'snapshot time'
@@ -145,6 +145,30 @@ class NavigatorTests(unittest.TestCase):
                 self.assertEqual(response.json['queried_at'], 'snapshot time')
                 self.assertEqual(response.headers['Cache-Control'], 'no-store')
             query.assert_called_once()
+
+    def test_trend_cache_shares_dates_but_isolates_permissions_work_and_refresh(self):
+        today = date(2026, 12, 18)
+        rows = [{'work': work, 'owner_login_id': user, 'owner_dept_id': dept,
+                 'numbers': [user], 'counts': {'done': count}}
+                for work, user, dept, count in [('alpha', 'alice', 'A', 2), ('beta', 'bob', 'B', 5)]]
+        with patch('navigator_history.get_db_connection') as connect, \
+             patch('navigator_history.summarize', wraps=summarize) as aggregate:
+            execute = connect.return_value.__enter__.return_value.execute
+            execute.return_value.fetchall.return_value = [{'snapshot_day': today, 'metrics': rows}]
+            read = navigator.load_trends(self.settings, today, navigator.scope_rows)
+            self.assertEqual(aggregate.call_count, 1)
+            for unit in ('day', 'week', 'month', 'quarter', 'year'):
+                self.assertEqual(read(unit, None, 3, 'alice', 'A')[0]['counts'], {'done': 7})
+            self.assertEqual(aggregate.call_count, 1)
+            self.assertEqual(read('day', None, 1, 'alice', 'A')[0]['counts'], {'done': 2})
+            self.assertEqual(read('day', None, 1, 'bob', 'B')[0]['counts'], {'done': 5})
+            self.assertEqual(read('day', None, 2, 'other', 'A')[0]['counts'], {'done': 2})
+            self.assertEqual(read('day', None, 2, 'other', 'B')[0]['counts'], {'done': 5})
+            self.assertEqual(read('day', 'alpha', 3, None, None)[0]['counts'], {'done': 2})
+            self.assertEqual(execute.call_count, 2)
+            execute.return_value.fetchall.return_value = []
+            refreshed = navigator.load_trends(self.settings, today, navigator.scope_rows)
+            self.assertEqual(refreshed('day', None, 3, None, None), [])
 
     def test_registration_starts_single_worker_without_a_request(self):
         app = Flask(__name__)

@@ -13,7 +13,7 @@ import threading
 from time import monotonic
 
 from flask import Blueprint, current_app, jsonify, render_template, request, send_file, session
-from navigator_history import read_trend, save_daily
+from navigator_history import load_trends, save_daily
 from werkzeug.serving import is_running_from_reloader
 from permission_helpers import enforce_permission, get_user_permission_level
 
@@ -432,7 +432,13 @@ def load_dashboard_snapshot():
     except Exception:
         full['history_failed'] = True
         logger.exception('Navigator daily snapshot write failed')
-    return settings, results, full
+    try:
+        trends = load_trends(settings, datetime.now(LOCAL_TIMEZONE).date(), scope_rows)
+    except Exception:
+        trends = None
+        full['history_failed'] = True
+        logger.exception('Navigator trend refresh failed')
+    return settings, results, full, trends
 
 
 class NavigatorSnapshots:
@@ -505,7 +511,7 @@ def dashboard_data():
             if failed:
                 return jsonify({'error': '현황을 불러오지 못했습니다. 조회 설정과 데이터 연결을 확인해 주세요.'}), 503
             return jsonify({'preparing': True}), 202, {'Cache-Control': 'no-store', 'Retry-After': '2'}
-        settings, results, full = snapshot
+        settings, results, full, _ = snapshot
         level = get_user_permission_level(MENU_CODE, 'read')
         code = request.args.get('work')
         selected = next((work for work in full['work'] if work['id'] == code), None)
@@ -539,8 +545,10 @@ def trend_data():
         return jsonify({'error': '현황을 준비하고 있습니다.'}), 503
     level = get_user_permission_level(MENU_CODE, 'read')
     try:
-        points = read_trend(snapshot[0], unit, datetime.now(LOCAL_TIMEZONE).date(), request.args.get('work'),
-                            lambda rows: scope_rows(rows, level, session.get('user_id'), session.get('deptid')))
+        trends = snapshot[3]
+        if trends is None:
+            return jsonify({'error': '추이 자료를 조회할 수 없습니다.'}), 503
+        points = trends(unit, request.args.get('work'), level, session.get('user_id'), session.get('deptid'))
         return jsonify(points), 200, {'Cache-Control': 'no-store'}
     except Exception:
         logger.exception('Navigator history query failed')
