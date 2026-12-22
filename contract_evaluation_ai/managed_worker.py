@@ -24,7 +24,8 @@ def _enabled():
 def _launch():
     flags = 0
     if os.name == "nt":
-        flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        # A below-normal worker also lowers the priority of its PDF renderers.
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.NORMAL_PRIORITY_CLASS
     return subprocess.Popen(
         [sys.executable, "-u", "-m", "contract_evaluation_ai", "--managed"],
         stdin=subprocess.PIPE, cwd=PROJECT_ROOT, creationflags=flags, close_fds=True,

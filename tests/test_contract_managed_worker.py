@@ -52,7 +52,7 @@ def test_supervisor_restarts_crashed_process_after_backoff(monkeypatch):
     assert start.call_count == 2 and sleeps == [2, 4]
 
 
-def test_launch_uses_portal_python_and_no_console(monkeypatch):
+def test_launch_uses_portal_python_and_normal_priority_without_console(monkeypatch):
     launch = Mock()
     monkeypatch.setattr(managed.subprocess, "Popen", launch)
     managed._launch()
@@ -60,8 +60,9 @@ def test_launch_uses_portal_python_and_no_console(monkeypatch):
     assert args[0] == [sys.executable, "-u", "-m", "contract_evaluation_ai", "--managed"]
     assert options["cwd"] == managed.PROJECT_ROOT and options["stdin"] == subprocess.PIPE
     if os.name == "nt":
-        assert options["creationflags"] & subprocess.CREATE_NO_WINDOW
-        assert options["creationflags"] & subprocess.BELOW_NORMAL_PRIORITY_CLASS
+        assert options["creationflags"] == (subprocess.CREATE_NO_WINDOW | subprocess.NORMAL_PRIORITY_CLASS)
+    else:
+        assert options["creationflags"] == 0
 
 
 @pytest.mark.parametrize("unavailable", [False, True])
