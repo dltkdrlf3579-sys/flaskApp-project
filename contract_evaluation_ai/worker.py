@@ -15,6 +15,7 @@ from .pending_uploads import (cleanup_deleted_evaluations, cleanup_pending_uploa
 from .run_notifications import notification_loop
 from .run_store import RunOwnershipLost, create_run, finish_run, run_claim
 from .settings import load_contract_ai_config, positive_int, storage_settings
+from .worker_log import configure_worker_log
 
 
 _worker_lock = threading.Lock()
@@ -47,6 +48,7 @@ def start_contract_evaluation_worker() -> bool:
                 )
                 _worker_thread.start()
             return True
+        configure_worker_log(config)
         if _cleanup_thread is None or not _cleanup_thread.is_alive():
             _cleanup_thread = threading.Thread(
                 target=_cleanup_loop, name="contract-evaluation-cleanup", daemon=True,
@@ -113,6 +115,7 @@ def _worker_loop(worker_mode="embedded", stop=None):
 
 def _dispatch_jobs(worker_mode, pool, stop=None):
     next_recovery = 0.0
+    last_limits = None
     active = set()
     stop = stop or threading.Event()
     while not stop.is_set():
@@ -131,6 +134,12 @@ def _dispatch_jobs(worker_mode, pool, stop=None):
                     active.remove(task)
                     task.result()
             limit = min(4, positive_int(config, "CONTRACT_EVALUATION_AI", "job_parallelism", 2))
+            limits = (limit, positive_int(config, "CONTRACT_TEXT_EXTRACTOR", "pdf_parallelism", 6),
+                      positive_int(config, "CONTRACT_TEXT_EXTRACTOR", "pdf_page_timeout_seconds", 60))
+            if limits != last_limits:
+                logging.info("계약평가 워커 설정 job_parallelism=%d pdf_parallelism=%d pdf_page_timeout_seconds=%d",
+                             *limits)
+                last_limits = limits
             if len(active) >= limit:
                 wait(active, timeout=5, return_when=FIRST_COMPLETED)
                 continue
@@ -170,6 +179,7 @@ def run_external_worker():
             except Exception:
                 logging.exception("계약평가 서비스 워커 생존 신호 저장 실패")
 
+    configure_worker_log(config)
     publish_heartbeat()
     threading.Thread(target=_cleanup_loop, args=("external", stop),
                      name="contract-evaluation-cleanup", daemon=True).start()
@@ -235,6 +245,7 @@ def _process_claim(job):
     job_id = job["id"]
     evaluation_id = job["evaluation_id"]
     claim_id = job["worker_id"]
+    logging.info("계약평가 시작 job=%s attempt=%s", job_id, job.get("attempt"))
     stop = threading.Event()
     heartbeat = threading.Thread(
         target=_renew_claim, args=(job_id, claim_id, stop), daemon=True,

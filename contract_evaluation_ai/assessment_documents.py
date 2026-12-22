@@ -37,7 +37,7 @@ class SavedAttachmentUnreadable(Exception):
     pass
 
 
-def _validate_file_contents(source: Path, extension: str) -> str:
+def _validate_file_contents(source: Path, extension: str, *, defer_pdf=False) -> str:
     if extension not in ALLOWED_EXTENSIONS:
         raise SavedAttachmentUnreadable(f"지원하지 않는 첨부 확장자: {extension}")
     with source.open("rb") as stream:
@@ -75,6 +75,8 @@ def _validate_file_contents(source: Path, extension: str) -> str:
     if b"%PDF-" in head:
         extension = "pdf"
     if extension == "pdf":
+        if defer_pdf:
+            return "pdf"
         from .pdf_render import PDFIUM_LOCK, PdfOpenError, open_pdf
         try:
             with open_pdf(source) as document, PDFIUM_LOCK:
@@ -88,13 +90,13 @@ def _validate_file_contents(source: Path, extension: str) -> str:
     raise SavedAttachmentUnreadable(f"워커가 읽은 저장본에서 지원 문서 형식을 식별할 수 없습니다 (첨부 확장자 .{extension}).")
 
 
-def inspect_saved_attachment(info):
+def inspect_saved_attachment(info, **validation):
     path = PROJECT_ROOT / info["file_path"]
     name = info["file_name"]
     stage = "저장본 형식 확인"
     try:
         file_progress("format")
-        detected = _validate_file_contents(path, Path(name).suffix[1:].lower())
+        detected = _validate_file_contents(path, Path(name).suffix[1:].lower(), **validation)
         file_progress("checksum")
         stage = "저장본 체크섬 확인"
         with path.open("rb") as stream:
@@ -122,7 +124,11 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
     if not path.is_file():
         raise FileNotFoundError("첨부 원본이 없습니다. 파일 복구 또는 교체가 필요합니다.")
     try:
-        digest, size, detected = inspect_saved_attachment(attachment)
+        if getattr(extractor, "item_first", False):
+            # Do not enter the worker's PDFium lock even for the format probe.
+            digest, size, detected = inspect_saved_attachment(attachment, defer_pdf=True)
+        else:
+            digest, size, detected = inspect_saved_attachment(attachment)
     except SavedAttachmentUnreadable as exc:
         from .pdf_render import PdfOpenError
         if not isinstance(exc.__cause__, PdfOpenError) or not exc.__cause__.allow_native:

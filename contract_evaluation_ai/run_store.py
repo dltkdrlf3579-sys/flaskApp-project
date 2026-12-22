@@ -57,6 +57,12 @@ def file_progress(step=None):
         progress.touch(step)
 
 
+def file_identity():
+    claim = _active_claim.get()
+    progress = _current_file.get()
+    return f"job={claim[0] if claim else '-'} attachment={progress.fid if progress else '-'}"
+
+
 def file_cancel_event():
     progress = _current_file.get()
     return progress.expired if progress else None

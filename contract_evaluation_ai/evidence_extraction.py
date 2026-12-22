@@ -320,7 +320,13 @@ class EvidenceReader:
         if ext.lstrip(".") not in ALLOWED_EXTENSIONS:
             raise ValueError(f"계약평가에서 지원하지 않는 파일 형식입니다: {ext}")
         if ext == ".pdf":
-            yield from self._pdf(path)
+            from .pdf_render import PdfOpenError
+            try:
+                yield from self._pdf(path)
+            except PdfOpenError as exc:
+                if not exc.allow_native:
+                    raise
+                yield from self._source_units(path, name, "pdf-native")
         elif ext in {".docx", ".pptx", ".xlsx"}:
             with zipfile.ZipFile(path) as archive:
                 expanded = sum(entry.file_size for entry in archive.infolist())
@@ -491,19 +497,13 @@ class EvidenceReader:
                     preview=request.preview)
 
     def _pdf(self, path, *, slides=False, slide_numbers=None, sheet_sections=None, slide_text=None):
-        import pypdfium2 as pdfium
-        from .pdf_render import PDFIUM_LOCK, open_pdf, render_page_image
-
-        with open_pdf(path) as document:
-            with PDFIUM_LOCK:
-                document.init_forms()
-                total = len(document)
-                sheet_starts = {}
-                if sheet_sections is not None:
-                    for mark in document.get_toc():
-                        dest = mark.get_dest()
-                        if dest and (not sheet_sections or mark.get_title() in sheet_sections):
-                            sheet_starts[dest.get_index()] = mark.get_title()
+        from .pdf_process import PdfProcessFailed, isolated_pages, local_pages
+        options = dict(slides=slides, order=len(slide_numbers) if slide_numbers is not None else None,
+                       sheets=list(sheet_sections) if sheet_sections is not None else None,
+                       item_first=self.item_first, target=self.target, persistent=self.persistent)
+        pages = (isolated_pages(path, options, self.config, self.temp_dir)
+                 if self.item_first else local_pages(path, options))
+        with pages as (total, sheet_starts, render):
             sheet = None
             if total == 0:
                 raise ValueError("PDF에 판독할 페이지가 없습니다.")
@@ -521,38 +521,7 @@ class EvidenceReader:
                     location = f"{sheet or '통합문서'} · 인쇄 {number}쪽"
                     key = f"xl-print-{number}"
                 try:
-                    with PDFIUM_LOCK, closing(document[index]) as page:
-                        general_column = None
-                        try:
-                            with closing(page.get_textpage()) as textpage:
-                                native = textpage.get_text_bounded().strip()
-                                if (self.item_first and "일반검진" in native and "구강검진" in native
-                                        and (self.target == "EHS-18" or "대상자명단" in "".join(native.split()))):
-                                    from .general_exam import pdf_column
-                                    try:
-                                        general_column = pdf_column(textpage)
-                                    except (pdfium.PdfiumError, ValueError, IndexError):
-                                        # Unusable coordinates fall through to the image reader.
-                                        general_column = None
-                        except pdfium.PdfiumError:
-                            native = ""
-                        visual = (self.item_first and slide_numbers is not None) or _needs_image(
-                            page, native, certificate_page=(total == 1 and not slides and sheet_sections is None))
-                        if general_column:
-                            visual = False
-                        elif self.item_first and not visual:
-                            body = "".join(native.split())
-                            if (self.target == "EHS-18" or ("일반검진" in body and re.search("암검진|구강검진", body))):
-                                # Delimiters in a heading do not prove the rows still align.
-                                from .general_exam import MARK, _aligned_column
-                                visual = bool(MARK.search(body) and not _aligned_column([{"text": native}]))
-                            elif self.target == "EHS-23" and "재해율" in body:
-                                from .criteria import _kosha_rows
-                                visual = not any(field == "own" for _, field, _ in _kosha_rows(native))
-                            elif self.target == "EHS-04":
-                                visual = True  # Stamps and checked cells may be vector shapes.
-                        # A native source can be shown by the text evidence viewer.
-                        image = render_page_image(page) if visual or (self.persistent and not self.item_first) else None
+                    native, general_column, visual, image = render(index)
                     if slides and slide_text:
                         # Some converters flatten SmartArt into paths or a bitmap.
                         original = slide_text(index)
@@ -593,7 +562,7 @@ class EvidenceReader:
                             yield unit
                     if image and not self.persistent:
                         raster.unlink(missing_ok=True)
-                except RunOwnershipLost:
+                except (RunOwnershipLost, PdfProcessFailed):
                     raise
                 except Exception as exc:
                     yield _unit(f"{key}-failure", location, "render", status="failed",

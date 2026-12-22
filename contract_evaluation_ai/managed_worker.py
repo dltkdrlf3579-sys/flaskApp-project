@@ -95,6 +95,8 @@ def run_managed_worker():
     with path.open("a+b") as lock:
         if not _acquire(lock, stop) or stop.is_set() or not _enabled():
             return
+        from .worker_log import configure_worker_log
+        configure_worker_log(load_contract_ai_config())
         logging.info("계약평가 워커 준비 pid=%s", os.getpid())
         threading.Thread(target=_cleanup_loop, name="contract-evaluation-cleanup", daemon=True).start()
         threading.Thread(target=notification_loop, name="contract-evaluation-notifications", daemon=True).start()
