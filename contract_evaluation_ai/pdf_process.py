@@ -1,7 +1,9 @@
 """Isolate PDFium per open file. One outstanding page, no AI client in the child."""
 from contextlib import closing, contextmanager
+from collections import Counter
 import json
 import logging
+import math
 from pathlib import Path
 import queue
 import re
@@ -23,6 +25,97 @@ _guard = threading.Lock()
 
 class PdfProcessFailed(RuntimeError):
     pass
+
+
+def _text_rotation(text):
+    """Clockwise glyph rotation in PDF coordinates, independent of /Rotate."""
+    import pypdfium2.raw as raw
+    counts = Counter()
+    length = text.count_chars()
+    for index in range(0, length, max(1, (length + 95) // 96)):
+        code = raw.FPDFText_GetUnicode(text.raw, index)
+        if not (0 < code <= 0x10ffff and chr(code).isalnum()):
+            continue
+        angle = math.degrees(raw.FPDFText_GetCharAngle(text.raw, index))
+        if math.isfinite(angle) and angle >= 0 and abs(angle - round(angle/90)*90) < 5:
+            counts[round(angle/90) % 4 * 90] += 1
+    if counts:
+        degree, count = counts.most_common(1)[0]
+        if count >= 4 and count >= sum(counts.values()) * .7:
+            return degree
+    return None
+
+
+def _turn(box, angle):
+    left, bottom, right, top = box
+    if angle == 90:
+        return -top, left, -bottom, right
+    if angle == 180:
+        return -right, -top, -left, -bottom
+    if angle == 270:
+        return bottom, -right, top, -left
+    return box
+
+
+class _UprightText:
+    """Rotate bounding boxes, keeping the original page and text indices intact."""
+    def __init__(self, text, bbox, angle):
+        self.text = text
+        self.angle = angle
+        self.bottom = _turn(bbox, angle)[1]
+
+    def search(self, label):
+        return self.text.search(label)
+
+    def get_charbox(self, index, *, loose=False):
+        return _turn(self.text.get_charbox(index, loose=loose), self.angle)
+
+    def get_text_bounded(self, *, left, right, top):
+        return self.text.get_text_bounded(*_turn((left, self.bottom, right, top), -self.angle % 360))
+
+
+def _positioned_rows(text, upright):
+    """Rejoin detached KOSHA table cells by line height and left-to-right order."""
+    import pypdfium2.raw as raw
+    if text.count_chars() > 16000:
+        return ""
+    glyphs = []
+    for index in range(text.count_chars()):
+        code = raw.FPDFText_GetUnicode(text.raw, index)
+        if not (0 < code <= 0x10ffff) or chr(code).isspace():
+            continue
+        # Include glyph advance widths so decimal points stay with their digits.
+        x, y, end, top = upright.get_charbox(index, loose=True)
+        if end > x and top > y:
+            glyphs.append(((y+top)/2, x, end, top-y, chr(code)))
+    lines = []
+    for center, x, end, height, char in sorted(glyphs, reverse=True):
+        if not lines or lines[-1][0] - center > max(2, lines[-1][1] * .55):
+            lines.append((center, height, []))
+        lines[-1][2].append((x, end, height, char))
+    output = []
+    for _, _, row in lines:
+        value, last = "", None
+        for x, end, height, char in sorted(row):
+            if last is not None and x-last > max(3, height * .65):
+                value += " "
+            value += char
+            last = end
+        output.append(value)
+    return "\n".join(output)
+
+
+def _rate_years(text):
+    from .criteria import _kosha_rows
+    return {year for year, field, _ in _kosha_rows(text) if field == "own"}
+
+
+def _complete_rates(years, options):
+    date = str(getattr(options, "assessment_date", "") or "")
+    if not re.match(r"^\d{4}-", date):
+        return len(years) >= 3
+    year = int(date[:4])
+    return set(range(year-3, year)) <= years
 
 
 @contextmanager
@@ -48,17 +141,31 @@ def local_pages(path, options):
         def render(index):
             with PDFIUM_LOCK, closing(document[index]) as page:
                 general_column = None
+                turn = 0
                 try:
                     with closing(page.get_textpage()) as textpage:
                         native = textpage.get_text_bounded().strip()
+                        angle = _text_rotation(textpage) if opts.item_first and native else None
+                        if angle is not None:
+                            turn = (angle + page.get_rotation()) % 360
+                        upright = _UprightText(textpage, page.get_bbox(), angle or 0)
                         if (opts.item_first and "일반검진" in native and "구강검진" in native
                                 and (opts.target == "EHS-18" or "대상자명단" in "".join(native.split()))):
                             from .general_exam import pdf_column
                             try:
-                                general_column = pdf_column(textpage)
+                                general_column = pdf_column(upright)
                             except (pdfium.PdfiumError, ValueError, IndexError):
                                 # Unusable coordinates fall through to the image reader.
                                 general_column = None
+                        if opts.item_first and opts.target == "EHS-23" and "재해율" in "".join(native.split()):
+                            years = _rate_years(native)
+                            if not _complete_rates(years, opts):
+                                try:
+                                    rebuilt = _positioned_rows(textpage, upright)
+                                    if _rate_years(rebuilt) > years:
+                                        native = rebuilt
+                                except (pdfium.PdfiumError, ValueError, IndexError):
+                                    pass  # Retain the original text and try the visual reader.
                 except pdfium.PdfiumError:
                     native = ""
                 visual = (opts.item_first and slide_numbers is not None) or _needs_image(
@@ -72,12 +179,14 @@ def local_pages(path, options):
                         from .general_exam import MARK, _aligned_column
                         visual = bool(MARK.search(body) and not _aligned_column([{"text": native}]))
                     elif opts.target == "EHS-23" and "재해율" in body:
-                        from .criteria import _kosha_rows
-                        visual = not any(field == "own" for _, field, _ in _kosha_rows(native))
+                        visual = not _complete_rates(_rate_years(native), opts)
                     elif opts.target == "EHS-04":
                         visual = True  # Stamps and checked cells may be vector shapes.
                 # A native source can be shown by the text evidence viewer.
                 image = render_page_image(page) if visual or (opts.persistent and not opts.item_first) else None
+                if image is not None and turn:
+                    with closing(image):
+                        image = image.rotate(turn, expand=True)
             return native, general_column, visual, image
         yield total, sheet_starts, render
 

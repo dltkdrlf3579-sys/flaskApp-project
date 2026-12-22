@@ -20,6 +20,7 @@ from .manual import parse_active_manual_items
 from .item_plan import DocumentBank, dispatch, incomplete_for
 from .guide import guide_ids
 from .timing import RequestTimes
+from .request_trace import trace_scope
 from .key_fields import image_instructions
 from .routing import filename_candidates, index_document, item_records, routing_summary
 from .run_store import (
@@ -88,6 +89,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     selective = settings["execution_mode"] == "internal" and client.mode == "internal"
     completed_items = 0
     timing = RequestTimes(concurrency, file_workers, len(items))
+    timing.job_id = job_id
     if selective:
         extractor.item_first = True
         extractor.request_times = timing
@@ -103,7 +105,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     prepared_docs = {}
 
     def process_file(attachment, attempt):
-        with timing.file(attempt):
+        with timing.file(attempt), trace_scope(phase="file", file_id=attachment["id"], item=""):
             file_progress("start")
             if attempt.retry:
                 timing.add("file_retries")
@@ -208,8 +210,9 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             wanted = {row for i in items for row in ITEM_ROWS.get(i["item_id"], ())}
             if any(i.get("risk_rows") for i in items):
                 wanted.add(5)
-            rows = read_declaration(docs, client, scope_prompt, limit, metadata,
-                                    extractor, wanted)
+            with trace_scope(phase="declaration"):
+                rows = read_declaration(docs, client, scope_prompt, limit, metadata,
+                                        extractor, wanted)
             return rows, ""
         except RunOwnershipLost:
             raise
@@ -301,13 +304,13 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                               score=None, status=scope[0], evidence=scope[2], reason=scope[1],
                               satisfied_requirements=[], missing_requirements=[], confidence=None)
             else:
-                result = evaluate(item, scope)
+                with trace_scope(phase="assessment", item=item["item_id"]):
+                    result = evaluate(item, scope)
                 if scope and scope[0] == "review_required" and result["status"] == "scored":
                     # Without a confirmed exemption, score the submitted proof.
                     # Do not assert a legal obligation or silently infer NA.
                     result["missing_requirements"].append(scope[1])
-                    why = result["reason"].removeprefix(scope[1] + " · ")
-                    result["reason"] = why + " · 대상 여부 미확정, 대상 가정 잠정 점수"
+                    result["reason"] = result["reason"].removeprefix(scope[1] + " · ")
         except RunOwnershipLost:
             raise
         except Exception as exc:

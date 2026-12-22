@@ -98,7 +98,7 @@ config = ConfigParser()
 config["CONTRACT_EVALUATION_AI"] = dict(worker_enabled='true',enabled='true',poll_seconds='1')
 w.load_contract_ai_config = lambda: config
 dest = m.PROJECT_ROOT / sys.argv[2]
-def claim():
+def claim(limit):
     dest.touch()
 w._claim_next_job = claim
 (m.PROJECT_ROOT / (sys.argv[2] + '.ready')).touch()

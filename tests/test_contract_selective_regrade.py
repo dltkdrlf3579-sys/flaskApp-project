@@ -84,13 +84,17 @@ def test_scan_general_statuses_from_image_reader_across_pages(tmp_path, cases):
     assert "대상아님 2명 제외" in out["reason"]
 
 
-def test_pdfium_coordinates_count_nhis_without_ai_or_total(cases, tmp_path):
+@pytest.mark.parametrize("physical,flag", [(0,0), (0,90), (90,0), (180,0), (270,0), (90,270)])
+def test_pdfium_coordinates_count_nhis_without_ai_or_total(cases, tmp_path, physical, flag):
     pymupdf = pytest.importorskip("pymupdf")
     from test_contract_evidence import ReaderAPI
-    path = tmp_path / "일반건강검진 명단.pdf"
+    path = tmp_path / "건강검진대상자.pdf"
     with pymupdf.open() as doc:
-        page = doc.new_page()
-        page.insert_text((40, 70), "2026년도 사업장 건강검진 대상자명단", fontname="korea")
+        page = doc.new_page(width=842 if physical % 180 else 595, height=595 if physical % 180 else 842)
+        def put(x, y, value):
+            point = {0:(x,y), 90:(842-y,x), 180:(595-x,842-y), 270:(y,595-x)}[physical]
+            page.insert_text(point, value, fontname="korea", fontsize=10, rotate=(-physical)%360)
+        put(40, 70, "2026년도 사업장 건강검진 대상자명단")
         for j, row in enumerate([
             ["연번", "근무구분", "일반검진", "구강검진", "위암"],
             ["", "", "실시여부", "실시여부", "실시여부"],
@@ -99,7 +103,8 @@ def test_pdfium_coordinates_count_nhis_without_ai_or_total(cases, tmp_path):
             ["3", "사무직", "수검완료", "미수검", "미수검"],
         ]):
             for i, value in enumerate(row):
-                page.insert_text((40+i*90, 110+j*18), value, fontname="korea", fontsize=10)
+                put(40+i*90, 110+j*18, value)
+        page.set_rotation(flag)
         doc.save(path)
     client = ReaderAPI()
     reader = HybridDocumentTextExtractor(ConfigParser(), client)
@@ -110,6 +115,36 @@ def test_pdfium_coordinates_count_nhis_without_ai_or_total(cases, tmp_path):
     assert column["text"] == "일반검진 실시여부: 수검완료,대상아님,수검완료"
     out = grade(cases, 18, rows + [dict(column, kind="image")], FakeAI())
     assert out["score"] == 1 and "기준 2명" in out["reason"] and "총 2건" in out["reason"], out
+
+
+@pytest.mark.parametrize("quarter_turn,expected", [(0,1), (90,2), (180,4), (270,3)])
+def test_scanned_roster_rotation_stops_after_first_readable_column(cases, tmp_path, quarter_turn, expected):
+    from test_contract_evidence import ReaderAPI
+    class OrientationAPI(ReaderAPI):
+        def analyze(self, path, name, mime, context):
+            self.calls.append(context["location"])
+            with Image.open(path) as picture:
+                if picture.size == (60,100) and picture.getpixel((0,0)) == 0:
+                    return {"text":"2026년 국민건강보험공단\n일반검진 실시여부: 수검완료,대상아님,수검완료"}
+            return {"text":"2026년 국민건강보험공단 일반검진", "status":"partial", "unreadable_reason":"표 회전"}
+    path = tmp_path / "건강검진대상자.png"
+    with Image.new("L", (60,100), 255) as source:
+        source.putpixel((0,0), 0)
+        with source.rotate(-quarter_turn, expand=True) as rotated:
+            rotated.save(path)
+    original = path.read_bytes()
+    api = OrientationAPI()
+    reader = HybridDocumentTextExtractor(ConfigParser(), api)
+    reader.item_first = True
+    def extract():
+        return [dict(row, file_id="1", file_name=path.name)
+                for row in reader.iter_units(path, path.name, artifact_dir=tmp_path/"output")]
+    rows = extract()
+    assert len(api.calls) == expected and len(rows) == 1
+    out = grade(cases, 18, rows, FakeAI())
+    assert out["score"] == 1 and "기준 2명" in out["reason"]
+    assert path.read_bytes() == original
+    assert extract()[0]["text"] == rows[0]["text"] and len(api.calls) == expected
 
 
 def test_two_level_general_column(cases):

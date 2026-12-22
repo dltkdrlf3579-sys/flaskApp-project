@@ -25,12 +25,12 @@ def is_combined(name):
 
 IMAGE_PROFILES = {
     "EHS-04": "-executive-check-v2",
-    "EHS-07": "-supervisor-appointment-v1",
+    "EHS-07": "-supervisor-appointment-v2",
     "EHS-11": "-supervisor-months-v1",
     "EHS-13": "-hire-sessions-v3",
-    "EHS-18": "-general-roster-v5",
+    "EHS-18": "-general-roster-v6",
     "EHS-19": "-special-table-v1",
-    "EHS-23": "-accident-table-v2",
+    "EHS-23": "-accident-table-v3",
 }
 
 
@@ -192,6 +192,9 @@ class DocumentBank:
         if not self.selective:
             return list(self.files)
         chosen = [k for k in self.files if key in self.strong[k] and k not in self.forms]
+        if chosen and key in {"EHS-14", "EHS-20"}:
+            # Historical matches in e.g. an SOP stay eligible via extra().
+            return chosen
         chosen += [k for k in self.files if key in self.previous[k] and not self.strong[k] and k not in self.forms]
         if not chosen:
             chosen = [k for k in self.files if k in self.anonymous and key in self.weak[k]]

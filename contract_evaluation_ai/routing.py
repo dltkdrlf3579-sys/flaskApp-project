@@ -95,7 +95,8 @@ def index_document(client, doc, hints, items, settings, limit):
         return
     manifest = Path(doc["extracted_text_path"])
     instruction = (prompt or "") + BODY_TASK + _wire(hints)
-    identity = ["guide-rev4-v6", instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
+    identity = ["guide-rev4-v7" if "EHS-20" in guide_ids(doc["file_name"]) else "guide-rev4-v6",
+                instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
     cache = manifest.with_suffix("." + sha256(_wire(identity).encode()).hexdigest() + ".routes")
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
@@ -137,8 +138,10 @@ def index_document(client, doc, hints, items, settings, limit):
                 primary = {"EHS-03"}
             if named and (not title or not (title - {"EHS-06", "EHS-07", "EHS-08"})):
                 primary |= named
+            if "EHS-20" in named and "EHS-21" in primary:
+                primary.add("EHS-20")
             secondary[key] = sorted((body | set(hints) | supplementary_ids(text + doc["file_name"])) - primary)
-            if "EHS-21" in primary:
+            if "EHS-21" in primary and "EHS-20" not in primary:
                 secondary[key] = sorted(set(secondary[key]) | {"EHS-20"})
             if primary or not prompt:
                 routes[key] = sorted(primary or hints)

@@ -151,12 +151,34 @@ _PERIOD = re.compile(
     r"(?:~|～|∼|–|—|-|부터)\s*(20\d\d)\s*(?:년|[./-])\s*(?:0?[1-9]|1[0-2])(?!\d)\s*월?")
 
 
+def _kosha_lines(text):
+    """A PDF row may wrap between the period and rates or between rate cells."""
+    pending = ""
+    for raw in re.split(r"[\r\n]+", text):
+        line = raw.replace("*", "").replace("％", "%").strip()
+        if not line:
+            continue
+        if pending and re.fullmatch(r"[\d\s|.%‱‰]+", line):
+            # A trailing/leading delimiter is already a column boundary.
+            sep = "" if pending.endswith("|") or line.startswith("|") else ("|" if "|" in pending else " ")
+            pending += sep + line
+            continue
+        if pending:
+            yield pending
+            pending = ""
+        if _PERIOD.search(line):
+            pending = line
+        else:
+            yield line
+    if pending:
+        yield pending
+
+
 def _kosha_rows(text):
     """KOSHA '사업장 산업재해율 조회 결과': separate the two metric blocks."""
     block = ""
     header = ""
-    for raw in text.splitlines():
-        line = raw.replace("*", "").replace("％", "%").strip()
+    for line in _kosha_lines(text):
         token = compact(line)
         if not token:
             continue
@@ -177,7 +199,8 @@ def _kosha_rows(text):
             continue
         if period[1] != period[2] or "년평균" in token or "기업" not in header:
             continue
-        tail = line[period.end():].strip(" |:\t")
+        tail = re.sub(r"^\s*[:|\t]? *", "", line[period.end():]).rstrip(" |\t")
+        tail = re.sub(r"(?<=\d) +(?=[%‱‰])", "", tail)
         values = [v.strip() for v in re.split(r"[|\t]", tail)] if re.search(r"[|\t]", tail) else tail.split()
         values = [re.sub(r"\s*(?:%|‱|‰)$", "", v) for v in values]
         if not values or not re.fullmatch(r"\d+(?:\.\d+)?", values[0]):

@@ -454,6 +454,49 @@ class EvidenceReader:
     def image_cache(self, request):
         return self.output / f".ocr-{self.cache_tag}-{request.digest}.txt"
 
+    def _read_oriented(self, request, context):
+        client = self.extractor.analysis_client
+        name = f"{request.key}.png"
+        original = client.analyze(request.path, name, "image/png", context)
+        if not self.item_first or client.mode == "mock":
+            return original
+        text, warning = _analysis_text(original), _quality_warning(original)
+        roster = self.target == "EHS-18"
+        if roster:
+            from .general_exam import _status_list, TOTAL, DONE, _normal
+            def readable(value):
+                return bool(_status_list(value) or (TOTAL.search(_normal(value)) and DONE.search(_normal(value))))
+            if readable(text):
+                return original
+        # Try other orientations only on an unreadable scan or a roster with
+        # no usable status column. A transport error must not multiply calls.
+        sideways = re.search(r"회전|가로로 누|옆으로|상하반전|뒤집|기울어|rotat|sideways", warning, re.I)
+        empty = not text and bool(warning)
+        if not (sideways or empty or (roster and (warning or re.search("일반검진|대상자명단", "".join(text.split()))))):
+            return original
+        if isinstance(original, dict) and (original.get("error") or original.get("success") is False):
+            return original
+        for angle in (90, 270, 180):
+            check_cancelled()
+            try:
+                self._check_budget()
+                with tempfile.TemporaryDirectory(dir=self.temp_dir) as folder:
+                    path = Path(folder) / "upright.png"
+                    with Image.open(request.path) as src, src.rotate(angle, expand=True) as rotated:
+                        rotated.save(path, format="PNG")
+                    if client.mode != "internal":
+                        self._reserve_attempt()
+                    answer = client.analyze(path, name, "image/png", dict(context, _rotation_retry=True))
+            except RunOwnershipLost:
+                raise
+            except Exception as exc:
+                logging.warning("계약평가 회전 재판독 중단 (%s)", type(exc).__name__)
+                break
+            value = _analysis_text(answer)
+            if value and not _quality_warning(answer) and (not roster or readable(value)):
+                return answer
+        return original
+
     def _image_result(self, request):
         cache = self.image_cache(request)
         failure = ""
@@ -470,9 +513,7 @@ class EvidenceReader:
                     context["_before_attempt"] = self._reserve_attempt
                 else:
                     self._reserve_attempt()
-                result = self.extractor.analysis_client.analyze(
-                    request.path, f"{request.key}.png", "image/png", context,
-                )
+                result = self._read_oriented(request, context)
                 text = _analysis_text(result)
                 failure = _quality_warning(result)
                 if getattr(self.extractor.analysis_client, "mode", "") == "mock":
@@ -500,7 +541,8 @@ class EvidenceReader:
         from .pdf_process import PdfProcessFailed, isolated_pages, local_pages
         options = dict(slides=slides, order=len(slide_numbers) if slide_numbers is not None else None,
                        sheets=list(sheet_sections) if sheet_sections is not None else None,
-                       item_first=self.item_first, target=self.target, persistent=self.persistent)
+                       item_first=self.item_first, target=self.target, persistent=self.persistent,
+                       assessment_date=str(getattr(self.extractor, "assessment_date", "")))
         pages = (isolated_pages(path, options, self.config, self.temp_dir)
                  if self.item_first else local_pages(path, options))
         with pages as (total, sheet_starts, render):

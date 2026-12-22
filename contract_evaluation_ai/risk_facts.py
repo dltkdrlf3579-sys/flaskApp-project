@@ -143,9 +143,7 @@ def evaluate(item, facts, options, result, limited):
         summary = f"적용 배점 {total:g} · 총 감점 {total-earned:g}점"
         warnings = list(result["missing_requirements"])
         if limited and earned < total:
-            summary = "일부 판독 실패 · 확인된 자료 기준 잠정 점수 · " + summary
             warnings = warnings or ["일부 증빙 판독 실패 · 누락된 근거에 따라 점수가 달라질 수 있습니다."]
-            details.insert(0, "일부 판독 실패 · 확인된 자료 기준 잠정 점수")
         result.update(status="scored", score=score, reason=" / ".join([summary, *deductions]),
                       missing_requirements=warnings + deductions)
     return result

@@ -365,7 +365,12 @@ _NOTE_SPLIT = re.compile(r"\.(?=\s|$)|[!?\n;]+|\s+·\s+")
 
 def _score_text(value):
     """Suppress incidental model commentary on read, including retained older results."""
-    if not isinstance(value, str) or not _NO_EFFECT.search("".join(value.split())):
+    if not isinstance(value, str):
+        return value
+    if "잠정" in value:
+        value = re.sub(r"(?:일부 판독 실패\s*·\s*)?(?:확인된 자료 기준 |대상 여부 미확정, 대상 가정 )?"
+                       r"잠정\s*점수(?=\s*·|\s*$)", "", value).strip(" ·")
+    if not _NO_EFFECT.search("".join(value.split())):
         return value
     value = re.sub(r"[(（][^()（）\n]*[)）]",
                    lambda m: "" if _NO_EFFECT.search("".join(m[0].split())) else m[0], value)
@@ -552,8 +557,6 @@ def _load_contract_evaluation_detail(evaluation_id: str, job_id: int | None = No
     for item in results:
         if item["item_id"] == "EHS-09" and item["status"] == "scored":
             item["deductions"] = deduction_lines(item.get("satisfied_requirements"))
-            if "잠정 점수" in (item.get("reason") or ""):
-                item["deductions"].insert(0, "일부 판독 실패 · 확인된 자료 기준 잠정 점수")
     return {
         "evaluation": evaluation,
         "attachments": attachments,

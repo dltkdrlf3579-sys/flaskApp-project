@@ -20,6 +20,7 @@ from .run_store import file_request, wait_for_retry
 from .key_fields import incidental_blur
 from .document_extraction import create_document_text_extractor
 from .settings import nonnegative_float, positive_int
+from .request_trace import Attempt, call_id, read_timeout, trace_scope
 
 
 class MockContractLlmClient:
@@ -112,9 +113,10 @@ class InternalContractLlmClient:
         self.model = _required(config, "CONTRACT_LLM", "model_name")
         self.temperature = config.getfloat("CONTRACT_LLM", "temperature", fallback=0.0)
         self.timeout = config.getfloat("CONTRACT_LLM", "timeout_seconds", fallback=180.0)
-        self.text_timeout = config.getfloat("CONTRACT_LLM", "text_timeout_seconds", fallback=self.timeout)
+        self.text_timeout = config.getfloat("CONTRACT_LLM", "text_timeout_seconds", fallback=300.0)
         if self.text_timeout <= 0:
-            self.text_timeout = self.timeout
+            self.text_timeout = 300.0
+        self.diagnostics = config.getboolean("CONTRACT_LLM", "request_diagnostics", fallback=True)
         # Keep the existing internal gateway proxy default. An empty option selects direct routing.
         self.proxy = config.get("CONTRACT_LLM", "openai_proxy", fallback=base_url).strip()
         self.headers = _build_default_headers(config)
@@ -140,6 +142,10 @@ class InternalContractLlmClient:
     def read_facts(self, instruction: str, evidence_json: str) -> dict[str, Any]:
         return self._invoke_json(instruction, evidence_json)
 
+    def read_packet(self, instruction, evidence_json, *, divisible):
+        # The caller owns a single bounded split. Don't first resend the full packet.
+        return self._invoke_json(instruction, evidence_json, packet_divisible=divisible)
+
     def recover_facts(self, instruction, evidence_json):
         """One final call per failed part. Do not reset the transport retry loop."""
         metrics = getattr(self, "request_times", None)
@@ -163,7 +169,8 @@ class InternalContractLlmClient:
         content = [{"type":"text", "text":"이 자료의 원본 판독 대상을 선별하세요."},
                    {"type":"image_url", "image_url":{"url":"data:image/jpeg;base64," +
                                                     base64.b64encode(jpeg).decode("ascii")}}]
-        return parse_json_object(self._invoke_text(prompt, content, reserve))
+        with trace_scope(phase="montage", units=count):
+            return parse_json_object(self._invoke_text(prompt, content, reserve))
 
     def analyze(self, file_path, file_name, mime_type, context):
         encoded = base64.b64encode(file_path.read_bytes()).decode("ascii")
@@ -222,7 +229,9 @@ class InternalContractLlmClient:
                             " 세부 내용의 실제 관리 실적을 구별해 적는다. 서명란·질문·작성 안내만 있으면 빈칸이다."
                             " 아니오 체크를 법 위반으로 해석하지 않는다. 이름을 추정하지 않는다.")
         elif context.get("target") == "EHS-07":
-            instruction += ("\n관리감독자 선임증·지정서와 교육수료증·이수증을 구분하고 실제 직책과 성명, 날짜만 남긴다."
+            instruction += ("\n관리감독자와 안전관리감독자의 선임 사실과 교육수료 사실을 구분한다."
+                            " 선임이라는 단어만 써도 실제 선임 기록이면 옮긴다. 정해진 문서명은 필요 없다."
+                            " 문서 제목, 실제 직책, 성명과 날짜를 원문대로 남긴다. 안전관리자와 구별한다."
                             " 한 서류에 다른 종류의 증빙이 없어도 판독 실패가 아니다.")
         elif context.get("target") == "EHS-11":
             instruction += ("\n관리감독자 현장점검일지에 실제 기재된 점검일과 결과를 각 월별로 남긴다."
@@ -256,7 +265,12 @@ class InternalContractLlmClient:
                             " 시험 채점과 현장 맞춤 교안은 보이는 근거만 남긴다.")
         content = [{"type": "text", "text": "첨부한 이미지 한 장을 판독하세요. 위치 " + str(context.get("location", ""))},
                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded}"}}]
-        answer = self._invoke_json(instruction, content, context.get("_before_attempt"))
+        with trace_scope(phase="rotation" if context.get("_rotation_retry") else "image",
+                         item=context.get("target"), units=1):
+            if context.get("_rotation_retry"):
+                answer = self._invoke_json(instruction, content, context.get("_before_attempt"), attempts=1)
+            else:
+                answer = self._invoke_json(instruction, content, context.get("_before_attempt"))
         if context.get("target") == "EHS-18":
             from .general_exam import image_column
             column = image_column(answer)
@@ -277,7 +291,8 @@ class InternalContractLlmClient:
         return result
 
     def route_sources(self, instruction: str, sources_json: str) -> dict[str, Any]:
-        return self._invoke_json(instruction, sources_json)
+        with trace_scope(phase="routing"):
+            return self._invoke_json(instruction, sources_json)
 
     def classify_file(
         self,
@@ -317,18 +332,22 @@ class InternalContractLlmClient:
             "reason은 감점 시 누락·미충족 요건만, 만점 시 충족 근거만 짧게 쓰세요. "
             "평가에 영향 없는 표기 차이와 부연 설명을 생략하세요.", prompt)
 
-    def _invoke_json(self, system_prompt: str, user_prompt, before_request=None, *, attempts=None) -> dict[str, Any]:
+    def _invoke_json(self, system_prompt: str, user_prompt, before_request=None, *,
+                     attempts=None, packet_divisible=None) -> dict[str, Any]:
         # Share the per-request limit across transport retries and JSON corrections.
         prompt = user_prompt
         corrections = 0
         metrics = getattr(self, "request_times", None)
         attempts = self.max_attempts if attempts is None else attempts
+        call = call_id()
         for attempt in range(1, attempts + 1):
             if metrics and attempt > 1:
                 metrics.add("retries")
             try:
-                text = self._invoke_text(system_prompt, prompt, before_request)
+                text = self._invoke_text(system_prompt, prompt, before_request, call=call, attempt=attempt)
             except Exception as exc:
+                if read_timeout(exc) and packet_divisible is not None and (packet_divisible or attempt >= 2):
+                    raise
                 if attempt >= attempts or not _is_retryable_error(exc):
                     raise
                 delay = self.retry_wait_seconds
@@ -354,18 +373,29 @@ class InternalContractLlmClient:
                           else [*user_prompt, {"type": "text", "text": correction}])
         raise RuntimeError("사내 LLM 호출 재시도 한도를 초과했습니다.")
 
-    def _invoke_text(self, system_prompt, user_prompt, before_request=None):
+    def _invoke_text(self, system_prompt, user_prompt, before_request=None, *, call=None, attempt=1):
         messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
         metrics = getattr(self, "request_times", None)
         kind = "image" if isinstance(user_prompt, list) else "text"
+        timeout = self.text_timeout if kind == "text" else self.timeout
+        diagnostic = (Attempt(metrics, kind, timeout, system_prompt,
+                              user_prompt, call, attempt) if self.diagnostics else nullcontext())
+        with diagnostic as trace:
+            return self._send(messages, kind, timeout, metrics, before_request, trace)
+
+    def _send(self, messages, kind, timeout, metrics, before_request, trace):
         queued = monotonic()
         with file_request(), self.capacity.acquire(before_request):
             with metrics.sending(kind, queued) if metrics else nullcontext():
+                if trace:
+                    trace.dispatch()
                 response = requests.post(self.url, headers=self.headers,
                                          json=dict(model=self.model, temperature=self.temperature, messages=messages),
                                          proxies={"http": self.proxy, "https": self.proxy, "all": ""},
-                                         timeout=self.text_timeout if kind == "text" else self.timeout,
+                                         timeout=timeout, hooks={"response": trace.on_headers} if trace else None,
                                          allow_redirects=False)
+                if trace:
+                    trace.downloaded(response)
                 pressure = getattr(self.capacity, "pressure", None)
                 if pressure is not None:
                     delay = max(self.retry_wait_seconds, _retry_after(response)) if response.status_code == 429 else 0
@@ -378,7 +408,10 @@ class InternalContractLlmClient:
                     error = requests.HTTPError(message, response=response)
                     error.status_code = response.status_code
                     raise error
-        choice = response.json()["choices"][0]
+        data = response.json()
+        if trace:
+            trace.tokens(data)
+        choice = data["choices"][0]
         reason = choice.get("finish_reason")
         if reason == "length":
             raise ValueError("context_length: 모델의 응답이 길이 한도에서 잘렸습니다.")
@@ -387,6 +420,8 @@ class InternalContractLlmClient:
         content = choice["message"]["content"]
         if not isinstance(content, str):
             raise ValueError("사내 LLM 응답의 message.content 문자열을 확인하세요.")
+        if trace:
+            trace.fields["output_bytes"] = len(content.encode("utf-8", errors="replace"))
         return content
 
 

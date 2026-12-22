@@ -440,6 +440,7 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
     reason = f"{basis} · {counts} · 총 {completed}건 · 실시율 {pct:.2f}%{cap}"
     if not passed:
         reason += " (90% 미만)"
-        if incomplete or len(done) < 2:
-            reason += " · 확인된 자료 기준 잠정 점수"
-    return awarded(item, reason, proof, int(passed)) or review("평가표 허용 점수 확인 필요")
+    result = awarded(item, reason, proof, int(passed))
+    if result and not passed and (incomplete or len(done) < 2):
+        result["missing_requirements"].append("연도별 검진 자료 일부 미확인")
+    return result or review("평가표 허용 점수 확인 필요")

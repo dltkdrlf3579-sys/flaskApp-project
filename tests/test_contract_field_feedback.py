@@ -26,10 +26,68 @@ def assess(cases, n, rows, model, incomplete=False):
 def test_supervisor_partial_document(cases, text, points):
     out = assess(cases, 7, [unit(text)], Facts({}), incomplete=bool(points))
     assert out["status"] == "scored" and out["score"] == points, out
-    if points:
-        assert "잠정" in out["reason"]
+    assert "잠정" not in out["reason"]
     assert assess(cases, 7, [], Facts({}))["score"] == 0
     assert assess(cases, 7, [], Facts({}), incomplete=True)["score"] is None
+
+
+@pytest.mark.parametrize("letter,points", [
+    ("안전관리감독자 선임계 성명 가나연", 1),
+    ("관리감독자 선임 성명 가나연", 1),
+    ("성명 가나연 위 사람을 안전 관리감독자로 선임함", 1),
+    ("관리감독자 선임통보 성명 가나연", 1),
+    ("관리감독자 미선임", .5),
+    ("관리감독자 선임 예정 성명 가나연", .5),
+    ("관리감독자 선임 여부", .5),
+    ("안전 관리 감독자 선임계 성명 가나연", 1),
+    ("관리감독자 선임계 성명 나다연", .5),
+    ("안전관리자 선임계 성명 가나연", .5),
+    ("관리감독자 선임계획서 성명 가나연", .5),
+    ("관리감독자 선임계 미제출", .5),
+    ("관리감독자 선임계 양식", .5),
+])
+def test_supervisor_appointment_and_certificate(cases, letter, points):
+    rows = [unit(letter, file_name="안전관리감독자 선임계.pdf"),
+            unit("관리감독자 교육수료증 성명 가나연", file_id="2", file_name="관리감독자 교육수료증.pdf")]
+    out = assess(cases, 7, rows, Facts({}))
+    assert out["score"] == points, out
+    if points == 1:
+        assert {r["file_id"] for r in out["evidence"]} == {"1", "2"}
+
+
+def test_supervisor_alias_survives_failed_fact_extraction(cases):
+    rows = [unit("안전관리감독자 선임계 성명 가나연", file_name="안전관리감독자 선임계.pdf"),
+            unit("관리감독자 교육수료증 성명 가나연", file_id="2", file_name="관리감독자 교육수료증.pdf")]
+    assert assess(cases, 7, rows, Facts({}, broken=True))["score"] == 1
+    rows[0]["text"] = "안전관리자 선임계 성명 가나연"
+    assert assess(cases, 7, rows, Facts({rows[0]["text"]: [1]}))["score"] == .5
+
+
+@pytest.mark.parametrize("name", ["선임계획.pdf", "안전관리감독자 선임계획.pdf"])
+@pytest.mark.parametrize("pages", [
+    ["관리감독자 선임계획", "안전관리감독자 선임증 성명 가나연"],
+    ["관리감독자 선임계획\n성명 가나연 위 사람을 관리감독자로 선임함"],
+])
+def test_planned_filename_does_not_hide_actual_appointment(cases, monkeypatch, tmp_path, name, pages):
+    names = [(name, pages), ("관리감독자 수료증.pdf", ["관리감독자 교육수료증 성명 가나연"])]
+    run, calls, saved, _ = setup_run(monkeypatch, tmp_path, cases, names, [7], model=Facts({}))
+    assert run() == "completed"
+    out = saved[key(7)]
+    assert calls == {0:1, 1:1} and out["score"] == 1, out
+    assert any(e["file_name"] == name and e["location"] == f"{len(pages)}쪽" for e in out["evidence"])
+
+
+def test_named_emergency_proof_precedes_previous_sop_match(cases, monkeypatch, tmp_path):
+    from contract_evaluation_ai import pipeline
+    text = "비상연락망 화재 시나리오 및 훈련실시"
+    names = [("SOP.pdf", ["비상대응 절차"]), ("11 비상대응시나리오 비상훈련 연락망.pdf", [text])]
+    run, calls, saved, _ = setup_run(monkeypatch, tmp_path, cases, names, [20],
+                                     model=Facts({text: [1,2,3,4,5,6]}))
+    inputs = pipeline.load_run_inputs(None)
+    inputs[1][0]["previous_routes"] = {"unit_candidates": {key(20):1}, "unclassified_units": 0}
+    assert run() == "completed"
+    assert saved[key(20)]["score"] == 3 and calls == {1:1}
+    assert saved[key(20)]["evidence"][0]["file_name"] == names[1][0]
 
 
 def log(month, who="가나다", year=2026):
@@ -117,7 +175,9 @@ def test_risk_keeps_supported_codes_and_partial_score(cases):
     model = Facts({"공학적 대책":dict(observed=["R7.1","R7.2","R20.1"]),"기타":dict(observed=["R2.90"])})
     out = assess(cases, 9, rows, model, True)
     assert out["status"] == "scored" and Decimal(0) < out["score"] < 15
-    assert "잠정" in out["reason"] and any("범위 오류" in e for e in out["missing_requirements"])
+    assert "잠정" not in out["reason"] and "총 감점" in out["reason"]
+    assert all(line.startswith("R") for line in out["satisfied_requirements"])
+    assert any("범위 오류" in e for e in out["missing_requirements"])
     assert out["evidence"][0]["evidence_summary"] == "공학적 대책"
     assert assess(cases,9,rows[1:],model)["score"] is None
 
@@ -192,7 +252,7 @@ def test_recheck_special_education_and_health_in_one_image(tmp_path):
 ])
 def test_any_confirmed_deduction_survives_partial_file(cases,n,q,tags,points):
     out = assess(cases, n, [unit(q)], Facts({q:tags}), incomplete=True)
-    assert out["status"] == "scored" and out["score"] == points and "잠정" in out["reason"], out
+    assert out["status"] == "scored" and out["score"] == points and "잠정" not in out["reason"], out
 
 
 @pytest.mark.parametrize("form", ["특별안전보건교육 대상\n특수건강검진 대상", "법적 대상 여부 확인서"])
@@ -204,7 +264,9 @@ def test_unclear_scope_does_not_veto_actual_submissions(monkeypatch, tmp_path, c
     assert run() == "completed"
     for n in (15,19):
         assert saved[key(n)]["score"] == 1
-        assert ("대상 가정" in saved[key(n)]["reason"]) == ("법적" in form)
+        assert "잠정" not in saved[key(n)]["reason"]
+        if "법적" in form:
+            assert saved[key(n)]["missing_requirements"]
 
 
 def test_three_stalled_files_do_not_hold_results_or_overwrite_on_return(monkeypatch, tmp_path, cases):

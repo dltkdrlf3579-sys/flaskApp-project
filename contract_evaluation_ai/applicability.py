@@ -8,6 +8,7 @@ from .assessment_documents import evidence_records
 from .aggregation import overflow
 from .evidence import _original_quote, _pack, _wire
 from .run_store import RunOwnershipLost
+from .request_trace import call_id, read_timeout, trace_scope
 
 
 RISK_SUBCONTRACT = "EHS-09:R10"
@@ -233,13 +234,21 @@ def _training_numbers(text):
 
 def _read_batches(client, instruction, batches, rows):
     for group in batches:
-        pending = [group]
+        group_id = call_id()
+        pending = [(group, False)]
         while pending:
-            batch = pending.pop()
+            batch, rescue = pending.pop()
             payload = [dict(id=str(i), text=r["text"], location=r["location"], file=r["file_name"])
                        for i, r in enumerate(batch)]
             try:
-                response = client.read_facts(instruction, _wire(payload))
+                with trace_scope(phase="declaration_recovery" if rescue else "declaration",
+                                 units=len(batch), batch=group_id, file_id=batch[0]["file_id"]):
+                    if rescue:
+                        response = client.recover_facts(instruction, _wire(payload))
+                    elif callable(getattr(client, "read_packet", None)):
+                        response = client.read_packet(instruction, _wire(payload), divisible=len(batch) > 1)
+                    else:
+                        response = client.read_facts(instruction, _wire(payload))
                 if not isinstance(response, dict) or not isinstance(response.get("rows"), list):
                     raise ValueError("확인서의 대상 여부 응답 누락")
             except RunOwnershipLost:
@@ -248,16 +257,19 @@ def _read_batches(client, instruction, batches, rows):
                 code = getattr(exc, "status_code", None)
                 if code in (401, 403):
                     raise
-                shrink = overflow(exc)
-                if shrink and len(batch) > 1:
+                split_timeout = (not rescue and read_timeout(exc) and len(batch) > 1
+                                 and getattr(client, "max_attempts", 1) > 1
+                                 and callable(getattr(client, "recover_facts", None)))
+                shrink = not rescue and overflow(exc)
+                if split_timeout or (shrink and len(batch) > 1):
                     mid = len(batch) // 2
-                    pending.extend([batch[mid:], batch[:mid]])
+                    pending.extend([(batch[mid:], split_timeout), (batch[:mid], split_timeout)])
                 elif shrink and len(batch[0]["text"]) > 64:
                     row = batch[0]
                     text = row["text"]
                     mid = text.rfind("\n", len(text) // 4, 3 * len(text) // 4)
                     mid = mid if mid > 0 else len(text) // 2
-                    pending.extend([[dict(row, text=text[mid:])], [dict(row, text=text[:mid])]])
+                    pending.extend([([dict(row, text=text[mid:])], False), ([dict(row, text=text[:mid])], False)])
                 else:
                     rows.failure = type(exc).__name__
                     logging.warning("계약평가 확인서 일부 응답 실패 (%s), 첨부 ID %s",

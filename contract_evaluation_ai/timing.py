@@ -10,6 +10,7 @@ from time import monotonic, time
 
 from requests.exceptions import Timeout
 
+from .request_trace import log_summary, read_timeout
 from .run_store import RunOwnershipLost, job_write_connection, file_scope
 
 
@@ -61,6 +62,7 @@ class RequestTimes:
         self.limit, self.file_limit, self.total = limit, file_limit, total
         self.calls = Counter()
         self.failures = Counter()
+        self.diagnostics = {"text": Counter(), "image": Counter()}
         self.counts = Counter()
         self.seconds = Counter()
         self.finished = Counter()
@@ -105,8 +107,9 @@ class RequestTimes:
             yield
         except Exception as exc:
             with self.lock:
-                self.failures[type(exc).__name__] += 1
-                if isinstance(exc, (Timeout, TimeoutError)):
+                is_read_timeout = read_timeout(exc)
+                self.failures["ReadTimeout" if is_read_timeout else type(exc).__name__] += 1
+                if is_read_timeout or isinstance(exc, (Timeout, TimeoutError)):
                     self.counts["timeout"] += 1
             raise
         finally:
@@ -117,6 +120,19 @@ class RequestTimes:
                 self.http_seconds += duration
                 self.seconds[kind] += duration
                 self.finished[kind] += 1
+
+    def record_attempt(self, event):
+        # Keep failed attempts out of the successful response latency.
+        with self.lock:
+            stats = self.diagnostics[event["kind"]]
+            if event["result"] == "ok":
+                stats["ok"] += 1
+                stats["ok_ms"] += event["http_ms"]
+                stats["ok_over_180s"] += int(event["http_ms"] > 180000)
+            elif event["result"] == "ReadTimeout":
+                stats["timeout_" + event["stage"]] += 1
+            else:
+                stats["other_errors"] += 1
 
     def image_window(self, maximum):
         # Share about two waves of look-ahead across active files. A lone
@@ -133,6 +149,16 @@ class RequestTimes:
             for kind in ("image", "text"):
                 n = self.finished[kind]
                 stats["avg_" + kind] = round(self.seconds[kind] / n, 1) if n else None
+                timing = self.diagnostics[kind]
+                if timing:
+                    stats[kind + "_http"] = {
+                        "ok": timing["ok"],
+                        "ok_avg_s": round(timing["ok_ms"] / timing["ok"] / 1000, 1) if timing["ok"] else None,
+                        "ok_over_180s": timing["ok_over_180s"],
+                        "timeout_before_headers": timing["timeout_before_headers"],
+                        "timeout_body": timing["timeout_body"],
+                        "other_errors": timing["other_errors"],
+                    }
             files = {fid: task.snapshot() for fid, task in self.file_tasks.items() if not task.expired.is_set()}
             if self.file_tasks:
                 stats["files"] = len(files)
@@ -186,4 +212,6 @@ class RequestTimes:
                 thread.join(timeout=1)
                 if not thread.is_alive():
                     publish()
-            logging.info("계약평가 job=%s api=%s", job_id, self.summary())
+            stats = self.summary()
+            log_summary(job_id, stats)
+            logging.info("계약평가 job=%s api=%s", job_id, stats)

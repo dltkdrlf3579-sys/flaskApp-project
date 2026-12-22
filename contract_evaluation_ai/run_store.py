@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from db.rows import row_to_dict
-from .database import get_db_connection
+from .database import get_db_connection, worker_connection
 from .manual import parse_active_manual_items
 
 from .settings import ALLOWED_EXTENSIONS, project_path
@@ -116,7 +116,7 @@ def job_write_connection(job_id):
     claim = _active_claim.get()
     if not claim or claim[0] != job_id:
         raise RunOwnershipLost("평가 작업의 실행 권한이 만료됐습니다.")
-    conn = get_db_connection()
+    conn = worker_connection()
     try:
         conn.execute("SET LOCAL lock_timeout = '30s'")
         owned = conn.execute(
@@ -144,7 +144,7 @@ def image_call_reserver(job_id):
 
 
 def reserve_image_call(job_id, claim_id, limit):
-    with get_db_connection() as conn:
+    with worker_connection() as conn:
         changed = conn.execute(
             """UPDATE contract_evaluation_jobs SET image_api_calls = image_api_calls + 1
                WHERE id = %s AND worker_id = %s AND status = 'running'
@@ -387,7 +387,7 @@ def _record_request(conn, evaluation_id, request_key, job_id):
 
 
 def load_run_inputs(job_id, evaluation_id):
-    with get_db_connection() as conn:
+    with worker_connection() as conn:
         snapshot = conn.execute(
             """SELECT s.evaluation, s.settings, j.created_at::date::text AS assessment_date FROM contract_evaluation_run_settings s
                JOIN contract_evaluation_jobs j ON j.id = s.job_id

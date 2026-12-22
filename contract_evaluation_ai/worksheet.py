@@ -16,6 +16,11 @@ from .quick_checks import awarded, unsuitable_special
 # An unknown *observation* earns nothing. A failed read is not an observation.
 UNREADABLE = re.compile(r"판독불가|판독실패|열기실패|식별불가|해독불가|미이수여부확인불가")
 PERSON = re.compile(r"(?:성명|이름|점검자)\s*[:：|]?\s*([가-힣]{2,5})(?![가-힣])")
+# Ignore only the unfulfilled mention. A heading about plans can precede
+# the actual appointment on the same page.
+_NO_APPOINTMENT = re.compile(
+    r"미선임|선임(?:해제|하지않|되지않)|선임(?:증|장|계|서|확인서)?[이가을은는:：|]*"
+    r"(?:계획|예정|필요|요청|여부|양식|미작성|공란|예시|없|미확인|미제출|미발급|누락)")
 DATE = re.compile(r"(20\d\d)[./년-](\d{1,2})[./월-](\d{1,2})(?!\d)")
 
 
@@ -25,6 +30,9 @@ def instruction(key):
             "조건을 뒷받침하는 근거가 없으면 해당 번호를 met에 넣지 않는다. 부정 기록도 원문으로 남긴다.")
     if key in {"EHS-06", "EHS-07", "EHS-08", "EHS-10"}:
         note += " 각 인용의 대상자 성명을 person 필드에 원문대로 복사한다. 발급자·대표자와 구별하고 흐리면 빈 문자열이다."
+    if key == "EHS-07":
+        note += (" 안전관리감독자도 관리감독자에 포함한다. 파일명이나 제목이 계획이어도 본문의 실제 선임 기록은 1번이다."
+                 " 계획과 실적이 함께 있으면 실적을 인용한다. 안전관리자, 계획만 있는 경우, 빈 양식은 제외한다.")
     if key == "EHS-20":
         note += (" 시나리오는 실제 절차가 있는 경우만 인정한다. 연간 실시 실적은 2번, "
                  "일부 유형 훈련이나 주기 미상 실적은 7번이다. 게시사진·연간계획·훈련 예정은 실시 실적이 아니다.")
@@ -119,15 +127,20 @@ def observations(key, candidate, fact):
         if key == "EHS-07":
             q = compact(fact["evidence_summary"])
             signs = set(tags)
-            if re.search("작성예|미작성양식|제출필요|제출요청|제출목록|제출하여야|발급예정", q):
+            if (re.search("작성예|미작성양식|제출필요|제출요청|제출목록|제출하여야|발급예정", q)
+                    or ("관리감독자" not in q and re.search("안전관리자|보건관리자", q))):
                 signs.clear()
             else:
-                for i, pattern, negative in ((1, "선임증|선임장|지정서|임명장", "미선임"),
-                                             (2, "수료증|이수증|수료확인서|이수확인서", "미수료|미이수")):
-                    if re.search(negative + rf"|(?:{pattern})[은는이가:：|]*(?:없|미확인|미제출|미발급|누락)", q):
-                        signs.discard(i)
-                    elif "관리감독자" in q and re.search(pattern, q):
-                        signs.add(i)
+                actual = _NO_APPOINTMENT.sub(" ", q)
+                if "관리감독자" in q and re.search("선임|지정서|임명장", actual):
+                    signs.add(1)
+                elif actual != q:
+                    signs.discard(1)
+                certificate = "수료증|이수증|수료확인서|이수확인서"
+                if re.search(rf"미수료|미이수|(?:{certificate})[은는이가:：|]*(?:없|미확인|미제출|미발급|누락)", q):
+                    signs.discard(2)
+                elif "관리감독자" in q and re.search(certificate, q):
+                    signs.add(2)
             fact["met"] = tuple(sorted(signs))
         if key == "EHS-08" and not tags:
             text = compact(fact["evidence_summary"])
@@ -320,7 +333,7 @@ def _education(key, facts, g, text, client, limit):
             except Exception as exc:
                 if getattr(exc, "status_code", None) in (401, 403):
                     raise
-                return 0, "분할교육 기록 연결 실패 · 확인된 교육시간 부족 · 잠정 점수"
+                return 0, "분할교육 기록 연결 실패 · 확인된 교육시간 부족"
             if linked:
                 ok, note, records = True, detail, proof
         if not ok or not any(1 in f.get("met", ()) or new_hire.documented_session(f) for f in records):
@@ -447,10 +460,8 @@ def evaluate(item, facts, issues, settings, incomplete, metadata, client, limit)
             return result
         if score < item["max_score"]:
             result["missing_requirements"] = [why, *issues]
-        if failed or unclear:
-            why += " · 확인된 자료 기준 잠정 점수"
-            if not issues:
-                result["missing_requirements"].append("일부 자료 판독 불완전")
+        if (failed or unclear) and not issues:
+            result["missing_requirements"].append("일부 자료 판독 불완전")
     if score > 0:
         result["satisfied_requirements"] = [why]
     if not facts and not score:

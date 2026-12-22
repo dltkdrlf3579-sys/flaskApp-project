@@ -7,7 +7,9 @@ import json
 import re
 from decimal import Decimal
 from datetime import date
-from itertools import chain
+from itertools import chain, groupby
+
+from .request_trace import call_id, read_timeout, trace_scope
 
 from .risk_score import apply_risk_score
 from .key_fields import focus, prompt_section
@@ -107,7 +109,7 @@ def _fact_input(row, i):
             "kind": row["kind"], "reference_only": row.get("reference_only", False)}
 
 
-def _model_facts(client, instruction, batch):
+def _model_facts(client, instruction, batch, *, planned=False):
     payload = [_fact_input(row, i) for i, row in enumerate(batch)]
     if client.mode == "mock":
         # A literal search demonstrates retrieval, without manufacturing an AI observation.
@@ -117,6 +119,9 @@ def _model_facts(client, instruction, batch):
                 if re.search(r"위험|감소대책|점검|개선|방호|완료사진|서명|대표작업|대표 작업", line):
                     facts.append({"source": row["source"], "role": "other", "quote": line[:300]})
         return {"facts": facts}
+    if planned and callable(getattr(client, "read_packet", None)):
+        return client.read_packet(instruction, _wire(payload),
+                                  divisible=len(batch) > 1 or len(batch[0]["text"]) > 1000)
     return client.read_facts(instruction, _wire(payload))
 
 
@@ -281,7 +286,7 @@ def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, me
             return worksheet.missing(item, -10)
 
     if planned and key in {"EHS-06", "EHS-07", "EHS-08", "EHS-09", "EHS-10", "EHS-11", "EHS-13",
-                           "EHS-15", "EHS-16", "EHS-17", "EHS-20"} and extra:
+                           "EHS-15", "EHS-16", "EHS-17"} and extra:
         records = chain(records, extra())
         extra = None
     facts, issues, scanned = [], [], set()
@@ -380,7 +385,8 @@ def _repair_risk_codes(answer, part, client, byte_limit):
     if len((prompt + payload).encode()) > byte_limit - 512:
         return
     try:
-        correction = repair(prompt, payload)
+        with trace_scope(phase="risk_codes", units=len(bad)):
+            correction = repair(prompt, payload)
     except RunOwnershipLost:
         raise
     except Exception as exc:
@@ -478,32 +484,42 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
     if budget < 512:
         raise ValueError("요청 한도보다 평가 기준이 큽니다.")
     def read_one(batch):
+        group = call_id()
         try:
-            return [(batch, _model_facts(client, instruction, batch), None, False)]
+            with trace_scope(phase="facts", item=item["item_id"], batch=group,
+                             file_id=batch[0]["file_id"], units=len(batch)):
+                return [(batch, _model_facts(client, instruction, batch, planned=planned), None, False)]
         except RunOwnershipLost:
             raise
         except Exception as error:
             code = getattr(error, "status_code", None)
-            if (not planned or code not in (429, 504, 605) or getattr(client, "max_attempts", 1) <= 1
+            timed_out = read_timeout(error)
+            if timed_out and len(batch) == 1 and len(batch[0]["text"]) <= 1000:
+                # A small packet already had one retry. No identical rescue pass.
+                return [(batch, None, error, False)]
+            if (not planned or (not timed_out and code not in (429, 504, 605)) or getattr(client, "max_attempts", 1) <= 1
                     or not callable(getattr(client, "recover_facts", None))):
                 return [(batch, None, error, False)]
-        # One bounded rescue pass on exhausted packets only. A 429 must
-        # not increase request volume by splitting. 504 can benefit from it.
+        # One bounded rescue after the first read timeout or exhausted HTTP
+        # retries. A 429 must not increase request volume by splitting.
         parts = [batch]
-        if code == 504 and len(batch) > 1:
+        if (timed_out or code == 504) and len(batch) > 1:
             mid = _split_at(batch)
             parts = [batch[:mid], batch[mid:]]
-        elif code == 504 and len(batch[0]["text"]) > 1000:
+        elif (timed_out or code == 504) and len(batch[0]["text"]) > 1000:
             text = batch[0]["text"]
             mid = text.rfind("\n", len(text)//3, 2*len(text)//3)
             mid = mid + 1 if mid >= 0 else len(text)//2
             parts = [[dict(batch[0], text=s)] for s in (text[:mid], text[mid:])]
-        logging.warning("계약평가 %s HTTP %s · 실패 묶음만 %d개로 재처리", item["item_id"], code, len(parts))
+        logging.warning("계약평가 %s %s · 실패 묶음만 %d개로 재처리", item["item_id"],
+                        "ReadTimeout" if timed_out else f"HTTP {code}", len(parts))
         results = []
         for part in parts:
             try:
                 payload = _wire([_fact_input(row, i) for i, row in enumerate(part)])
-                results.append((part, client.recover_facts(instruction, payload), None, True))
+                with trace_scope(phase="facts_recovery", item=item["item_id"], batch=group,
+                                 file_id=part[0]["file_id"], units=len(part)):
+                    results.append((part, client.recover_facts(instruction, payload), None, True))
             except RunOwnershipLost:
                 raise
             except Exception as error:
@@ -535,8 +551,9 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                 # Preserve an identifiable submitted certificate even if the
                 # extractor omits it while looking for the second document.
                 text = row["text"]
-                if (len(text) < 1200 and re.search("관리감독자", text.replace(" ", ""))
-                        and re.search(r"성명|수료하였|선임합|선임하였|이수하였", text)):
+                body = worksheet.compact(text)
+                if (len(text) < 1200 and "관리감독자" in body
+                        and re.search(r"성명|수료하였|선임|이수하였", body)):
                     fact, = _validated_facts({"facts": [{"source": "0", "quote": text}]}, [row], risk_links=False)
                     worksheet.observations("EHS-07", {"met": []}, fact)
                     if fact.get("met"):
@@ -564,7 +581,10 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
             fact.update(hire_sessions=events, met=(1,))
             facts.append(fact)
 
-    batches = (_pack(unresolved(), budget, project=_fact_input)
+    # Keep each attachment's timeout, recovery budget and citations independent.
+    # Merge observations only after the file-specific requests have returned.
+    batches = ((batch for _, rows in groupby(unresolved(), key=lambda r: r["file_id"])
+                for batch in _pack(rows, budget, project=_fact_input))
                if planned else _pack(records, budget))
     replies = ordered_packets(client, batches, read_one, first_alone=short)
     for batch, response, failure, rescued in chain.from_iterable(replies):

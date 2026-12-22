@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from uuid import uuid4
 
 from db.rows import row_to_dict
-from .database import get_db_connection
+from .database import get_db_connection, worker_connection, worker_pool
 
 from .pipeline import run_contract_evaluation_job
 from .pending_uploads import (cleanup_deleted_evaluations, cleanup_pending_uploads,
@@ -109,7 +109,10 @@ def _cleanup_loop(worker_mode="embedded", stop=None):
 def _worker_loop(worker_mode="embedded", stop=None):
     # Claims must start immediately: a job queued inside the executor would
     # have no heartbeat. API slots remain shared across jobs via PostgreSQL.
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="contract-job") as pool:
+    config = load_contract_ai_config()
+    size = max(0, config.getint("CONTRACT_EVALUATION_AI", "db_pool_size", fallback=8))
+    logging.info("계약평가 워커 단기 트랜잭션 db_pool_size=%d", size)
+    with worker_pool(size), ThreadPoolExecutor(max_workers=4, thread_name_prefix="contract-job") as pool:
         _dispatch_jobs(worker_mode, pool, stop)
 
 
@@ -145,7 +148,7 @@ def _dispatch_jobs(worker_mode, pool, stop=None):
                 continue
             if stop.is_set():
                 break
-            job = _claim_next_job()
+            job = _claim_next_job(limit)
             if job:
                 active.add(pool.submit(_execute_claim, job))
             else:
@@ -192,9 +195,15 @@ def run_external_worker():
         stop.set()
 
 
-def _claim_next_job():
+def _claim_next_job(limit=2):
     claim_id = uuid4().hex
-    with get_db_connection() as conn:
+    with worker_connection() as conn:
+        # Serialize admission, not execution. A second worker sharing this DB
+        # must observe the committed running count before claiming another job.
+        if not conn.execute(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('ce:job-admission', 0)) AS ready"
+        ).fetchone()["ready"]:
+            return None
         job = conn.execute(
             """UPDATE contract_evaluation_jobs SET status = 'running', stage = 'extracting',
                       worker_id = %s, heartbeat_at = CURRENT_TIMESTAMP,
@@ -202,8 +211,9 @@ def _claim_next_job():
                WHERE id = (
                    SELECT id FROM contract_evaluation_jobs WHERE status = 'queued'
                    ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1
-               ) RETURNING *""",
-            (claim_id,),
+               ) AND (SELECT count(*) FROM contract_evaluation_jobs WHERE status = 'running') < %s
+               RETURNING *""",
+            (claim_id, limit),
         ).fetchone()
         return row_to_dict(job) if job else None
 
@@ -268,7 +278,7 @@ def _process_claim(job):
 def _renew_claim(job_id, claim_id, stop):
     while not stop.wait(15):
         try:
-            with get_db_connection() as conn:
+            with worker_connection() as conn:
                 changed = conn.execute(
                     """UPDATE contract_evaluation_jobs SET heartbeat_at = CURRENT_TIMESTAMP
                        WHERE id = %s AND status = 'running' AND worker_id = %s""",
@@ -283,7 +293,7 @@ def _renew_claim(job_id, claim_id, stop):
 
 def _recover_stale_jobs(config):
     stale_minutes = positive_int(config, "CONTRACT_EVALUATION_AI", "stale_job_minutes", 30)
-    with get_db_connection() as conn:
+    with worker_connection() as conn:
         cursor = conn.execute(
             """UPDATE contract_evaluation_jobs SET status = 'queued', stage = 'queued',
                       worker_id = NULL, heartbeat_at = NULL, updated_at = CURRENT_TIMESTAMP,

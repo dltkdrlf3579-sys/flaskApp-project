@@ -53,6 +53,26 @@ def test_bad_credentials_fail_immediately(monkeypatch):
     pause.assert_not_called()
 
 
+def test_worker_pool_replaces_disconnected_session_and_never_replays_a_commit(monkeypatch):
+    stale, fresh, dedicated = Mock(), Mock(), Mock()
+    connect, _ = fake_connections(monkeypatch, [stale, fresh, dedicated])
+    with database.worker_pool(1):
+        with database.worker_connection():
+            pass
+        stale.execute.side_effect = ConnectionError("server restart")
+        fresh.commit.side_effect = ConnectionError("unknown commit result")
+        with pytest.raises(ConnectionError, match="unknown commit"):
+            with database.worker_connection() as conn:
+                conn.execute("SELECT 2")
+        fresh.execute.assert_called_once_with("SELECT 2")
+        fresh.commit.assert_called_once()
+        stale.close.assert_called_once()
+        assert database.get_db_connection() is dedicated
+        assert connect.call_count == 3
+    fresh.close.assert_called_once()
+    dedicated.close.assert_not_called()
+
+
 def test_notification_polls_after_idle_and_error_but_drains_backlog(monkeypatch):
     config = settings()
     load = Mock(side_effect=[config] * 5 + [ConfigParser()])

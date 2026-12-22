@@ -8,6 +8,7 @@ from requests.exceptions import Timeout
 
 from .run_store import RunOwnershipLost
 from .packets import ordered_packets
+from .request_trace import call_id, read_timeout, trace_scope
 
 
 def wire(value):
@@ -76,14 +77,20 @@ def _unique(packets, attr):
     return tuple(dict.fromkeys(key for p in packets for key in getattr(p, attr)))
 
 
-def _merge(client, task, batch, cap, number, key, field):
+def _merge(client, task, batch, cap, number, key, field, *, rescue=False):
     rows = [p.row for p in batch]
-    for attempt in range(2):
+    for attempt in range(1 if rescue else 2):
         try:
             instruction = task + f" summary는 UTF-8 {cap}바이트 이내로 쓴다."
             if attempt:
                 instruction += " 더 간결히 쓰고 입력 ID와 JSON 형식을 지킨다."
-            answer = client.read_facts(instruction, wire(rows))
+            with trace_scope(phase="merge_recovery" if rescue else "merge", units=len(rows)):
+                if rescue:
+                    answer = client.recover_facts(instruction, wire(rows))
+                elif callable(getattr(client, "read_packet", None)):
+                    answer = client.read_packet(instruction, wire(rows), divisible=len(rows) > 1)
+                else:
+                    answer = client.read_facts(instruction, wire(rows))
             summary = answer.get("summary") if isinstance(answer, dict) else None
             ids = answer.get("sources") if isinstance(answer, dict) else None
             lookup = {p.row[key]: p for p in batch}
@@ -97,10 +104,30 @@ def _merge(client, task, batch, cap, number, key, field):
         except Exception as exc:
             if getattr(exc, "status_code", None) in (401, 403):
                 raise RuntimeError("사내 평가 API 인증 설정을 확인하세요.") from exc
-            if overflow(exc):
+            if not rescue and overflow(exc):
                 raise
             raise IncompleteReduction(f"근거 묶음 {number}의 API 응답을 받지 못했습니다.") from exc
     raise IncompleteReduction(f"근거 묶음 {number}의 요약 또는 인용 ID를 확인할 수 없습니다.")
+
+
+def _merge_batch(client, task, batch, cap, number, key, field):
+    try:
+        return [_merge(client, task, batch, cap, number, key, field)], None
+    except IncompleteReduction as exc:
+        if not (len(batch) > 1 and read_timeout(exc.__cause__) and
+                getattr(client, "max_attempts", 1) > 1 and callable(getattr(client, "recover_facts", None))):
+            return batch, exc
+    # Never apply the recursive size-error policy to transport timeouts.
+    mid = len(batch) // 2
+    combined, failed = [], None
+    for suffix, half in (("a", batch[:mid]), ("b", batch[mid:])):
+        try:
+            combined.append(_merge(client, task, half, cap // 2, f"{number}{suffix}", key, field, rescue=True))
+        except IncompleteReduction as exc:
+            # Keep every untouched source alongside any successfully reduced half.
+            combined.extend(half)
+            failed = exc
+    return combined, failed
 
 
 def decide(client, rows, *, budget, limit, focus, final, risk=False):
@@ -130,7 +157,8 @@ def decide(client, rows, *, budget, limit, focus, final, risk=False):
             if _unique(packets, "originals") != original_ids:
                 raise IncompleteReduction("근거 통합 전후의 원본 목록이 다릅니다.")
             try:
-                verdict = final(data, bool(serial))
+                with trace_scope(phase="final", units=len(data)):
+                    verdict = final(data, bool(serial))
                 return verdict, {p.row[key]: p for p in packets}
             except RunOwnershipLost:
                 raise
@@ -148,12 +176,9 @@ def decide(client, rows, *, budget, limit, focus, final, risk=False):
         try:
             def merge_one(entry, cap=cap):
                 number, batch = entry
-                try:
-                    return number, [_merge(client, task, batch, cap, number, key, field)], None
-                except IncompleteReduction as exc:
-                    # Preserve the original rows and IDs of this batch. Other
-                    # summaries may have freed enough room for them verbatim.
-                    return number, batch, exc
+                with trace_scope(batch=call_id()):
+                    combined, error = _merge_batch(client, task, batch, cap, number, key, field)
+                return number, combined, error
 
             batches = enumerate(_parts(packets, batch_limit, field), serial + 1)
             for serial, combined, error in ordered_packets(client, batches, merge_one):

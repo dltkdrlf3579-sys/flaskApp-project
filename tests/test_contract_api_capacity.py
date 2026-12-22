@@ -102,7 +102,8 @@ def test_posts_run_while_next_waits_for_capacity(monkeypatch, mode, configured, 
     release, stop = Event(), Event()
     started = [Event() for _ in range(limit + 1)]
     pending = list(range(1, limit + 2))
-    def claim():
+    def claim(configured_limit):
+        assert configured_limit == limit
         if pending:
             return pending.pop(0)
         stop.set()
@@ -258,6 +259,36 @@ def test_image_budget_survives_reclaim_and_rejects_late_writer(db):
         reserve(1)
     with run_store.run_claim(job_id, second["worker_id"]):
         assert not run_store.image_call_reserver(job_id)(1)
+
+
+def test_worker_pool_reuse_rollback_and_shared_job_limit(db):
+    from contract_evaluation_ai.database import worker_connection, worker_pool
+    config = run_store_config()
+    for i in range(3):
+        key = f"QA{i}"
+        with get_db_connection() as conn:
+            conn.execute("INSERT INTO contract_evaluations(evaluation_id, contract_name) VALUES (%s,'Test')", (key,))
+            conn.execute(
+                """INSERT INTO attachments(board_type,item_key,file_name,file_path,file_sha256)
+                   VALUES ('contract_evaluation',%s,'test.pdf','test.pdf',%s)""", (key, "b"*64))
+        run_store.create_run(key, "tester", config)
+    with worker_pool(2):
+        with pytest.raises(RuntimeError):
+            with worker_connection() as conn:
+                pid = conn.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+                conn.execute("UPDATE contract_evaluations SET contract_name='unexpected'")
+                raise RuntimeError("rollback")
+        with worker_connection() as reused:
+            assert reused.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"] == pid
+            assert reused.execute("SELECT count(*) AS n FROM contract_evaluations WHERE contract_name='Test'").fetchone()["n"] == 3
+        assert worker._claim_next_job(2)
+        with ThreadPoolExecutor(4) as threads:
+            jobs = list(threads.map(worker._claim_next_job, [2] * 4))
+        assert sum(bool(job) for job in jobs) == 1
+        assert worker._claim_next_job(2) is None
+        with worker_connection() as conn:
+            conn.execute("UPDATE contract_evaluation_jobs SET status='failed' WHERE status='running'")
+        assert worker._claim_next_job(2)
 
 
 def run_store_config():

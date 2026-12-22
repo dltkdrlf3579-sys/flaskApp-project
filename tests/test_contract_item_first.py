@@ -186,6 +186,60 @@ def test_kosha_form(cases, old, new, expected):
     assert result["score"] == expected and not model.calls, result
 
 
+@pytest.mark.parametrize("line", [
+    "2024년01월~2024년12월 | 0.61 | 0.59",
+    "2024년01월~2024년12월\n0.61 | 0.59",
+    "2024년01월~2024년12월 | 0.61 |\n0.59",
+    "2024년01월~2024년12월\n0.61\n0.59",
+])
+def test_kosha_wrapped_values_exclude_three_year_mean_and_current_half(cases, line):
+    table = f"""사업장 산업재해율 조회 결과
+② 재해율
+기간 | 전체 기업 | 전체 동종동규모 평균
+2023년01월~2025년12월(3년 평균) | 7.89 | 0.54
+2023년01월~2023년12월 | 0.00 | 0.56
+{line}
+2025년01월~2025년12월 | 0.00 | 0.73
+2026년01월~2026년06월 | 1.01 | 0.62"""
+    out = grade(cases, 23, [unit(table)], FakeAI())
+    assert out["score"] == -5 and "1개년" in out["reason"]
+
+
+@pytest.mark.parametrize("omit_middle", [False, True])
+def test_kosha_pdf_cells_written_by_column(cases, tmp_path, omit_middle):
+    pymupdf = pytest.importorskip("pymupdf")
+    from contract_evaluation_ai.pdf_process import local_pages
+    path = tmp_path / "사업장 산업재해율 조회결과.pdf"
+    rows = [("기간","기업","동종동규모 평균"),
+            ("2023년01월~2025년12월(3년 평균)","7.89","0.54"),
+            ("2023년01월~2023년12월","0.00","0.56"),
+            ("2024년01월~2024년12월","0.61","0.59"),
+            ("2025년01월~2025년12월","0.00","0.73"),
+            ("2026년01월~2026년06월","1.01","0.62")]
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        def put(x, y, text):
+            page.insert_text((x,y), text, fontname="korea", fontsize=10)
+        put(40,60,"사업장 산업재해율 조회 결과")
+        put(40,90,"② 재해율(%)")
+        put(310,110,"전체")
+        for col, x in enumerate((40,310,390)):
+            for i, values in enumerate(rows):
+                if not (omit_middle and i == 3 and col == 2):
+                    put(x,130+i*16,values[col])
+        doc.save(path)
+    options = dict(slides=False, sheets=None, order=None, item_first=True, target=key(23),
+                   persistent=False, assessment_date=DAY)
+    with local_pages(str(path), options) as (_,_,render):
+        text, _, visual, image = render(0)
+        if image:
+            image.close()
+    assert visual == omit_middle and (image is not None) == omit_middle
+    if not omit_middle:
+        out = grade(cases, 23, [unit(text, file_name=path.name)], FakeAI())
+        assert out["score"] == -5
+
+
 def test_no_death_column_is_not_a_reason_to_defer(cases):
     text = ("한국산업안전보건공단 산업재해율 확인서\n기간|기업|동종동규모 평균\n"
             "2023년|0|0.10\n2024년|0.21|0.20\n2025년|0.33|0.30")
@@ -708,7 +762,7 @@ def test_structured_exam_column_precedes_incomplete_visual(cases):
     native = unit("건강보험공단 2026년\n성명|일반검진 실시여부|위암\n가**|수검완료|미수검\n나**|미수검|수검완료")
     visual = dict(native, kind="image", text="일반검진 실시여부: 수검완료")
     r = grade(cases, 18, [native, visual], FakeAI())
-    assert r["score"] == 0 and "기준 2명" in r["reason"] and "잠정" in r["reason"]
+    assert r["score"] == 0 and "기준 2명" in r["reason"] and "잠정" not in r["reason"]
 
 
 def test_job_prompt_sections_are_isolated(tmp_path):

@@ -197,6 +197,19 @@ def test_real_deduction_and_technical_error_survive():
         assert _score_text(why) == why
 
 
+def test_stored_scores_hide_old_provisional_phrases_without_losing_errors():
+    from contract_evaluation import _display_result
+    prefix = "일부 판독 실패 · 확인된 자료 기준 잠정 점수"
+    row = _display_result(dict(reason=prefix + " · 적용 배점 100 · 총 감점 5점",
+                               satisfied_requirements=[prefix, "R2 실시규정 · 적합"],
+                               missing_requirements=["파일 판독 실패 (ReadTimeout)"]))
+    assert row["reason"] == "적용 배점 100 · 총 감점 5점"
+    assert row["satisfied_requirements"] == ["R2 실시규정 · 적합"]
+    assert row["missing_requirements"] == ["파일 판독 실패 (ReadTimeout)"]
+    for suffix in (" · 잠정 점수", " · 대상 여부 미확정, 대상 가정 잠정 점수", " · 확인된 자료 기준 잠정 점수"):
+        assert _display_result(dict(reason="교육시간 부족" + suffix))["reason"] == "교육시간 부족"
+
+
 def test_extra_source_before_deduction(cases):
     docs = {"화재 시나리오":[1], "대피훈련 결과":[7]}
     result = grade(cases, 20, [unit("화재 시나리오")], Facts(docs),
