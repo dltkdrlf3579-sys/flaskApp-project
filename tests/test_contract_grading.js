@@ -26,9 +26,13 @@ args = dict(evaluation=dict(evaluation_id="CE-test", revision=1, edit_revision=1
                 completed=8, total=21, elapsed=1214, avg_image=12.3, avg_text=125.5, timeout=3,
                 retries=3, recovered=2, calls={"text":41,"image":117}, rate_wait=0, slot_wait=4, backoff=0)),
             evidence_inputs={1:[dict(id=3, download_url="/original", file_name="example.pdf")]},
-            attachments=[], item_results=[item, dict(item_id="EHS-16", max_score=3, score=None, status="not_applicable")])
+            attachments=[], item_results=[item, dict(item_id="EHS-16", max_score=3, score=None, status="not_applicable"),
+                dict(item_id="EHS-02", max_score=1, score=1, status="scored", evidence=["Policy"])])
 pages = {}
 with app.test_request_context("/"):
+    pages["register"] = render_template("contract-evaluation-register.html", is_popup=True, can_edit=True,
+        evaluation={}, evaluator=dict(name="TEST"), job=None, attachments=[], today_date="2026-12-26",
+        draft_scope="new", save_request_key="new-key", max_upload_size_mb=10, allowed_extensions=["pdf"])
     for mode in ("view", "edit"):
         args["can_edit"] = mode == "edit"
         args["job"]["status"] = "running"
@@ -59,6 +63,44 @@ with app.test_request_context("/"):
     pages["refreshed"] = render_template("includes/contract_evaluation_results.html", **args)
 print(json.dumps(pages, ensure_ascii=True))
 `;
+
+test('registration requires a title and a file but no partner', {skip: !channel}, async t => {
+    const {chromium} = require('playwright');
+    const pages = JSON.parse(execFileSync('python', ['-c', fixture], {cwd: root, encoding:'utf8'}));
+    const browser = await chromium.launch({channel, headless:true});
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const origin = 'http://127.0.0.1:59432';
+    const sent = [];
+    await page.route('**/*', route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === '/new') return route.fulfill({contentType:'text/html', body:pages.register});
+        if (url.pathname.endsWith('/uploads')) return route.fulfill({json:{success:true, upload_id:'upload-1'}});
+        if (url.pathname === '/api/contract-evaluations') {
+            sent.push(request.postDataBuffer().toString());
+            return route.fulfill({json:{success:true, redirect_url:'/done'}});
+        }
+        if (url.pathname === '/done') return route.fulfill({body:'ok'});
+        return route.abort();
+    });
+    await page.goto(origin+'/new');
+    assert.equal(await page.locator('label[for="ehs-company-name"] .required-mark').count(), 0);
+    await page.click('#save-button');
+    assert(await page.locator('#contract-name').evaluate(el => el.validity.valueMissing));
+    await page.fill('#contract-name', 'test');
+    await page.click('#save-button');
+    assert.match(await page.textContent('#form-error'), /첨부파일/);
+    assert.equal(sent.length, 0);
+    await page.setInputFiles('#contract-file-input', {name:'test.pdf',mimeType:'application/pdf',buffer:Buffer.from('sample')});
+    await page.click('#save-button');
+    await page.waitForURL('**/done*');
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /name="business_number"\r\n\r\n\r\n/);
+    assert.match(sent[0], /name="upload_ids"\r\n\r\nupload-1/);
+});
 
 test('reevaluation opens empty, selects visible rows and sends only selected active IDs', {skip: !channel}, async t => {
     const {chromium} = require('playwright');
@@ -169,19 +211,20 @@ test('grading polls preserve details and evidence opens without replacing the ev
             page.setDefaultTimeout(6000);
             await page.goto(origin + '/form');
             const evidence = page.locator('[data-detail-key="EHS-09:evidence"]');
-            const risk = page.locator('[data-detail-key="EHS-09:risk"]');
+            const policy = page.locator('[data-detail-key="EHS-02:evidence"]');
             const previous = await evidence.elementHandle();
             const activity = page.locator('[data-detail-key="calls-1"]');
             assert.match(await page.locator('.grading-activity').innerText(), /7 \/ 80/);
             await activity.locator('summary').click();
             await evidence.locator('summary').click();
-            await risk.locator('summary').click();
+            await policy.locator('summary').click();
             await previous.waitForElementState('hidden');
             assert(await activity.evaluate(e => e.open));
             assert.match(await activity.innerText(), /125\.5초/);
             assert(await evidence.evaluate(e => e.open));
-            assert(await risk.evaluate(e => e.open));
-            await risk.locator('summary').click();
+            assert.match(await evidence.innerText(), /Review/);
+            assert(await policy.evaluate(e => e.open));
+            await policy.locator('summary').click();
             await page.waitForSelector('#grading-panel[data-active="0"]');
             assert(await activity.evaluate(e => e.open));
             assert.match(await page.locator('.grading-activity').innerText(), /최대 동시 호출 20건/);
@@ -194,7 +237,7 @@ test('grading polls preserve details and evidence opens without replacing the ev
             }
             assert.equal(await page.locator('[data-item-id="EHS-16"] .sheet-score').innerText(), 'NA');
             assert(await evidence.evaluate(e => e.open));
-            assert(!await risk.evaluate(e => e.open));
+            assert(!await policy.evaluate(e => e.open));
             for (const link of await evidence.locator('a').all()) {
                 const url = await link.evaluate(a => a.href);
                 const [child] = await Promise.all([context.waitForEvent('page', {timeout: 6000}), link.click()]);

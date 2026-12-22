@@ -343,6 +343,8 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
     from types import SimpleNamespace
     from contract_evaluation_ai import pipeline
 
+    # A literal choice needs no model. A prose answer still goes through it.
+    answer = "하도사 비대상" if omit_form_row else "하도사 검토 의견은 비대상"
     class Reader(Model):
         forms = 0
 
@@ -351,7 +353,7 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
                 self.forms += 1
                 if omit_form_row:
                     return dict(rows=[])
-                return dict(rows=[dict(row=5, state="no", quote="하도사 비대상", selection="비대상", id="0")])
+                return dict(rows=[dict(row=5, state="no", quote=answer, selection="비대상", id="0")])
             response = super().read_facts(instruction, payload)
             for fact in response.get("facts", []):
                 fact["observed"] = ["R8.1" if fact["role"] == "photo" else "R8.2"]
@@ -362,7 +364,7 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
     keys = ["EHS-09"] if only_risk else ["EHS-09", "EHS-16", "EHS-17"]
     settings = dict(sheet[0], selected_ids=keys, routing_prompt="")
     docs = []
-    for fid, records in [("1", risk_records()), ("2", [row(3, "법적 대상 여부 확인서\n하도사 비대상")])]:
+    for fid, records in [("1", risk_records()), ("2", [row(3, "법적 대상 여부 확인서\n" + answer)])]:
         manifest = tmp_path / (fid + ".jsonl")
         manifest.write_text("\n".join(wire(dict(r, status="ok")) for r in records), encoding="utf-8")
         docs.append(dict(id=int(fid), file_id=fid, file_name=fid + ".pdf", file_sha256="a" * 64,
@@ -379,7 +381,7 @@ def test_legal_form_skips_r10_only_and_excludes_its_weight(sheet, tmp_path, monk
     monkeypatch.setattr(pipeline, "finish_run", lambda *a, **kw: None)
     monkeypatch.setattr(pipeline, "_save_item_result", lambda j, e, r: results.update({r["item_id"]: r}))
     assert pipeline.run_contract_evaluation_job(7, "sample") == "completed"
-    assert model.forms == 1 and model.risk == []
+    assert model.forms == (0 if omit_form_row else 1) and model.risk == []
     assert any("10/10" in p for p in progress)
     risk = results["EHS-09"]
     # Only R8 is documented. R10 is exempt. The other 75 points are absent.

@@ -4,11 +4,11 @@ import logging
 from time import monotonic
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from threading import Lock
 from typing import Any
 
-from .api_capacity import llm_parallelism
+from .api_capacity import MAX_PARALLELISM, llm_parallelism
 from .assessment_documents import prepare_document
 from .applicability import ITEM_ROWS, RISK_SUBCONTRACT, item_scope, read_declaration
 from .clients import InternalContractLlmClient, create_llm_client, create_text_extractor
@@ -23,7 +23,7 @@ from .timing import RequestTimes
 from .key_fields import image_instructions
 from .routing import filename_candidates, index_document, item_records, routing_summary
 from .run_store import (
-    check_cancelled, finish_run, image_call_reserver, job_write_connection, load_run_inputs,
+    check_cancelled, file_progress, finish_run, image_call_reserver, job_write_connection, load_run_inputs,
     RunOwnershipLost, runtime_settings,
 )
 from .settings import load_contract_ai_config, positive_int
@@ -74,7 +74,8 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     client = create_llm_client(config)
     concurrency = llm_parallelism(config)
     # Document preparation also does local I/O. Throttle HTTP separately at admission.
-    file_workers = min(80, positive_int(config, "CONTRACT_TEXT_EXTRACTOR", "file_parallelism", concurrency))
+    file_workers = min(MAX_PARALLELISM, positive_int(
+        config, "CONTRACT_TEXT_EXTRACTOR", "file_parallelism", concurrency))
     packet_width = min(concurrency, positive_int(config, "CONTRACT_LLM", "packet_parallelism", concurrency))
     progress_lock = Lock()
     completed = 0
@@ -99,11 +100,39 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         if getattr(extractor, "analysis_client", None):
             extractor.analysis_client.image_instructions = image_instructions(settings["classification_prompt"])
 
-    def process_file(attachment):
-        with timing.during("files"):
-            return read_file(attachment)
+    prepared_docs = {}
 
-    def read_file(attachment):
+    def process_file(attachment, attempt):
+        with timing.file(attempt):
+            file_progress("start")
+            if attempt.retry:
+                timing.add("file_retries")
+                logging.warning("계약평가 job=%s attachment=%s 정체 후 재시도 %d/%d",
+                                job_id, attachment["id"], attempt.retry, retry_count)
+            return read_file(attachment, attempt.retry)
+
+    def on_stall(attachment, step):
+        fid = str(attachment["id"])
+        stage = {"format": "형식 확인", "checksum": "파일 읽기", "cache": "기존 판독본 열기",
+                 "metadata": "파일 정보 저장", "render": "이미지 변환", "pdf": "PDF 페이지 처리",
+                 "excel": "엑셀 변환", "extract": "본문 추출", "route": "항목 분류", "save": "판독본 저장"}
+        message = f"{stage.get(step, '첨부 확인')} 중 {idle_seconds}초간 진행 없음"
+        if retry_count:
+            message += f" · 재시도 {retry_count}회 소진"
+        timing.add("stalled_files")
+        # An exhausted classifier can still supply the completed extraction.
+        doc = prepared_docs.get(fid)
+        if doc:
+            fallback = dict(doc, counts={**doc["counts"], "partial": 1},
+                            warnings=[message + " · 기존 판독본 사용", *doc.get("warnings", [])],
+                            filename_candidates=hints[fid] or sorted(bank.previous[fid]),
+                            unit_routes={}, secondary_routes={})
+            _upsert_document_success(job_id, evaluation_id, fallback)
+            return fallback
+        _upsert_document_failure(job_id, evaluation_id, attachment, message)
+        return None
+
+    def read_file(attachment, retry):
         nonlocal completed, reused
         check_cancelled()
         file_started = monotonic()
@@ -116,11 +145,18 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                                  attachment["id"] if starting else None)
 
         def progress(units):
-            report("extracting", f"{units}개 영역 판독" if units else "판독본 확인", not units)
+            file_progress("extract" if units else "inspect")
+            detail = f"{units}개 영역 판독" if units else "판독본 확인"
+            report("extracting", f"재시도 {retry}/{retry_count} · {detail}" if retry else detail, not units)
         progress(0)
+        fid = str(attachment["id"])
         try:
-            doc = prepare_document(extractor, attachment, evaluation_id,
-                                   settings["runtime"]["CONTRACT_TEXT_EXTRACTOR"], progress)
+            if retry and fid in prepared_docs:
+                doc = dict(prepared_docs[fid])
+            else:
+                doc = prepare_document(extractor, attachment, evaluation_id,
+                                       settings["runtime"]["CONTRACT_TEXT_EXTRACTOR"], progress)
+            file_progress("metadata")
             mime = doc.get("mime_type") or attachment.get("mime_type")
             if not attachment.get("file_sha256") or mime != attachment.get("mime_type"):
                 with job_write_connection(job_id) as conn:
@@ -137,17 +173,23 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         except RunOwnershipLost:
             raise
         except Exception as exc:
+            check_cancelled()
             logging.exception("계약평가 첨부 판독 실패: %s", attachment["id"])
             _upsert_document_failure(job_id, evaluation_id, attachment, str(exc))
             return None
+        file_progress("route")
+        prepared_docs[doc["file_id"]] = dict(doc)
         routing = hints.get(doc["file_id"], [])
         if not routing:
             routing = sorted(bank.previous[doc["file_id"]])
         if not routing and doc["file_id"] not in bank.forms:
             routing = bank.inferred().get(doc["file_id"], [])
+        check_cancelled()
         index_document(client, doc, routing, items, settings, limit)
+        file_progress("save")
         _upsert_document_success(job_id, evaluation_id, doc)
         with progress_lock:
+            check_cancelled()
             completed += 1
             reused += int(bool(doc.get("reused")))
         logging.info("계약평가 job=%s attachment=%s elapsed=%.2fs reused=%s stopped=%s",
@@ -254,12 +296,18 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         try:
             if needs_form and item["item_id"] in ITEM_ROWS:
                 scope = scope_for(item["item_id"])
-            if scope and scope[0] != "applicable":
+            if scope and scope[0] == "not_applicable":
                 result = dict(item_id=item["item_id"], item_name=item["item_name"], max_score=item["max_score"],
                               score=None, status=scope[0], evidence=scope[2], reason=scope[1],
                               satisfied_requirements=[], missing_requirements=[], confidence=None)
             else:
                 result = evaluate(item, scope)
+                if scope and scope[0] == "review_required" and result["status"] == "scored":
+                    # Without a confirmed exemption, score the submitted proof.
+                    # Do not assert a legal obligation or silently infer NA.
+                    result["missing_requirements"].append(scope[1])
+                    why = result["reason"].removeprefix(scope[1] + " · ")
+                    result["reason"] = why + " · 대상 여부 미확정, 대상 가정 잠정 점수"
         except RunOwnershipLost:
             raise
         except Exception as exc:
@@ -273,7 +321,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         if mode != "internal":
             result.update(status="review_required", score=None)
         if item["item_id"] == "EHS-18":
-            logging.info("계약평가 job=%s EHS-18 general-roster-v5 facts-v10 status=%s score=%s",
+            logging.info("계약평가 job=%s EHS-18 general-roster-v5 facts-v11 status=%s score=%s",
                          job_id, result["status"], result["score"])
         return result
 
@@ -284,6 +332,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
           PacketPool(concurrency, timing) as packets,
           SharedPool("contract-image", concurrency) as images,
           SharedPool("contract-file", file_workers) as files,
+          ExitStack() as retry_stack,
           ThreadPoolExecutor(max_workers=2) as lookup):
         extractor.image_pool = images
         if selective:
@@ -292,7 +341,18 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         def names():
             ambiguous = [a for a in attachments if str(a["id"]) in bank.anonymous]
             return dispatch(lookup, filename_candidates, client, ambiguous, settings.get("routing_prompt"), limit)
-        bank = DocumentBank(attachments, files, process_file, names, selective=selective)
+        idle_seconds = positive_int(config, "CONTRACT_EVALUATION_AI", "file_idle_seconds", 300)
+        retry_count = max(0, config.getint("CONTRACT_EVALUATION_AI", "file_retry_count", fallback=2))
+        retry_pools = {}
+        def retry_pool(number):
+            # Created under the document bank lock only after a real stall.
+            # Even a single blocked file worker must not starve its replacement.
+            if number not in retry_pools:
+                retry_pools[number] = retry_stack.enter_context(SharedPool(f"contract-file-retry-{number}", file_workers))
+            return retry_pools[number]
+        bank = DocumentBank(attachments, files, process_file, names, selective=selective,
+                            retry_count=retry_count, retry_pool=retry_pool,
+                            idle_seconds=idle_seconds, on_stall=on_stall if selective else None)
         form_task = dispatch(lookup, declaration) if needs_form else None
         if not selective:
             bank.get(list(bank.files))
@@ -310,7 +370,10 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     prepared = bank.ready()
     usable = any(d and d["extracted_char_count"] for d in prepared.values()) or (
         selective and len(prepared) < total)
-    review |= any(not d or set(d["counts"]) != {"ok"} for d in prepared.values())
+    # File warnings stay on the attachment. Only unresolved items need a
+    # review action once the requested scores have all been calculated.
+    if not selective:
+        review |= any(not d or set(d["counts"]) != {"ok"} for d in prepared.values())
     status = "review_required" if review else "completed"
     if not usable:
         status = "failed"
@@ -492,7 +555,7 @@ def _save_item_result(
                 result["satisfied_requirements"],
                 result["missing_requirements"],
                 result["confidence"],
-                "contract-ehs-facts-v10",
+                "contract-ehs-facts-v11",
             ),
         )
         conn.commit()

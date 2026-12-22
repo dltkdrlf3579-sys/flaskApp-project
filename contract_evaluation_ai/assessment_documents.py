@@ -15,12 +15,13 @@ from xml.etree import ElementTree
 from PIL import Image
 
 from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
-from .run_store import RunOwnershipLost
+from .run_store import RunOwnershipLost, file_progress
 
 
 def stream_sha256(stream):
     digest = hashlib.sha256()
     while chunk := stream.read(1024 * 1024):
+        file_progress()
         digest.update(chunk)
     return digest.hexdigest()
 
@@ -92,7 +93,9 @@ def inspect_saved_attachment(info):
     name = info["file_name"]
     stage = "저장본 형식 확인"
     try:
+        file_progress("format")
         detected = _validate_file_contents(path, Path(name).suffix[1:].lower())
+        file_progress("checksum")
         stage = "저장본 체크섬 확인"
         with path.open("rb") as stream:
             digest = stream_sha256(stream)
@@ -145,6 +148,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
         profile += image_profile(attachment["file_name"])[1]
     summary = None
     if marker.is_file():
+        file_progress("cache")
         try:
             saved = json.loads(marker.read_text(encoding="utf-8"))
             manifest = directory / Path(saved["manifest"]).name
@@ -157,6 +161,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
             pass
     reused = summary is not None
     if not reused:
+        file_progress("render")
         preview_dir = directory / "previews"
         preview_dir.mkdir(exist_ok=True)
         key = uuid4().hex
@@ -184,6 +189,7 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
                     path, attachment["file_name"], attachment.get("mime_type") or "",
                     attachment.get("description") or "", artifact_dir=preview_dir, source_format=detected
                 ), 1):
+                    file_progress("extract")
                     if unit["kind"] == "selection":
                         if not selection:
                             selection.update(grid=unit["grid"], batches=0, pages=0, skipped=0, fallback=0)
@@ -210,8 +216,10 @@ def prepare_document(extractor, attachment, evaluation_id, extraction_settings, 
                        montage=dict(selection),
                        size=manifest.stat().st_size, warnings=warnings, sampled=sampled)
         if set(counts) == {"ok"} and not sampled:
+            file_progress("manifest")
             tmp = directory / f"{key}.complete"
             tmp.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+            file_progress("manifest")
             tmp.replace(marker)
     return dict(attachment_id=int(attachment["id"]), file_id=str(attachment["id"]),
                 file_name=attachment["file_name"], file_path=str(path), file_sha256=digest, file_size=size,
@@ -226,6 +234,7 @@ def evidence_records(documents, *, include_empty_previews=False):
         header, last, series = "", 0, None
         with Path(doc["extracted_text_path"]).open(encoding="utf-8") as stream:
             for line in stream:
+                file_progress()
                 unit = json.loads(line)
                 page = re.match(r"(page|xl-print)-(\d+)-", unit["unit_key"])
                 context = ""
@@ -248,7 +257,7 @@ def evidence_records(documents, *, include_empty_previews=False):
                     last, series = number, section
                 if unit["status"] != "failed" and (unit["text"].strip() or
                                                      (include_empty_previews and unit.get("preview"))):
-                    yield dict(source=unit["unit_key"], unit_key=unit["unit_key"], kind=unit["kind"],
+                    yield dict(source=unit["unit_key"], unit_key=unit["unit_key"], kind=unit["kind"], status=unit["status"],
                                context=context,
                                location=unit["location"], text=unit["text"], preview=unit.get("preview"),
                                reference_only=bool(unit.get("reference_only")),

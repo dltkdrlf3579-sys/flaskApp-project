@@ -1,4 +1,5 @@
 """One run, one future per attachment. An item opens its next source only on demand."""
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from contextvars import copy_context
 from threading import Lock
 import re
@@ -6,6 +7,8 @@ import re
 from .applicability import _form_title
 from .guide import compact, guide_ids, supplementary_ids
 from .quick_checks import SINGLE
+from .run_store import check_cancelled, file_scope
+from .timing import FileProgress
 
 
 def dispatch(pool, fn, *args):
@@ -34,7 +37,7 @@ IMAGE_PROFILES = {
 def image_profile(name):
     """Use the same version for the saved manifest and the per-image response."""
     if form_name(name):
-        return None, "-scope-detail-v3"
+        return None, "-scope-detail-v4"
     if is_combined(name):
         return None, ""
     ids = guide_ids(name)
@@ -71,12 +74,20 @@ def previous_keys(attachment):
 
 
 class DocumentBank:
-    def __init__(self, attachments, pool, process, hints, *, selective):
+    def __init__(self, attachments, pool, process, hints, *, selective, idle_seconds=300, on_stall=None,
+                 retry_count=0, retry_pool=None):
         self.files = {str(a["id"]): a for a in attachments}
         self.lock = Lock()
         self.pool = pool
         self.process = process
         self.pending = {}
+        self.idle_seconds = idle_seconds
+        self.on_stall = on_stall
+        self.retry_count = retry_count
+        self.retry_pool = retry_pool
+        self.attempt_pool = {}
+        self.progress = {k: FileProgress(k) for k in self.files}
+        self.stalled = {}
         self.selective = selective
         self.hints = hints
         self._inferred = None
@@ -97,17 +108,73 @@ class DocumentBank:
         # No filename LLM call at all on a successful, already named selection.
         with self.lock:
             if self._inferred is None:
-                self._inferred = self.hints()
+                # One shared lookup must not inherit one late file's cancellation.
+                with file_scope(None):
+                    self._inferred = self.hints()
             pending = self._inferred
         return pending.result()
 
+    def _start(self, k, pool, retry):
+        progress = FileProgress(k, retry)
+        self.progress[k] = progress
+        self.attempt_pool[k] = pool
+        # Bind the attempt at submission. A delayed thread must never borrow
+        # the cancellation token of its successor.
+        self.pending[k] = dispatch(pool, self.process, self.files[k], progress)
+
     def get(self, ids):
+        ids = list(ids)
         with self.lock:
             for k in ids:
                 if k not in self.pending:
-                    self.pending[k] = dispatch(self.pool, self.process, self.files[k])
-            tasks = [(k, self.pending[k]) for k in ids]
-        return {k: task.result() for k, task in tasks}
+                    self._start(k, self.pool, 0)
+        # Do not tie every item to the slowest secondary candidate forever.
+        # Time since a real step, not since submit. API calls run on other
+        # threads and report activity against this same file.
+        if self.on_stall:
+            self._wait_for_files(ids)
+        return {k: self._resolve(k) for k in ids}
+
+    def _wait_for_files(self, ids):
+        while True:
+            check_cancelled()
+            with self.lock:
+                remaining = {self.pending[k]: k for k in ids if k not in self.stalled and not self.pending[k].done()}
+            if not remaining:
+                return
+            _, pending = wait(remaining, timeout=min(2, self.idle_seconds), return_when=FIRST_COMPLETED)
+            for task in pending:
+                k = remaining[task]
+                with self.lock:
+                    if self.pending[k] is not task or k in self.stalled or task.done():
+                        continue
+                    check_cancelled()
+                    progress = self.progress[k]
+                    pool = self.attempt_pool[k]
+                    stranded = progress.step == "queued" and (self.stalled or any(
+                        p.retry for p in self.progress.values())) and not any(
+                        not t.done() and self.attempt_pool[i] is pool and i not in self.stalled and self.progress[i].step != "queued"
+                        for i, t in self.pending.items())
+                    if not progress.expire(self.idle_seconds, stranded=stranded):
+                        continue
+                    pool.detach(task)
+                    if progress.retry < self.retry_count:
+                        retry = progress.retry + 1
+                        self._start(k, self.retry_pool(retry), retry)
+                        continue
+                    fallback = self.stalled[k] = Future()
+                try:
+                    fallback.set_result(self.on_stall(self.files[k], progress.step))
+                except BaseException as exc:
+                    fallback.set_exception(exc)
+                    raise
+
+    def _resolve(self, k):
+        # All callers use the same result even if a late task notices the
+        # cancellation and exits before the fallback has finished saving.
+        with self.lock:
+            selected = self.stalled.get(k, self.pending[k])
+        return selected.result()
 
     def ordered(self, ids):
         return [k for k in self.files if k in ids]
@@ -157,7 +224,8 @@ class DocumentBank:
 
     def ready(self):
         with self.lock:
-            return {k: t.result() for k, t in self.pending.items() if t.done()}
+            keys = [k for k, t in self.pending.items() if t.done() or k in self.stalled]
+        return {k: self._resolve(k) for k in keys}
 
     def missing_submission(self, key, opened):
         """Called only after a positive declaration. Never penalise an unreadable candidate."""

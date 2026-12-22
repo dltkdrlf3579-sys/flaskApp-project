@@ -101,7 +101,8 @@ _LABEL = {
     6: r"특수건강(?:진단|검진)",
 }
 _FIELD = r"(?:[|:·=*-]|[A-Z]{1,3}\d+=)*"
-_STATUTE = r"(?:(?:산업안전보건법|산안법)?(?:시행(?:령|규칙))?\[?별표(?:제)?\d+(?:[~∼～–-]\d+)?\]?)?"
+_STATUTE = (r"(?:[(\[]?(?:산업안전보건법|산안법)?(?:시행(?:령|규칙))?[(\[]?"
+            r"별표(?:제)?\d+(?:[~∼～–-]\d+)?[)\]]{0,2})?")
 _MARK = r"(?:☑|☒|✓|✔|■|●|\[[vV✓✔xX]\])"
 _EMPTY = r"(?:☐|□|○|\[\])"
 _SELECTION = re.compile(
@@ -186,11 +187,24 @@ def _explicit_choices(record):
                         evidence["condition"] += " · " + _SERVICE_NOTE
                     yield key, (detail, (), evidence)
                     continue
-            # Row 1 is preprinted as '대상'. Training codes require the full entry.
-            if state == "yes" and (key == 4 or (key == 1 and not result["mark"])):
+            # Row 1 is preprinted as '대상'. A single choice on row 4 is
+            # sufficient even when the supplier did not add training codes.
+            if state == "yes" and key == 1 and not result["mark"]:
                 continue
+            numbers = ()
+            if key == 4 and state == "yes":
+                # Stop before another row, instructions or cited legislation.
+                segment = re.split(r"예시|별표|작성방법|(?:[1-6][.)]?\|)?(?:하도|재하도|특수건강)",
+                                   tail[:180], maxsplit=1)[0]
+                if not result["mark"] and re.match(r"(?:\([^)]*\))?[/|,·]*(?:비대상|대상)", segment):
+                    continue
+                codes = re.match(r"[|:·(]*(?:세부검토결과[|:]*)?((?:제?\d+(?:호)?[,，·~～–-])*제?\d+호)", segment)
+                if codes:
+                    numbers = _training_numbers(codes[1])
+                    if numbers:
+                        end = indices[result.end() + codes.end() - 1] + 1
             evidence = _evidence(record, original[start:end])
-            yield key, (state, (), evidence)
+            yield key, (state, numbers, evidence)
 
 
 def _example(text, start):
@@ -317,6 +331,8 @@ def read_declaration(documents, client, prompt, limit, company, extractor=None, 
     instruction = (prompt + "\n1~3행은 직책, 검토 결과와 세부 검토 결과를 같은 행에서 확인한다. "
                    "사유와 표시가 다르면 사유도 포함해 원문 그대로 인용한다. 괄호, 표 구분 기호와 열을 생략하거나 "
                    "다른 행과 섞지 않는다. 2행 안전관리자와 3행 보건관리자는 각각 읽는다. "
+                   "4행 특별안전보건교육과 6행 특수건강검진은 검토 결과가 대상 또는 비대상 하나면 그 값으로 판정한다. "
+                   "세부 검토 결과 공란이나 특별교육 호수 누락은 미확인이 아니다. 호수는 있는 경우만 옮긴다. "
                    "5행 하도사는 선택한 대상 여부와 DS 계약 관련 세부 검토 결과를 같은 행에서 함께 인용한다."
                    "\n평가 업체: " + _wire(company))
     budget = limit - len(instruction.encode("utf-8")) - 512
@@ -324,7 +340,12 @@ def read_declaration(documents, client, prompt, limit, company, extractor=None, 
         raise ValueError("법적 대상 여부 확인서 판독 요청 한도가 부족합니다.")
     records = list(_declaration_records(documents, company or {}, rows))
     rows.found = bool(records)
-    batches = _pack((r for r in records if r["text"].strip()), budget)
+    # Keep the actual source span. A model paraphrase must not override
+    # an unambiguous choice or make every dependent item wait on the API.
+    explicit = [(record, key, decision) for record in records for key, decision in _explicit_choices(record)]
+    resolved = {k for _, k, _ in explicit}
+    batches = () if wanted and set(wanted) <= resolved else _pack(
+        (r for r in records if r["text"].strip()), budget)
     for batch, payload, response in _read_batches(client, instruction, batches, rows):
         for entry in response["rows"]:
             if not isinstance(entry, dict):
@@ -379,23 +400,20 @@ def read_declaration(documents, client, prompt, limit, company, extractor=None, 
                         numbers = _training_numbers(detail)
                     numbers = tuple(sorted(set(numbers) | set(_training_numbers(value))))
             rows.setdefault(key, []).append((state, numbers, _evidence(record, quote)))
-    for record in records:
-        for key, decision in _explicit_choices(record):
-            entries = rows.setdefault(key, [])
-            # Retain conflicting selections. Do not turn a failed verification
-            # of an individual role into an automatic exemption.
-            if not any(note in decision[2]["condition"] for note in (_SERVICE_NOTE, _DS_NOTE)) and any(
-                    e["file_id"] == record["file_id"] and e["unit_key"] == record["unit_key"]
-                    and (s == decision[0] or (s == "unclear" and key not in (1, 2, 3, 5)))
-                    for s, _, e in entries):
-                continue
-            entries.append(decision)
+    for record, key, decision in explicit:
+        entries = rows.setdefault(key, [])
+        if not any(note in decision[2]["condition"] for note in (_SERVICE_NOTE, _DS_NOTE)) and any(
+                e["file_id"] == record["file_id"] and e["unit_key"] == record["unit_key"]
+                and s == decision[0] and set(decision[1]) <= set(codes)
+                for s, codes, e in entries):
+            continue
+        entries.append(decision)
     if rows.get(5):
         corrected = {(e["file_id"], e["location"]) for _, _, e in rows[5] if _DS_NOTE in e["condition"]}
         rows[5] = [(s, n, e) for s, n, e in rows[5]
                    if (e["file_id"], e["location"]) not in corrected or _DS_NOTE in e["condition"]]
     if extractor is not None:
-        for group in ({1, 2, 3}, {5}):
+        for group in ({1, 2, 3, 4, 6}, {5}):
             if group.intersection(wanted):
                 _recheck_preview(rows, documents, records, extractor, group.intersection(wanted))
     if rows.get(1):
@@ -419,16 +437,9 @@ def item_scope(item_id, rows):
         evidence.extend(e for _, _, e in entries if e and e not in evidence)
         decisions = {(state, nums) for state, nums, _ in entries}
         state, nums = next(iter(decisions)) if len(decisions) == 1 else ("unclear", ())
-        if key == 4 and entries and all(s == "yes" and n for s, n, _ in entries):
-            by_file = {}
-            for _, codes, source in entries:
-                by_file.setdefault(source["file_id"], set()).update(codes)
-            groups = {tuple(sorted(codes)) for codes in by_file.values()}
-            if len(groups) == 1:
-                state, nums = "yes", groups.pop()
-        missing_numbers = key == 4 and state == "yes" and not nums
-        if missing_numbers:
-            state = "unclear"
+        if key == 4 and entries and all(s == "yes" for s, _, _ in entries):
+            state = "yes"
+            nums = tuple(sorted({n for _, codes, _ in entries for n in codes}))
         statuses.append(state)
         label = {"unclear": "검토 결과 확인 필요", "yes": "대상", "no": "비대상"}[state]
         if key == 1 and state == "no" and any(_SERVICE_NOTE in e.get("condition", "") for _, _, e in entries):
@@ -450,8 +461,6 @@ def item_scope(item_id, rows):
             label = "대상·비대상 표시가 서로 다름"
         if state == "unclear" and key == 5 and getattr(rows, "recheck_failure", ""):
             label += f" (이미지 재판독 실패 · {rows.recheck_failure})"
-        if missing_numbers:
-            label = "대상 (특별교육 대상 호수 확인 필요)"
         if nums:
             label += " (" + ", ".join(f"제{n}호" for n in nums) + ")"
         descriptions.append(f"{LABELS[key]} {label}")

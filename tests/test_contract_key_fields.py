@@ -109,7 +109,8 @@ def test_bad_declaration_row_does_not_discard_other_decisions(tmp_path):
                             Reader(), "test", 16000, {})
     assert item_scope("EHS-16", rows)[0] == item_scope("EHS-17", rows)[0] == "not_applicable"
     assert "제4호" in item_scope("EHS-15", rows)[1]
-    assert item_scope("EHS-19", rows)[0] == "review_required"
+    # The literal single choice beats a model that copied only '대상' from '비대상'.
+    assert item_scope("EHS-19", rows)[0] == "not_applicable"
 
 
 def test_same_page_mark_resolves_printed_choices_but_not_conflicts():

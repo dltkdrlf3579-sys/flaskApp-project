@@ -431,7 +431,8 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
         extra.append(f"{year}년 병원 보완 {n}건")
         proof.append(source(row, "공단 미반영 병원 보완", f"{year}년 추가 {n}명"))
     passed = completed * 10 >= base * 9
-    if not passed and (len(done) < 2 or incomplete or (completed + unknown) * 10 >= base * 9):
+    if not passed and (latest not in done or (completed + unknown) * 10 >= base * 9
+                       or any(y not in done for y in totals)):
         return review(f"{basis} 중 수검완료 {completed}건 확인 · 추가 수검 내역에 따라 90% 판정이 달라질 수 있음")
     counts = " + ".join([f"{y}년 {done[y]}건" for y in sorted(done)] + extra)
     pct = Decimal(min(completed, base)) * 100 / base
@@ -439,4 +440,6 @@ def evaluate(item, records, as_of, *, incomplete=False, primary_only=False):
     reason = f"{basis} · {counts} · 총 {completed}건 · 실시율 {pct:.2f}%{cap}"
     if not passed:
         reason += " (90% 미만)"
+        if incomplete or len(done) < 2:
+            reason += " · 확인된 자료 기준 잠정 점수"
     return awarded(item, reason, proof, int(passed)) or review("평가표 허용 점수 확인 필요")

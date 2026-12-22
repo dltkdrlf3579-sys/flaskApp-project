@@ -25,13 +25,13 @@ from io import BytesIO
 from PIL import Image, ImageOps
 
 from .document_extraction import _xlsx_media_locations
-from .api_capacity import llm_parallelism
+from .api_capacity import MAX_PARALLELISM, llm_parallelism
 from .certificates import period
 from .guide import guide_ids
 from .quick_checks import SINGLE, single_proof, eligible, training_cues
 from .item_plan import is_combined, form_name, image_profile
 from . import montage
-from .run_store import RunOwnershipLost, check_cancelled
+from .run_store import RunOwnershipLost, check_cancelled, file_progress
 from .settings import ALLOWED_EXTENSIONS, positive_int
 
 
@@ -191,8 +191,8 @@ class EvidenceReader:
         self.image_side = positive_int(self.config, SECTION, "image_tile_side", 2400)
         self.calls = 0
         self.max_run_calls = max(0, self.config.getint(SECTION, "max_api_calls_per_run", fallback=0))
-        self.parallelism = min(80, positive_int(self.config, SECTION, "image_parallelism",
-                                                max(4, llm_parallelism(self.config))))
+        self.parallelism = min(MAX_PARALLELISM, positive_int(
+            self.config, SECTION, "image_parallelism", max(4, llm_parallelism(self.config))))
         self.digest_locks = {}
         self.digest_guard = threading.Lock()
         self.source_name = ""
@@ -481,6 +481,7 @@ class EvidenceReader:
             except Exception as exc:
                 failure = f"이미지 API 판독 실패 ({type(exc).__name__})"
             if text and not failure:
+                check_cancelled()
                 _atomic_write(cache, text.encode("utf-8"))
         if text:
             yield from self._text(request.key, request.location, "image", text, preview=request.preview,
@@ -511,7 +512,7 @@ class EvidenceReader:
                             warning="렌더링된 쪽수와 원본 슬라이드 수가 달라 쪽 위치를 대조해야 합니다.")
                 slides = False
             for index in range(total):
-                check_cancelled()
+                file_progress("pdf")
                 number = slide_numbers[index] if slides and slide_numbers else index + 1
                 key = f"page-{number}"
                 location = f"슬라이드 {number}" if slides else f"{number}쪽"
@@ -592,6 +593,8 @@ class EvidenceReader:
                             yield unit
                     if image and not self.persistent:
                         raster.unlink(missing_ok=True)
+                except RunOwnershipLost:
+                    raise
                 except Exception as exc:
                     yield _unit(f"{key}-failure", location, "render", status="failed",
                                 warning=f"페이지 처리 실패 ({type(exc).__name__})")
@@ -694,6 +697,7 @@ class EvidenceReader:
 
         if native:
             with _excel_slot:
+                file_progress("excel")
                 converted = excel_to_pdf(path, self.temp_dir, self.config)
         else:
             try:
@@ -702,6 +706,7 @@ class EvidenceReader:
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as first:
                 try:
                     with _excel_slot:
+                        file_progress("excel")
                         converted = excel_to_pdf(path, self.temp_dir, self.config)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as second:
                     yield _unit("xl-print", "통합문서", "render", status="partial",

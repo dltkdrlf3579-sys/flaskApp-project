@@ -133,3 +133,252 @@ def test_ds_scope_overrides_same_page_short_answer_and_excludes_only_r10(tmp_pat
     model = Facts({"개선대책":dict(observed=["R7.1"])})
     out = grade(cases,9,[unit("개선대책")],model,_r10_scope=scope)
     assert "적용 배점 90" in out["reason"] and out["score"] == Decimal("1.25")
+
+
+@pytest.mark.parametrize("code", ["", "제3호, 제12호", "제3~5호"])
+def test_form_single_choice_needs_no_details_or_model(tmp_path, code):
+    class NoModel:
+        def read_facts(self, *a):
+            pytest.fail("unnecessary model call")
+    text = ("4 | 특별안전보건교육 | 산업안전보건법시행규칙 (별표5) | 대상 | " + code +
+            "\n6 | 특수건강검진 | 산업안전보건법시행규칙 별표22 | 대상 |")
+    rows = read_declaration([_form(tmp_path, text)], NoModel(), "", 16000, {}, wanted={4, 6})
+    for n in (15, 19):
+        state, reason, links = item_scope(key(n), rows)
+        assert state == "applicable" and links[0]["evidence_summary"] in text
+        assert ("제3호" in reason) == (n == 15 and bool(code))
+    if "~" in code:
+        assert "제4호" in item_scope(key(15), rows)[1]
+
+
+def test_unselected_training_choices_are_not_an_answer(tmp_path):
+    for row in ("대상(00호, 00호) /비대상", "□ 대상 □ 비대상", "대상 / 비대상"):
+        rows = read_declaration([_form(tmp_path, "특별안전보건교육 | " + row)],
+                                MissingRow(), "", 16000, {}, wanted={4})
+        assert item_scope(key(15), rows)[0] == "review_required"
+
+
+def test_recheck_special_education_and_health_in_one_image(tmp_path):
+    from configparser import ConfigParser
+    from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor
+    class Vision:
+        mode = "internal"
+        def analyze(self, path, name, mime, context):
+            assert context["source"] == "role_recheck"
+            context["_before_attempt"]()
+            return dict(status="ok", markdown="4 | 특별안전보건교육 | 대상 |\n6 | 특수건강진단 | 비대상 |")
+    folder = tmp_path / "previews"
+    folder.mkdir()
+    (folder/"page-2.png").write_bytes(b"test")
+    ex = HybridDocumentTextExtractor(ConfigParser(), Vision())
+    doc = _form(tmp_path, "검토 결과", preview="page-2.png")
+    rows = read_declaration([doc], MissingRow(), "", 16000, {}, ex, {4, 6})
+    assert ex.run_image_calls == 1
+    assert item_scope(key(15), rows)[0] == "applicable"
+    assert item_scope(key(19), rows)[0] == "not_applicable"
+
+
+@pytest.mark.parametrize("n,q,tags,points", [
+    (2, "안전 최우선", [1], 0),
+    (4, "대표자 날인 점검결과 Y", ["1", 3, 66], 2),
+    (6, "안전보건관리책임자 선임장", "1", .5),
+    (8, "안전관리자 교육수료증", [2], .5),
+    (10, "조직도상 책임자", [1], 0),
+    (11, "관리감독자 점검 계획", [], 0),
+    (15, "특별안전보건교육 16시간 이수", 1, 1),
+    (16, "적격수급업체 선정 실적", [1], 1),
+    (17, "합동점검 완료", [2], 0),
+    (20, "화재 시나리오 대피훈련 실적", [1,7], 1),
+])
+def test_any_confirmed_deduction_survives_partial_file(cases,n,q,tags,points):
+    out = assess(cases, n, [unit(q)], Facts({q:tags}), incomplete=True)
+    assert out["status"] == "scored" and out["score"] == points and "잠정" in out["reason"], out
+
+
+@pytest.mark.parametrize("form", ["특별안전보건교육 대상\n특수건강검진 대상", "법적 대상 여부 확인서"])
+def test_unclear_scope_does_not_veto_actual_submissions(monkeypatch, tmp_path, cases, form):
+    q = "특별안전보건교육 16시간 이수"
+    names = [("법적대상확인서.pdf",[form]),("특별안전보건교육.pdf",[q]),
+             ("특수건강검진.pdf",["예시병원 특수건강진단 결과표 실시인원 8명"])]
+    run, _, saved, _ = setup_run(monkeypatch, tmp_path, cases, names, [15,19], model=Facts({q:[1]}))
+    assert run() == "completed"
+    for n in (15,19):
+        assert saved[key(n)]["score"] == 1
+        assert ("대상 가정" in saved[key(n)]["reason"]) == ("법적" in form)
+
+
+def test_three_stalled_files_do_not_hold_results_or_overwrite_on_return(monkeypatch, tmp_path, cases):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from contract_evaluation_ai import pipeline
+    from test_contract_item_first import POLICY
+
+    gate = Event()
+    released = [Event() for _ in range(3)]
+    def block(i):
+        if i < 3:
+            try:
+                assert gate.wait(10)
+            finally:
+                released[i].set()
+    names = [(f"첨부{i}.pdf", ["unknown"]) for i in range(3)] + [
+        ("안전보건경영방침.pdf", POLICY), ("관리감독자 선임증.pdf", ["관리감독자 선임증"])]
+    run, calls, saved, _ = setup_run(monkeypatch, tmp_path, cases, names, [2,7,11,20], before=block)
+    cfg = pipeline.load_contract_ai_config()
+    cfg["CONTRACT_EVALUATION_AI"] = {"file_idle_seconds":"1", "file_retry_count":"0"}
+    failed, written = [], []
+    monkeypatch.setattr(pipeline, "_upsert_document_failure", lambda j,e,a,msg: failed.append(a["id"]))
+    monkeypatch.setattr(pipeline, "_upsert_document_success", lambda j,e,d: written.append(d["id"]))
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(run)
+        try:
+            assert job.result(timeout=6) == "review_required"
+            assert saved[key(2)]["score"] == 1 and saved[key(7)]["score"] == .5
+            assert saved[key(11)]["score"] is None and saved[key(20)]["score"] is None
+            assert sorted(failed) == [0,1,2] and not gate.is_set()
+        finally:
+            gate.set()
+        assert all(e.wait(2) for e in released)
+    assert sorted(written) == [3,4] and all(c == 1 for c in calls.values())
+
+
+@pytest.mark.parametrize("blocked", [1, 2])
+def test_only_stalled_attachment_retries_with_one_worker(monkeypatch, tmp_path, cases, blocked):
+    from threading import Event
+    from contract_evaluation_ai import pipeline
+    from test_contract_item_first import POLICY
+    release = Event()
+    late = [Event() for _ in range(blocked)]
+    written = []
+    def block(i):
+        attempt = calls[i]
+        if i == 1 and attempt <= blocked:
+            try:
+                assert release.wait(12)
+            finally:
+                late[attempt - 1].set()
+    names = [("안전보건경영방침.pdf", POLICY), ("관리감독자 선임증.pdf", ["관리감독자 선임증"])]
+    run, calls, saved, _ = setup_run(monkeypatch, tmp_path, cases, names, [2,7], before=block)
+    cfg = pipeline.load_contract_ai_config()
+    cfg["CONTRACT_EVALUATION_AI"] = {"file_idle_seconds":"1"}
+    cfg["CONTRACT_TEXT_EXTRACTOR"]["file_parallelism"] = "1"
+    monkeypatch.setattr(pipeline, "_upsert_document_success", lambda j,e,d: written.append(d["id"]))
+    try:
+        run()
+        assert calls == {0:1, 1:blocked + 1}
+        assert saved[key(2)]["score"] == 1 and saved[key(7)]["score"] == .5
+    finally:
+        release.set()
+    assert all(e.wait(2) for e in late)
+    assert sorted(written) == [0,1]
+
+
+def test_same_file_waiters_share_retry_and_late_writer_is_cancelled():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+    from contract_evaluation_ai.item_plan import DocumentBank
+    from contract_evaluation_ai.run_store import RunOwnershipLost, file_progress
+    from contract_evaluation_ai.shared_pool import SharedPool
+    from contract_evaluation_ai.timing import RequestTimes
+
+    metrics = RequestTimes()
+    start = Barrier(5, timeout=5)
+    release, rejected = Event(), Event()
+    attempts = []
+    def read(attachment, progress):
+        with metrics.file(progress):
+            file_progress("render")
+            attempts.append(progress.retry)
+            if not progress.retry:
+                assert release.wait(6)
+                try:
+                    file_progress("save")
+                except RunOwnershipLost:
+                    rejected.set()
+                    raise
+            return "current"
+
+    with SharedPool("test-file", 1) as pool, SharedPool("test-retry", 1) as retry:
+        bank = DocumentBank([dict(id=1, file_name="test.pdf")], pool, read, None, selective=True,
+                            idle_seconds=.1, retry_count=2, retry_pool=lambda _: retry,
+                            on_stall=lambda *args: pytest.fail("unexpected fallback"))
+        def lookup():
+            start.wait()
+            return bank.get(["1"])
+        with ThreadPoolExecutor(5) as readers:
+            try:
+                tasks = [readers.submit(lookup) for _ in range(5)]
+                assert all(task.result(4) == {"1":"current"} for task in tasks)
+            finally:
+                release.set()
+        assert rejected.wait(2)
+        assert attempts == [0,1] and bank.ready() == {"1":"current"}
+
+
+def test_dead_classifier_reuses_extracted_document(monkeypatch, tmp_path, cases):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from contract_evaluation_ai import pipeline
+    from test_contract_item_first import POLICY
+    gate = Event()
+    run, calls, saved, _ = setup_run(monkeypatch, tmp_path, cases, [("안전보건방침.pdf", POLICY)], [2])
+    pipeline.load_contract_ai_config()["CONTRACT_EVALUATION_AI"] = {"file_idle_seconds":"1","file_retry_count":"1"}
+    attempts = []
+    monkeypatch.setattr(pipeline,"index_document",lambda *a: attempts.append(1) or gate.wait(10))
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(run)
+        try:
+            assert job.result(timeout=6) == "completed"
+            assert len(attempts) == 2 and calls == {0:1}
+            assert saved[key(2)]["score"] == 1
+        finally:
+            gate.set()
+
+
+def test_file_activity_and_requests_protect_long_jobs(monkeypatch):
+    from contract_evaluation_ai import timing
+    from contract_evaluation_ai.run_store import file_request, file_progress, check_cancelled, RunOwnershipLost
+    tick = [0]
+    monkeypatch.setattr(timing, "monotonic", lambda: tick[0])
+    metrics = timing.RequestTimes(80,8,21)
+    progress = timing.FileProgress(52)
+    with metrics.file(progress):
+        file_progress("pdf")
+        with file_request():
+            tick[0] += 1200
+            assert not progress.expire(300)
+        for _ in range(20):
+            tick[0] += 280
+            assert not progress.expire(300)
+            file_progress("extract")
+        tick[0] += 301
+        assert metrics.summary()["file_steps"]["52"] == {"step":"extract","idle":301,"busy":0}
+        assert progress.expire(300)
+        assert metrics.summary()["files"] == 0
+        with pytest.raises(RunOwnershipLost):
+            check_cancelled()
+    check_cancelled()
+
+
+def test_expired_file_does_not_hold_nested_image_pool():
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from contract_evaluation_ai.shared_pool import SharedPool
+    from contract_evaluation_ai.timing import FileProgress
+    from contract_evaluation_ai.run_store import file_scope
+    release, started = Event(), Event()
+    def image():
+        started.set()
+        release.wait(6)
+    def run():
+        progress = FileProgress(1)
+        with SharedPool("test-late-image", 1) as shared:
+            with file_scope(progress):
+                shared.submit(image)
+                assert started.wait(2)
+                progress.expired.set()
+    with ThreadPoolExecutor(1) as jobs:
+        try:
+            jobs.submit(run).result(timeout=4)
+        finally:
+            release.set()

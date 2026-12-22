@@ -15,8 +15,11 @@ from .settings import positive_int
 from .run_store import check_active_request, check_cancelled
 
 
+MAX_PARALLELISM = 100
+
+
 def llm_parallelism(config):
-    return min(80, positive_int(config, "CONTRACT_LLM", "parallelism", 1),
+    return min(MAX_PARALLELISM, positive_int(config, "CONTRACT_LLM", "parallelism", 1),
                positive_int(config, "CONTRACT_LLM", "calls_per_minute", 25))
 
 
@@ -66,7 +69,7 @@ class SharedApiCapacity:
         self.quota_key = int.from_bytes(digest[:8], "big", signed=True)
         self.pressure = _GatewayPressure.for_group(self.quota_key)
         self.slot_group = int.from_bytes(digest[:4], "big") & 0x7fffffff
-        self.parallelism = parallelism
+        self.parallelism = min(MAX_PARALLELISM, parallelism)
         self.calls_per_minute = calls_per_minute
         self.condition = threading.Condition()
         # One connection per client with in-flight requests, including concurrent image threads.
@@ -134,6 +137,7 @@ class SharedApiCapacity:
         locked_slot = None
         try:
             check_active_request(conn)
+            conn.execute("SET LOCAL lock_timeout = '30s'")
             # Serialize only admission for this group. No transaction stays open during HTTP.
             conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (self.quota_key,))
             conn.execute(

@@ -271,7 +271,8 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         assert stage("묶음.zip", originals[0]).status_code == 400
         create = {"title": "모의 평가", "upload_ids": [r.json["upload_id"] for r in uploads],
                   "request_key": str(uuid4())}
-        assert client.post(base, data=create).status_code == 400
+        assert client.post(base, data=dict(create, title=" ")).status_code == 400
+        assert client.post(base, data=dict(create, upload_ids=[])).status_code == 400
         assert client.post(base, data=dict(create, business_number="999-99-99999")).status_code == 400
         create.update(business_number="012-34-56789", company_name="잘못 입력된 이름")
         with get_db_connection() as database:
@@ -569,13 +570,37 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
                                     (mixed_id,)).fetchone()["status"] == "cleanup_pending"
         assert worker.cleanup_deleted_evaluations(upload_settings) == 0
         assert not original_pptx.exists() and unowned.read_bytes() == b"keep"
-        recreated = client.post(base, data={"title":"재등록", "business_number":"012-34-56789",
+        recreated = client.post(base, data={"title":"재등록",
                                 "files": (BytesIO(originals[0]), "첨부00.xlsx")})
         assert recreated.status_code == 201 and recreated.json["evaluation_id"] not in (evaluation, mixed_id)
         stop_url = base + "?stop_grading=1"
         queued = recreated.json["evaluation_id"]
         assert client.delete(stop_url, json={queued: 1}).status_code == 200
         assert worker._claim_next_job() is None
+
+        # Registration, automatic evaluation and later edits work without a partner.
+        unassigned = client.post(base, data={"title":"업체 미선택", "business_number":"  ",
+                                 "files": (BytesIO(originals[0]), "증빙.xlsx")})
+        assert unassigned.status_code == 201
+        unassigned_id = unassigned.json["evaluation_id"]
+        edit_url = f"{base}/{unassigned_id}/edit"
+        claim = worker._claim_next_job()
+        assert claim["id"] == unassigned.json["job_id"]
+        worker._execute_claim(claim)
+        assert client.post(edit_url, data={"title":"제목 변경", "business_number":"", "edit_revision":1}).status_code == 200
+        with get_db_connection() as database:
+            row = database.execute("SELECT company_name,business_number,revision,status FROM contract_evaluations "
+                                   "WHERE evaluation_id=%s", (unassigned_id,)).fetchone()
+            assert row["company_name"] is None and row["business_number"] is None
+            assert row["revision"] == 1 and row["status"] == "review_required"  # mock mode
+        assert client.post(edit_url, data={"title":"업체 지정", "business_number":"012-34-56789", "edit_revision":2}).status_code == 200
+        assert client.post(edit_url, data={"title":"업체 유지", "edit_revision":3}).status_code == 200
+        with get_db_connection() as database:
+            row = database.execute("SELECT company_name,business_number,revision FROM contract_evaluations "
+                                   "WHERE evaluation_id=%s", (unassigned_id,)).fetchone()
+            assert row["company_name"] == "동명업체" and row["business_number"] == "012-34-56789"
+            assert row["revision"] == 2
+        assert client.delete(base, json={unassigned_id: 4}).status_code == 200
 
         # Real PDF rendering, job snapshot, worker claim and JSONB persistence. Only AI is simulated.
         from PIL import Image

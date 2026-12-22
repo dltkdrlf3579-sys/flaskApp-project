@@ -130,7 +130,18 @@ def _original_quote(text, quote):
     positions = [i for i, char in enumerate(text) if not char.isspace()]
     start = "".join(text[i] for i in positions).find(compact)
     if start < 0:
-        return None
+        # A Markdown table and its extracted cells can differ in separators.
+        # Recover only a continuous span; never drop intervening words,
+        # digits, signs, decimal points, or affirmative/negative markers.
+        if "|" not in text + quote and "｜" not in text + quote:
+            return None
+        compact = compact.replace("|", "").replace("｜", "")
+        if len(compact) < 4:
+            return None
+        positions = [i for i in positions if text[i] not in "|｜"]
+        start = "".join(text[i] for i in positions).find(compact)
+        if start < 0:
+            return None
     return text[positions[start]:positions[start + len(compact) - 1] + 1]
 
 
@@ -201,6 +212,7 @@ def _assess_links(facts):
 
 
 def evaluate_item(item, records, client, settings, byte_limit, incomplete, *, metadata=None):
+    settings.pop("_read_no_match", None)
     if client.mode == "mock" and item["item_id"] != "EHS-09":
         return dict(item_id=item["item_id"], item_name=item["item_name"], max_score=item["max_score"],
                     score=None, status="review_required", reason="모의 실행 · 사내 AI 판독 대기", evidence=[],
@@ -566,6 +578,10 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                 answer = response if part is batch else _model_facts(client, instruction, part)
                 if not isinstance(answer, dict) or not isinstance(answer.get("facts"), list):
                     raise ValueError("근거 배열 누락")
+                if planned and not answer["facts"] and any(
+                        r["text"].strip() and not r.get("reference_only") and r.get("status", "ok") == "ok"
+                        for r in part):
+                    settings["_read_no_match"] = True
                 if planned and item.get("risk_rows") and not rescued:
                     _repair_risk_codes(answer, part, client, byte_limit)
                 for candidate in answer["facts"]:

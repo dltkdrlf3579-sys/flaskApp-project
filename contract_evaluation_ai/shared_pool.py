@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Lock
 
+from .run_store import file_cancel_event
+
 
 class SharedPool:
     _lock = Lock()
@@ -10,7 +12,7 @@ class SharedPool:
     def __init__(self, name, workers):
         self.name = name
         self.workers = workers
-        self._pending = set()
+        self._pending = {}
         self._pending_lock = Lock()
 
     def __enter__(self):
@@ -25,24 +27,39 @@ class SharedPool:
     def submit(self, fn, *args, **kwargs):
         future = self._executor.submit(fn, *args, **kwargs)
         with self._pending_lock:
-            self._pending.add(future)
+            self._pending[future] = file_cancel_event()
         future.add_done_callback(self._finished)
         return future
 
     def _finished(self, future):
         with self._pending_lock:
-            self._pending.discard(future)
+            self._pending.pop(future, None)
+
+    def detach(self, future):
+        """Called after the file's cancellation fence is set. Python cannot
+        interrupt a native read, so don't join that read on the result path."""
+        self._finished(future)
+        future.cancel()
 
     def __exit__(self, *exc):
         # Wait only for this post. A file task may still be using the image
         # pool, so the pipeline closes its file scope before its image scope.
         with self._pending_lock:
-            remaining = tuple(self._pending)
-        wait(remaining)
+            pending = tuple(self._pending.items())
+        remaining = []
+        for task, cancelled in pending:
+            if cancelled is not None and cancelled.is_set():
+                task.cancel()
+            else:
+                remaining.append(task)
+        if remaining:
+            wait(remaining)
         with self._lock:
             executor, users = self._pools[self.name]
             if users > 1:
                 self._pools[self.name] = (executor, users - 1)
                 return
             del self._pools[self.name]
-        executor.shutdown()
+        # Non-detached work (including all work owned by other posts) has
+        # already drained. A detached late reader has no permission to write.
+        executor.shutdown(wait=False)

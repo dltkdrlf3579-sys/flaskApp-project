@@ -186,7 +186,7 @@
                             <input id="registered-date" type="date" class="readonly-highlight" readonly value="{{ evaluation.created_at|date_only if evaluation else today_date }}"></div>
                         <div class="info-cell span-2"><label for="registered-by">등록자</label>
                             <input id="registered-by" class="readonly-highlight" readonly value="{{ (evaluation.evaluator_name or evaluation.evaluator_id) if evaluation else evaluator.name }}"></div>
-                        <div class="info-cell span-2"><label for="ehs-company-name">업체명<span class="required-mark">*</span></label>
+                        <div class="info-cell span-2"><label for="ehs-company-name">업체명</label>
                             <div class="input-group">
                                 <input id="ehs-company-name" name="company_name" readonly value="{{ evaluation.company_name or '' }}" placeholder="업체 검색">
                                 {% if can_edit %}<button id="select-partner" type="button" class="btn btn-sm btn-primary" aria-label="업체 검색">검색</button>{% endif %}
@@ -788,11 +788,6 @@ function toggleContractEvaluationSection(contentId, button) {
         if (saveButton.disabled) return;
         clearErrors();
         if (!form.reportValidity()) {
-            return;
-        }
-        if (!form.elements.business_number.value) {
-            showErrors('협력사 검색에서 평가 대상 업체를 선택해 주세요.');
-            document.getElementById('select-partner').focus();
             return;
         }
 

@@ -1115,12 +1115,12 @@ def contract_evaluation_create(evaluation_id: str | None = None):
                     if seen["is_deleted"]:
                         return jsonify(success=False, message="이미 삭제된 게시글입니다."), 409
                     return _saved_response(seen["evaluation_id"], 200, seen["job_id"])
-        prior_number = current["business_number"] if editing else None
-        business_number = request.form.get("business_number", prior_number or "").strip()
-        if not business_number:
-            return jsonify(success=False, message="협력사 검색에서 평가 대상 업체를 선택해 주세요."), 400
+        prior_number = (current["business_number"] or None) if editing else None
+        business_number = request.form.get("business_number", prior_number or "").strip() or None
         if editing and business_number == prior_number and current["company_name"]:
             company_name = current["company_name"]
+        elif not business_number:
+            company_name = None
         else:
             partner = conn.execute(
                 """SELECT company_name FROM partners_cache WHERE business_number = %s

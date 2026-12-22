@@ -135,7 +135,7 @@ def evaluate(item, facts, options, result, limited):
     result.update(evidence=proof, satisfied_requirements=details)
     if not total:
         result.update(status="not_applicable", reason="위험성평가 적용 항목 없음")
-    elif limited and not any(f.get("observed") for f in facts):
+    elif limited and not options.get("_read_no_match") and not any("observed" in f for f in facts):
         result["reason"] = "위험성평가 실적 판독 실패 · 확인 가능한 사실 근거 없음"
         result["satisfied_requirements"] = []
     else:

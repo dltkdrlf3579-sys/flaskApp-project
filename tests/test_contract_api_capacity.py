@@ -270,7 +270,7 @@ def run_store_config():
     return config
 
 
-def test_live_capacity_80_images_across_files(db, tmp_path, monkeypatch):
+def test_live_capacity_100_images_across_files(db, tmp_path, monkeypatch):
     import json
     import threading
     from PIL import Image
@@ -284,12 +284,18 @@ def test_live_capacity_80_images_across_files(db, tmp_path, monkeypatch):
         x_dep_ticket="test", send_system_name="test", user_id="test", user_type="test",
         parallelism="80", calls_per_minute="25", max_attempts="1")
     assert llm_parallelism(config) == 25
-    config["CONTRACT_LLM"].update(parallelism="100", calls_per_minute="100")
-    assert llm_parallelism(config) == 80
+    config["CONTRACT_LLM"].update(parallelism="100", calls_per_minute="200")
+    assert llm_parallelism(config) == 100
     config["CONTRACT_TEXT_EXTRACTOR"].update(image_parallelism="10", max_api_calls_per_run="0")
     client = InternalContractLlmClient(config)
     extractor = HybridDocumentTextExtractor(config, client)
-    barrier = threading.Barrier(80, timeout=20)
+    # A separate text client shares the same quota with the 100 images.
+    other = InternalContractLlmClient(config)
+    def verify_full():
+        assert client.capacity.active == 100
+        slot, _ = other.capacity._reserve()
+        assert slot is None and not other.capacity.rate_limited
+    barrier = threading.Barrier(100, action=verify_full, timeout=30)
     lock = threading.Lock()
     count = 0
 
@@ -313,9 +319,11 @@ def test_live_capacity_80_images_across_files(db, tmp_path, monkeypatch):
         return list(extractor.iter_units(folder / "file.png", str(index), artifact_dir=folder))
     with ThreadPoolExecutor(max_workers=llm_parallelism(config)) as pool:
         extractor.image_pool = pool
-        results = dict(_completed_tasks(range(8), 8, process))
-    assert count == 80 and client.capacity.active == 0
-    assert len(results) == 8
+        results = dict(_completed_tasks(range(10), 10, process))
+    assert not barrier.broken and count == 100 and client.capacity.active == 0
+    assert len(results) == 10
+    with other.capacity.acquire():
+        assert other.capacity.active == 1
     for i, units in results.items():
         assert [(r["location"], r["status"]) for r in units] == [(str(i), "ok")] * 10
 

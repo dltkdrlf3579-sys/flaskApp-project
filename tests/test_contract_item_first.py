@@ -708,7 +708,7 @@ def test_structured_exam_column_precedes_incomplete_visual(cases):
     native = unit("건강보험공단 2026년\n성명|일반검진 실시여부|위암\n가**|수검완료|미수검\n나**|미수검|수검완료")
     visual = dict(native, kind="image", text="일반검진 실시여부: 수검완료")
     r = grade(cases, 18, [native, visual], FakeAI())
-    assert r["score"] is None and "기준 2명" in r["reason"]
+    assert r["score"] == 0 and "기준 2명" in r["reason"] and "잠정" in r["reason"]
 
 
 def test_job_prompt_sections_are_isolated(tmp_path):

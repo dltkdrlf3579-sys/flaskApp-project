@@ -24,6 +24,42 @@ class RunOwnershipLost(RuntimeError):
 
 _active_claim = ContextVar("contract_evaluation_claim", default=None)
 _cancelled = ContextVar("contract_evaluation_cancelled", default=None)
+_current_file = ContextVar("contract_evaluation_file", default=None)
+
+
+@contextmanager
+def file_scope(progress):
+    token = _current_file.set(progress)
+    try:
+        yield
+    finally:
+        _current_file.reset(token)
+
+
+@contextmanager
+def file_request():
+    """HTTP, capacity waits and bounded retry sleeps are accounted separately."""
+    progress = _current_file.get()
+    if progress is not None:
+        progress.touch(busy=1)
+    try:
+        check_cancelled()
+        yield
+    finally:
+        if progress is not None:
+            progress.touch(busy=-1)
+
+
+def file_progress(step=None):
+    check_cancelled()
+    progress = _current_file.get()
+    if progress is not None:
+        progress.touch(step)
+
+
+def file_cancel_event():
+    progress = _current_file.get()
+    return progress.expired if progress else None
 
 
 @contextmanager
@@ -38,6 +74,9 @@ def run_claim(job_id, claim_id, stop=None):
 
 
 def check_cancelled():
+    progress = _current_file.get()
+    if progress is not None and progress.expired.is_set():
+        raise RunOwnershipLost("진행이 멈춘 첨부의 이전 작업을 중단했습니다.")
     stop = _cancelled.get()
     if stop is not None and stop.is_set():
         raise RunOwnershipLost("중지된 평가의 남은 판독을 취소했습니다.")
@@ -67,11 +106,13 @@ def check_active_request(conn):
 
 def job_write_connection(job_id):
     """Lock the owned run for the full duration of the caller's transaction."""
+    check_cancelled()
     claim = _active_claim.get()
     if not claim or claim[0] != job_id:
         raise RunOwnershipLost("평가 작업의 실행 권한이 만료됐습니다.")
     conn = get_db_connection()
     try:
+        conn.execute("SET LOCAL lock_timeout = '30s'")
         owned = conn.execute(
             """SELECT id FROM contract_evaluation_jobs
                WHERE id = %s AND status = 'running' AND worker_id = %s FOR UPDATE""",
@@ -79,6 +120,7 @@ def job_write_connection(job_id):
         ).fetchone()
         if not owned:
             raise RunOwnershipLost("다른 워커가 이 평가를 이어서 처리합니다.")
+        check_cancelled()
         return conn
     except Exception:
         conn.close()

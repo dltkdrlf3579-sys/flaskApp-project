@@ -144,7 +144,8 @@ def test_parallel_summaries_resolve_every_source():
 
 @pytest.mark.parametrize("count,requested,api_limit,expected", [
     (35, 80, 80, 80), (80, 80, 80, 80), (35, 80, 10, 80),
-    (8, 8, 80, 8), (35, None, 80, 80), (8, None, 8, 8), (80, 500, 80, 80),
+    (8, 8, 80, 8), (35, None, 80, 80), (8, None, 8, 8), (80, 500, 80, 100),
+    (100, 100, 100, 100), (100, None, 100, 100),
 ])
 def test_file_workers_above_old_limit(monkeypatch, tmp_path, cases, count, requested, api_limit, expected):
     joined, model = Barrier(count, timeout=10), FakeAI()
@@ -163,15 +164,17 @@ def test_file_workers_above_old_limit(monkeypatch, tmp_path, cases, count, reque
     assert model.packet_parallelism == api_limit
 
 
-@pytest.mark.parametrize("requested,expected", [(12, 12), (80, 80), (120, 80)])
-def test_single_item_parallel_setting(monkeypatch, tmp_path, cases, requested, expected):
+@pytest.mark.parametrize("api,requested,expected", [
+    (80, 12, 12), (80, 80, 80), (80, 120, 80), (100, 100, 100), (200, 200, 100)])
+def test_single_item_parallel_setting(monkeypatch, tmp_path, cases, api, requested, expected):
     model = FakeAI()
     run, _, _, _ = setup_run(monkeypatch, tmp_path, cases, [("안전보건방침.pdf", ["방침"])], [2], model=model)
-    pipeline.load_contract_ai_config()["CONTRACT_LLM"]["packet_parallelism"] = str(requested)
+    pipeline.load_contract_ai_config()["CONTRACT_LLM"].update(
+        parallelism=str(api), packet_parallelism=str(requested))
     run()
     assert model.packet_parallelism == expected
     joined = Barrier(expected, timeout=10)
-    with PacketPool(80, model.request_times) as pool:
+    with PacketPool(model.request_times.limit, model.request_times) as pool:
         model.packet_pool = pool
         assert sorted(ordered_packets(model, range(expected), lambda _: joined.wait())) == list(range(expected))
 
@@ -182,6 +185,19 @@ def test_image_lookahead_with_many_files():
     assert stats.image_window(80) == 7 and stats.image_window(4) == 4
     stats.add("files", -23)
     assert stats.image_window(80) == 80
+
+
+@pytest.mark.parametrize("configured,limit", [(None, 100), (80, 80), (100, 100), (101, 100)])
+def test_image_preparation_ceiling(tmp_path, configured, limit):
+    from configparser import ConfigParser
+    from contract_evaluation_ai.document_extraction import HybridDocumentTextExtractor
+    from contract_evaluation_ai.evidence_extraction import EvidenceReader
+    cfg = ConfigParser()
+    cfg["CONTRACT_LLM"] = dict(parallelism="100", calls_per_minute="200")
+    cfg["CONTRACT_TEXT_EXTRACTOR"] = {} if configured is None else dict(image_parallelism=str(configured))
+    reader = EvidenceReader(HybridDocumentTextExtractor(cfg, FakeAI()), tmp_path, None)
+    assert reader.parallelism == limit
+    assert RequestTimes(100).image_window(reader.parallelism) == limit
 
 
 def test_retry_metrics_and_separate_timeouts(gateway):

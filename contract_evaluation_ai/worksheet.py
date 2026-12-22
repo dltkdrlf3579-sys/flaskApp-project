@@ -89,13 +89,18 @@ def observations(key, candidate, fact):
         marked = candidate.get("met")
         if marked is None and key in {"EHS-04", "EHS-07", "EHS-11", "EHS-13"}:
             marked = []
+        if isinstance(marked, str):
+            marked = re.split(r"\s*[,，]\s*", marked.strip(" []"))
+        if isinstance(marked, int) and not isinstance(marked, bool):
+            marked = [marked]
         if not isinstance(marked, list):
             raise ValueError("조건 목록 형식 오류")
+        marked = [int(i) if isinstance(i, str) and re.fullmatch(r"[0-9]{1,2}", i) else i for i in marked]
         if key == "EHS-04":
             # Old readers used tag 4 for a legal opinion rather than an observation.
             marked = [i for i in marked if i != 4]
-        tags = criteria.tags(key, candidate)
-        if any(type(i) is not int or i not in tags for i in marked):
+        tags = criteria.tags(key, dict(candidate, met=marked))
+        if marked and not tags:
             raise ValueError("조건 번호 오류")
         fact["met"] = tags
         if key == "EHS-04":
@@ -315,7 +320,7 @@ def _education(key, facts, g, text, client, limit):
             except Exception as exc:
                 if getattr(exc, "status_code", None) in (401, 403):
                     raise
-                return None, "분할교육 기록 연결 요청 실패"
+                return 0, "분할교육 기록 연결 실패 · 확인된 교육시간 부족 · 잠정 점수"
             if linked:
                 ok, note, records = True, detail, proof
         if not ok or not any(1 in f.get("met", ()) or new_hire.documented_session(f) for f in records):
@@ -387,12 +392,8 @@ def _calculate(key, facts, g, metadata, client, limit):
         if key == "EHS-16":
             if not g[1] or re.search("부적격업체선정|역량미평가", text):
                 return 0, "적격수급 협력사 역량 평가·선정 실적 미확인"
-            if not direct:
-                return None, "입찰·수의계약 구분 확인 필요"
             return (3, "선정 실적 및 평가표 확인") if g[2] else (1, "적격수급 평가표 미확인")
         if g[1] and g[2]:
-            if not direct:
-                return None, "입찰·수의계약 구분 확인 필요"
             return 1, "도급협의체 회의록·합동점검 실적 확인"
         return 0, "·".join(name for i, name in ((1, "협의체 회의록"), (2, "합동점검")) if not g[i]) + " 미확인"
     if key == "EHS-19":
@@ -436,18 +437,20 @@ def evaluate(item, facts, issues, settings, incomplete, metadata, client, limit)
         if key == "EHS-04" and groups[1]:
             quotes = (_SEAL_LETTERS.sub("", q) for q in quotes)
         unclear = any(UNREADABLE.search(q) for q in quotes)
-        # Missing additional proof is a deduction, not a veto of a confirmed
-        # lower band. Preserve a failed read as a warning with the evidence.
-        partial = key in {"EHS-07", "EHS-11", "EHS-13"} and score > 0
-        if (failed or unclear) and not partial:
+        # Any usable observation, including a successfully searched packet
+        # with no match, permits a deduction. Preserve a complete outage.
+        usable = score > 0 or settings.get("_read_no_match") or any(
+            f.get("annual") or f.get("hire_sessions")
+            or not UNREADABLE.search(compact(f["evidence_summary"])) for f in facts)
+        if (failed or unclear) and not usable:
             result["reason"] = ("필수 근거 판독 실패 · " + (issues[0] if issues else why))
             return result
         if score < item["max_score"]:
             result["missing_requirements"] = [why, *issues]
-            if partial and (failed or unclear):
-                why += " · 확인된 자료 기준 잠정 점수"
-                if not issues:
-                    result["missing_requirements"].append("일부 자료 판독 불완전")
+        if failed or unclear:
+            why += " · 확인된 자료 기준 잠정 점수"
+            if not issues:
+                result["missing_requirements"].append("일부 자료 판독 불완전")
     if score > 0:
         result["satisfied_requirements"] = [why]
     if not facts and not score:

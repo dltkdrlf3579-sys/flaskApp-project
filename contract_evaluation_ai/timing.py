@@ -4,12 +4,54 @@ from contextlib import contextmanager
 from contextvars import copy_context
 import json
 import logging
-from threading import Event, Lock, Thread
+import sys
+from threading import Event, Lock, Thread, get_ident
 from time import monotonic, time
 
 from requests.exceptions import Timeout
 
-from .run_store import RunOwnershipLost, job_write_connection
+from .run_store import RunOwnershipLost, job_write_connection, file_scope
+
+
+class FileProgress:
+    """Track work, not the age of a job or the liveness of its heartbeat."""
+    def __init__(self, fid, retry=0):
+        self.fid = str(fid)
+        self.retry = retry
+        self.ident = None
+        self.lock = Lock()
+        self.expired = Event()
+        self.busy = 0
+        self.step = "queued"
+        self.changed = monotonic()
+
+    def touch(self, step=None, *, busy=0):
+        with self.lock:
+            if step:
+                self.step = step
+                self.ident = get_ident()
+            self.busy += busy
+            self.changed = monotonic()
+
+    def snapshot(self):
+        with self.lock:
+            return dict(step=self.step, idle=int(monotonic()-self.changed), busy=self.busy)
+
+    def expire(self, seconds, *, stranded=False):
+        with self.lock:
+            if (self.busy or (self.step == "queued" and not stranded) or self.expired.is_set()
+                    or monotonic() - self.changed < seconds):
+                return False
+            self.expired.set()
+        # Only names and line numbers from our own code. No frame locals.
+        frame = sys._current_frames().get(self.ident)
+        stack = []
+        while frame:
+            if "contract_evaluation_ai" in frame.f_code.co_filename:
+                stack.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
+            frame = frame.f_back
+        logging.warning("계약평가 첨부 %s 진행 정체 · %s · %s", self.fid, self.step, " <- ".join(stack))
+        return True
 
 
 class RequestTimes:
@@ -24,6 +66,19 @@ class RequestTimes:
         self.finished = Counter()
         self.wait_seconds = self.http_seconds = 0.0
         self.active = self.peak = 0
+        self.file_tasks = {}
+
+    @contextmanager
+    def file(self, progress):
+        with self.lock:
+            self.file_tasks[progress.fid] = progress
+        try:
+            with file_scope(progress), self.during("files"):
+                yield
+        finally:
+            with self.lock:
+                if self.file_tasks.get(progress.fid) is progress:
+                    self.file_tasks.pop(progress.fid)
 
     def add(self, key, delta=1):
         with self.lock:
@@ -74,11 +129,14 @@ class RequestTimes:
         with self.lock:
             stats = {k: self.counts[k] for k in (
                 "image", "text", "rate_wait", "slot_wait", "waiting", "queued", "files",
-                "completed", "timeout", "retries", "recovered", "backoff")}
+                "completed", "timeout", "retries", "recovered", "backoff", "stalled_files", "file_retries")}
             for kind in ("image", "text"):
                 n = self.finished[kind]
                 stats["avg_" + kind] = round(self.seconds[kind] / n, 1) if n else None
-            return dict(**stats, calls=dict(self.calls), transport_errors=dict(self.failures), peak=self.peak,
+            files = {fid: task.snapshot() for fid, task in self.file_tasks.items() if not task.expired.is_set()}
+            if self.file_tasks:
+                stats["files"] = len(files)
+            return dict(**stats, file_steps=files, calls=dict(self.calls), transport_errors=dict(self.failures), peak=self.peak,
                         limit=self.limit, file_limit=self.file_limit, total=self.total, active=self.active,
                         elapsed=int(monotonic() - self.started), sampled_at=int(time()),
                         summed_wait_s=round(self.wait_seconds, 2), summed_http_s=round(self.http_seconds, 2))

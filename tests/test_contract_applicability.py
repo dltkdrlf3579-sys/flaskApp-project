@@ -189,9 +189,8 @@ def test_signed_form_rows_control_related_items(tmp_path):
 @pytest.mark.parametrize("name,body,state,choice", [
     ("첨부.pdf", "법적 대상 여부 확인서\n특별안전보건교육 대상(00호, 00호)/비대상", "no", "비대상"),
     ("조사표.pdf", "특별안전보건교육 비대상", "no", "비대상"),
-    ("별첨2-1.pdf", "특별안전보건교육 대상", "yes", "대상"),
 ])
-def test_default_choices_other_forms_and_unspecified_training_number(tmp_path, name, body, state, choice):
+def test_default_choices_and_other_forms(tmp_path, name, body, state, choice):
     manifest = tmp_path / "units"
     manifest.write_text(json.dumps(dict(status="ok", text=body, unit_key="page", kind="text",
                                         location="1쪽")), encoding="utf-8")
