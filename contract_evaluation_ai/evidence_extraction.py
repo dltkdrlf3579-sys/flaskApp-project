@@ -27,7 +27,7 @@ from PIL import Image, ImageOps
 from .document_extraction import _xlsx_media_locations
 from .api_capacity import MAX_PARALLELISM, llm_parallelism
 from .certificates import period
-from .guide import guide_ids
+from .guide import filename_ids, guide_ids
 from .quick_checks import SINGLE, single_proof, eligible, training_cues
 from .item_plan import is_combined, form_name, image_profile
 from . import montage
@@ -228,7 +228,7 @@ class EvidenceReader:
             self.target, suffix = image_profile(name)
             self.cache_tag += suffix
         if self.item_first and not is_combined(name) and not form_name(name):
-            routes = guide_ids(name)
+            routes = filename_ids(name)
             if not slides and callable(getattr(self.extractor.analysis_client, "select_pages", None)):
                 spec = montage.plan(self.config, routes)
             if not slides and not spec and len(routes) == 1 and routes <= SINGLE:

@@ -18,11 +18,12 @@ from .supervisor_logs import chart_sample
 from .evidence import evaluate_item
 from .manual import parse_active_manual_items
 from .item_plan import DocumentBank, dispatch, incomplete_for
-from .guide import guide_ids
+from .guide import filename_ids
 from .timing import RequestTimes
 from .request_trace import trace_scope
 from .key_fields import image_instructions
-from .routing import filename_candidates, index_document, item_records, routing_summary
+from .routing import (filename_candidates, index_document, item_records, overlap_records,
+                      recheck_filenames, routing_summary)
 from .run_store import (
     check_cancelled, file_progress, finish_run, image_call_reserver, job_write_connection, load_run_inputs,
     RunOwnershipLost, runtime_settings,
@@ -85,7 +86,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     limit = positive_int(config, "CONTRACT_LLM", "max_input_bytes", 16000)
     _update_progress(job_id, evaluation_id, "classifying", 0, total, "파일명으로 체크시트 후보 항목을 찾고 있습니다.")
     started = monotonic()
-    hints = {str(a["id"]): sorted(guide_ids(a["file_name"])) for a in attachments}
+    hints = {str(a["id"]): sorted(filename_ids(a["file_name"])) for a in attachments}
     selective = settings["execution_mode"] == "internal" and client.mode == "internal"
     completed_items = 0
     timing = RequestTimes(concurrency, file_workers, len(items))
@@ -99,6 +100,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                 gateway.request_times = timing
                 if getattr(gateway, "capacity", None) is not None:
                     gateway.capacity.metrics = timing
+                    timing.pressure = getattr(gateway.capacity, "pressure", None) or timing.pressure
         if getattr(extractor, "analysis_client", None):
             extractor.analysis_client.image_instructions = image_instructions(settings["classification_prompt"])
 
@@ -236,8 +238,9 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         key = item["item_id"]
         context = dict(metadata, legal_scope=scope[1]) if scope else metadata
         selected = bank.primary(key)
-        opened = bank.get(selected)
-        if (scope and scope[0] == "applicable" and 0 in item.get("allowed_scores", ())
+        recovered = [] if selected else bank.recheck(key, overlaps, recheck)
+        opened = bank.get(selected or recovered)
+        if (not recovered and scope and scope[0] == "applicable" and 0 in item.get("allowed_scores", ())
                 and not item.get("evidence_only") and bank.missing_submission(key, opened)):
             return dict(item_id=key, item_name=item["item_name"], max_score=item["max_score"],
                         score=0, status="scored", reason="미제출", evidence=list(scope[2]),
@@ -245,6 +248,9 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         options = dict(settings, _item_first=selective)
         documents = [doc for doc in opened.values() if doc]
         limited = incomplete_for(key, opened, hints)
+        if recovered:
+            logging.info("계약평가 job=%s item=%s 파일명 추가 대조 attachment=%s", job_id, key, recovered[0])
+            limited |= any(not doc or set(doc["counts"]) != {"ok"} for doc in opened.values())
         options["_full_search_files"] = total
         options["_inventory_complete"] = False
 
@@ -265,13 +271,15 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
             yield from item_records([d for d in more.values() if d], key)
             yield from item_records(docs, key, secondary=True, include_unrouted=not selective or key == "EHS-09")
 
-        options["_supplement"] = supplement
+        if not recovered:
+            options["_supplement"] = supplement
         if item.get("risk_rows"):
             # Gather related files once. Never re-run the ten risk checks for a second pass.
             options["_risk_progress"] = risk_progress
             if needs_form:
                 options["_r10_scope"] = lambda: scope_for(RISK_SUBCONTRACT)
-        result = evaluate_item(item, item_records(documents, key), client, options, limit,
+        source = overlap_records if recovered else item_records
+        result = evaluate_item(item, source(documents, key), client, options, limit,
                                limited, metadata=context)
         if (selective and key == "EHS-11" and result.get("score")
                 and any(i["item_id"] == "EHS-05" for i in items)):
@@ -356,6 +364,12 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         bank = DocumentBank(attachments, files, process_file, names, selective=selective,
                             retry_count=retry_count, retry_pool=retry_pool,
                             idle_seconds=idle_seconds, on_stall=on_stall if selective else None)
+        overlaps = bank.overlap_candidates(i["item_id"] for i in items)
+
+        def recheck():
+            return dispatch(lookup, recheck_filenames, client, bank.files, overlaps,
+                            settings.get("routing_prompt"), limit)
+
         form_task = dispatch(lookup, declaration) if needs_form else None
         if not selective:
             bank.get(list(bank.files))

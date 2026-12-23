@@ -90,7 +90,7 @@ def test_navigation_matches_individual_checks_with_one_connection(db, monkeypatc
 
 
 @pytest.mark.parametrize("mode", ["embedded", "external"])
-@pytest.mark.parametrize("configured,limit", [(None, 2), (1, 1), (4, 4), (8, 4)])
+@pytest.mark.parametrize("configured,limit", [(None, 2), (1, 1), (2, 2), (4, 4), (8, 4)])
 def test_posts_run_while_next_waits_for_capacity(monkeypatch, mode, configured, limit):
     from configparser import ConfigParser
     from threading import Event
@@ -200,6 +200,57 @@ with SharedApiCapacity(sys.argv[1], 1, 2).acquire():
             child.wait(timeout=10)
 
 
+def test_reduced_cap_counts_already_busy_high_numbered_slots(db, monkeypatch):
+    from contextlib import ExitStack
+    from contract_evaluation_ai import api_capacity
+    group = uuid4().hex
+    first = SharedApiCapacity(group, 4, 50)
+    other = SharedApiCapacity(group, 4, 50)
+    now = [100.]
+    monkeypatch.setattr(api_capacity, "monotonic", lambda: now[0])
+    with ExitStack() as stack:
+        with first.acquire():
+            for _ in range(3):
+                stack.enter_context(first.acquire())
+            first.pressure.feedback(429, 5, 4)
+        # Slot 1 is free, but slots 2, 3 and 4 already use the reduced limit.
+        now[0] += 6
+        assert other.pressure.snapshot(4)["effective_limit"] == 3
+        assert other._reserve()[0] is None and not other.rate_limited
+    with other.acquire():
+        assert other.active == 1
+    assert not other.pressure.active and not other.pressure.waiting
+
+
+def test_multiple_posts_may_run_together_but_never_exceed_single_quota(db):
+    from threading import Barrier, Lock
+    from contract_evaluation_ai.timing import RequestTimes
+    group = uuid4().hex
+    barrier = Barrier(8, timeout=15)
+    held, lock = set(), Lock()
+    clients = []
+    for job in range(4):
+        for _ in ("text", "image"):
+            gate = SharedApiCapacity(group, 8, 100)
+            gate.metrics = RequestTimes(8)
+            gate.metrics.job_id = job + 1
+            clients.append(gate)
+
+    def use(gate):
+        with gate.acquire():
+            with lock:
+                held.add(gate.metrics.job_id)
+            barrier.wait()
+            if gate is clients[0]:
+                assert held == {1, 2, 3, 4}
+                assert SharedApiCapacity(group, 8, 100)._reserve()[0] is None
+            barrier.wait()
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(use, clients))
+    assert not clients[0].pressure.active and not clients[0].pressure.waiting
+
+
 def test_metrics_optional_migration_and_worker_ownership(db):
     from contract_evaluation_ai.timing import RequestTimes
     from time import monotonic
@@ -261,10 +312,8 @@ def test_image_budget_survives_reclaim_and_rejects_late_writer(db):
         assert not run_store.image_call_reserver(job_id)(1)
 
 
-def test_worker_pool_reuse_rollback_and_shared_job_limit(db):
-    from contract_evaluation_ai.database import worker_connection, worker_pool
-    config = run_store_config()
-    for i in range(3):
+def _enqueue_posts(config, count):
+    for i in range(count):
         key = f"QA{i}"
         with get_db_connection() as conn:
             conn.execute("INSERT INTO contract_evaluations(evaluation_id, contract_name) VALUES (%s,'Test')", (key,))
@@ -272,6 +321,41 @@ def test_worker_pool_reuse_rollback_and_shared_job_limit(db):
                 """INSERT INTO attachments(board_type,item_key,file_name,file_path,file_sha256)
                    VALUES ('contract_evaluation',%s,'test.pdf','test.pdf',%s)""", (key, "b"*64))
         run_store.create_run(key, "tester", config)
+
+
+def test_live_worker_dispatches_four_posts_and_keeps_fifth_queued(db, monkeypatch):
+    from threading import Event
+    config = run_store_config()
+    config["CONTRACT_EVALUATION_AI"].update(job_parallelism="4", db_pool_size="2")
+    _enqueue_posts(config, 5)
+    stop = Event()
+    started = {f"QA{i}": Event() for i in range(5)}
+
+    def evaluate(job_id, evaluation_id):
+        started[evaluation_id].set()
+        stop.wait(15)
+
+    monkeypatch.setattr(worker, "load_contract_ai_config", lambda: config)
+    monkeypatch.setattr(worker, "run_contract_evaluation_job", evaluate)
+    monkeypatch.setattr(worker, "cleanup_deleted_evaluations", lambda *_: None)
+    monkeypatch.setattr(worker, "cleanup_removed_attachments", lambda *_: None)
+    with ThreadPoolExecutor(1) as executor:
+        run = executor.submit(worker._worker_loop, stop=stop)
+        try:
+            assert all(started[f"QA{i}"].wait(6) for i in range(4))
+            assert not started["QA4"].is_set()
+            with get_db_connection() as conn:
+                statuses = conn.execute("SELECT status FROM contract_evaluation_jobs ORDER BY id").fetchall()
+            assert [row["status"] for row in statuses] == ["running"] * 4 + ["queued"]
+        finally:
+            stop.set()
+        run.result(timeout=10)
+
+
+@pytest.mark.parametrize("limit", [2, 4])
+def test_worker_pool_reuse_rollback_and_shared_job_limit(db, limit):
+    from contract_evaluation_ai.database import worker_connection, worker_pool
+    _enqueue_posts(run_store_config(), limit + 1)
     with worker_pool(2):
         with pytest.raises(RuntimeError):
             with worker_connection() as conn:
@@ -280,15 +364,18 @@ def test_worker_pool_reuse_rollback_and_shared_job_limit(db):
                 raise RuntimeError("rollback")
         with worker_connection() as reused:
             assert reused.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"] == pid
-            assert reused.execute("SELECT count(*) AS n FROM contract_evaluations WHERE contract_name='Test'").fetchone()["n"] == 3
-        assert worker._claim_next_job(2)
+            assert reused.execute("SELECT count(*) AS n FROM contract_evaluations WHERE contract_name='Test'").fetchone()["n"] == limit + 1
+        for _ in range(limit - 1):
+            assert worker._claim_next_job(limit)
         with ThreadPoolExecutor(4) as threads:
-            jobs = list(threads.map(worker._claim_next_job, [2] * 4))
+            jobs = list(threads.map(worker._claim_next_job, [limit] * 4))
         assert sum(bool(job) for job in jobs) == 1
-        assert worker._claim_next_job(2) is None
+        assert worker._claim_next_job(limit) is None
         with worker_connection() as conn:
+            counts = conn.execute("SELECT status, count(*) AS total FROM contract_evaluation_jobs GROUP BY status").fetchall()
+            assert {row["status"]: row["total"] for row in counts} == {"running": limit, "queued": 1}
             conn.execute("UPDATE contract_evaluation_jobs SET status='failed' WHERE status='running'")
-        assert worker._claim_next_job(2)
+        assert worker._claim_next_job(limit)
 
 
 def run_store_config():

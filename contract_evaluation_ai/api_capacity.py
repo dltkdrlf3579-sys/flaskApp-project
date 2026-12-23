@@ -1,9 +1,11 @@
 """PostgreSQL-backed admission for actual outbound requests across portal workers."""
 from __future__ import annotations
 
+from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
 import hashlib
 import logging
+import math
 import threading
 from time import monotonic
 from urllib.parse import urlsplit
@@ -39,28 +41,99 @@ class _GatewayPressure:
     def __init__(self):
         self.lock = threading.Lock()
         self.until = 0.0
-        self.next_cut = 0.0
         self.factor = 1.0
         self.successes = 0
+        self.next_recovery = 0.0
+        self.fallback_delay = 1.0
+        self.waiting = OrderedDict()
+        self.active = Counter()
+
+    def _recover(self, now, maximum, success=False):
+        # Never require a full wave of slow responses to reopen the quota.
+        # A quiet worker also forgets a previous incident without a restart.
+        if self.factor >= 1 or now < self.until:
+            return
+        self.successes += int(success)
+        steps = 0
+        if now >= self.next_recovery:
+            steps = 1 + int((now - self.next_recovery) // 15)
+        elif self.successes >= max(1, min(8, int(maximum * self.factor))):
+            steps = 1
+        if steps:
+            self.factor = min(1.0, self.factor + .125 * steps)
+            self.next_recovery = now + 15
+            self.successes = 0
+            if self.factor >= 1:
+                self.fallback_delay = 1.0
+            logging.info("계약평가 429 회복 · 동시 호출 목표 %d/%d",
+                         max(1, int(maximum * self.factor)), maximum)
+
+    def snapshot(self, maximum):
+        with self.lock:
+            now = monotonic()
+            self._recover(now, maximum)
+            return dict(effective_limit=max(1, int(maximum * self.factor)),
+                        cooldown_s=max(0, math.ceil(self.until - now)))
 
     def feedback(self, status, delay, maximum):
+        # A 504 belongs to one request. Retry/split that packet in the client;
+        # only an explicit rate-limit response may slow down unrelated posts.
+        if status not in (200, 429):
+            return
         now = monotonic()
         with self.lock:
-            if status in (429, 504):
-                if status == 429:
-                    self.until = max(self.until, now + delay)
-                # One wave of simultaneous failures is one congestion signal.
-                if now >= self.next_cut:
-                    self.factor = max(1 / maximum, self.factor * (.5 if status == 429 else .75))
-                    self.next_cut = now + 15
-                    logging.warning("계약평가 HTTP %s · 동시 호출 목표 %d/%d", status,
-                                    max(1, int(maximum * self.factor)), maximum)
-                self.successes = 0
-            elif status == 200 and self.factor < 1 and now >= max(self.until, self.next_cut):
-                self.successes += 1
-                if self.successes >= max(1, int(maximum * self.factor)):
-                    self.factor = min(1.0, self.factor + .125)
-                    self.successes = 0
+            if status == 200:
+                self._recover(now, maximum, success=True)
+                return
+            self._recover(now, maximum)
+            # Honour every Retry-After. Without it, only the failed request
+            # takes the full retry delay; do not renew a pause for every reply.
+            if delay > 0:
+                self.until = max(self.until, now + delay)
+            elif now >= self.until:
+                self.until = now + self.fallback_delay
+                self.fallback_delay = min(10.0, 2 * self.fallback_delay)
+            # Use the configured ceiling as the baseline, never the target
+            # left by the last failure. Repeated 429s extend the time penalty
+            # instead of multiplying the shared capacity down towards one.
+            if self.factor > .75:
+                self.factor = .75
+                logging.warning("계약평가 HTTP 429 · 동시 호출 목표 %d/%d · 공통 대기 %.1f초",
+                                max(1, int(maximum * self.factor)), maximum, self.until - now)
+            self.successes = 0
+            self.next_recovery = self.until + 15
+
+    @contextmanager
+    def waiting_job(self, job):
+        with self.lock:
+            self.waiting[job] = self.waiting.get(job, 0) + 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.waiting[job] -= 1
+                if not self.waiting[job]:
+                    del self.waiting[job]
+
+    def take_turn(self, job):
+        # Image and text clients of a job share one turn. Reserve provisionally
+        # and release the registry lock before any database or network I/O.
+        with self.lock:
+            if min(self.waiting, key=self.active.__getitem__) != job:
+                return False
+            self.waiting.move_to_end(job)
+            self.active[job] += 1
+            return True
+
+    def give_back(self, job, *, served=False):
+        with self.lock:
+            self.active[job] -= 1
+            if not self.active[job]:
+                del self.active[job]
+            # A new post may have joined after the last grant. Especially
+            # with one free slot, the previous owner must not jump its turn.
+            if served and job in self.waiting:
+                self.waiting.move_to_end(job)
 
 
 class SharedApiCapacity:
@@ -93,19 +166,30 @@ class SharedApiCapacity:
     @contextmanager
     def acquire(self, before_request=None):
         metrics = getattr(self, "metrics", None)
-        with metrics.during("waiting") if metrics else nullcontext(), self.condition:
+        job = getattr(metrics, "job_id", None) or self
+        with (metrics.during("waiting") if metrics else nullcontext(),
+              self.pressure.waiting_job(job), self.condition):
             while True:
                 check_cancelled()
-                cooldown = self.pressure.until - monotonic()
+                cooldown = self.pressure.snapshot(self.parallelism)["cooldown_s"]
                 if cooldown > 0:
-                    with metrics.during("rate_wait") if metrics else nullcontext():
-                        self.condition.wait(timeout=min(cooldown, 3.0))
+                    with metrics.during("gateway_wait") if metrics else nullcontext():
+                        self.condition.wait(timeout=min(cooldown, 1.0))
                     continue
                 # All waiters on this client would see the same saturated
                 # quota. Let one recheck instead of polling PostgreSQL per page.
                 delay = self._retry_at - monotonic()
                 if delay <= 0:
-                    slot, delay = self._reserve(before_request)
+                    if not self.pressure.take_turn(job):
+                        with metrics.during("fair_wait") if metrics else nullcontext():
+                            self.condition.wait(timeout=.1)
+                        continue
+                    slot = None
+                    try:
+                        slot, delay = self._reserve(before_request)
+                    finally:
+                        if slot is None:
+                            self.pressure.give_back(job)
                     if slot is not None:
                         break
                     delay = min(delay, 3.0)
@@ -123,6 +207,7 @@ class SharedApiCapacity:
                     # Session locks also disappear when this connection closes.
                     logging.exception("계약평가 API 호출 슬롯 반납 실패")
                 finally:
+                    self.pressure.give_back(job, served=True)
                     self.active -= 1
                     self._close_when_idle()
                     if not self.rate_limited:
@@ -157,14 +242,22 @@ class SharedApiCapacity:
                 return None, max(0.05, float(window["wait"] or 0))
             # Inspect the shared lock table to exclude slots already owned by this session as well.
             # PostgreSQL advisory locks are reentrant; a simple try-lock loop could double-book them.
+            # After a reduction, already active higher slot numbers still
+            # consume capacity. Never cancel an in-flight request.
+            current = self.pressure.snapshot(self.parallelism)
+            if current["cooldown_s"]:
+                conn.commit()
+                return None, .1
             free = conn.execute(
-                """SELECT n FROM generate_series(1, %s::integer) AS slots(n)
-                   WHERE NOT EXISTS (
-                       SELECT 1 FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted
+                """WITH occupied AS (
+                       SELECT l.objid::bigint AS n FROM pg_locks l WHERE l.locktype = 'advisory' AND l.granted
                          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-                         AND l.classid::bigint = %s AND l.objid::bigint = n AND l.objsubid = 2
-                   ) LIMIT 1""",
-                (max(1, int(self.parallelism * self.pressure.factor)), self.slot_group),
+                          AND l.classid::bigint = %s AND l.objsubid = 2
+                   )
+                   SELECT n FROM generate_series(1, %s::integer) AS slots(n)
+                   WHERE (SELECT count(*) FROM occupied) < %s AND n NOT IN (SELECT n FROM occupied)
+                   LIMIT 1""",
+                (self.slot_group, self.parallelism, current["effective_limit"]),
             ).fetchone()
             if not free:
                 conn.commit()

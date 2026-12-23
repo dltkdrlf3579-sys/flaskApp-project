@@ -69,6 +69,7 @@ class RequestTimes:
         self.wait_seconds = self.http_seconds = 0.0
         self.active = self.peak = 0
         self.file_tasks = {}
+        self.pressure = None
 
     @contextmanager
     def file(self, progress):
@@ -142,9 +143,11 @@ class RequestTimes:
             return min(maximum, self.limit, (2 * self.limit + files - 1) // files)
 
     def summary(self):
+        limits = (self.pressure.snapshot(self.limit) if self.pressure else
+                  dict(effective_limit=self.limit, cooldown_s=0))
         with self.lock:
             stats = {k: self.counts[k] for k in (
-                "image", "text", "rate_wait", "slot_wait", "waiting", "queued", "files",
+                "image", "text", "rate_wait", "gateway_wait", "fair_wait", "slot_wait", "waiting", "queued", "files",
                 "completed", "timeout", "retries", "recovered", "backoff", "stalled_files", "file_retries")}
             for kind in ("image", "text"):
                 n = self.finished[kind]
@@ -162,7 +165,7 @@ class RequestTimes:
             files = {fid: task.snapshot() for fid, task in self.file_tasks.items() if not task.expired.is_set()}
             if self.file_tasks:
                 stats["files"] = len(files)
-            return dict(**stats, file_steps=files, calls=dict(self.calls), transport_errors=dict(self.failures), peak=self.peak,
+            return dict(**stats, **limits, file_steps=files, calls=dict(self.calls), transport_errors=dict(self.failures), peak=self.peak,
                         limit=self.limit, file_limit=self.file_limit, total=self.total, active=self.active,
                         elapsed=int(monotonic() - self.started), sampled_at=int(time()),
                         summed_wait_s=round(self.wait_seconds, 2), summed_http_s=round(self.http_seconds, 2))

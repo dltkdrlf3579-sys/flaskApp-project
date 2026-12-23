@@ -217,11 +217,17 @@ def test_rate_response_shared_across_jobs_then_recovers(monkeypatch):
     other = api_capacity.SharedApiCapacity("separate-api",80,200)
     for gate in gates:
         gate.pressure.feedback(429,45,80)
-    assert all(g.pressure.until == 55 and g.pressure.factor == .5 for g in gates)
+    assert all(g.pressure.until == 55 and g.pressure.factor == .75 for g in gates)
     assert other.pressure.until == 0 and other.pressure.factor == 1
+    assert gates[-1].pressure.snapshot(80) == {"effective_limit":60, "cooldown_s":45}
+    for _ in range(20):
+        gates[0].pressure.feedback(200,0,80)
+    assert gates[1].pressure.factor == .75
     now[0] = 56
-    for _ in range(80*4):
+    for _ in range(16):
         gates[0].pressure.feedback(200,0,80)
     assert gates[-1].pressure.factor == 1
-    gates[1].pressure.feedback(504,0,80)
-    assert gates[2].pressure.factor == .75
+    for _ in range(6):
+        now[0] += 16
+        gates[1].pressure.feedback(504,0,80)
+        assert gates[2].pressure.snapshot(80) == {"effective_limit":80, "cooldown_s":0}

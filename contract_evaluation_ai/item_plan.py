@@ -5,7 +5,7 @@ from threading import Lock
 import re
 
 from .applicability import _form_title
-from .guide import compact, guide_ids, supplementary_ids
+from .guide import compact, filename_ids, guide_ids, supplementary_ids
 from .quick_checks import SINGLE
 from .run_store import check_cancelled, file_scope
 from .timing import FileProgress
@@ -40,23 +40,25 @@ def image_profile(name):
         return None, "-scope-detail-v4"
     if is_combined(name):
         return None, ""
-    ids = guide_ids(name)
+    ids = filename_ids(name)
     # The word 점검표 by itself adds both inspection routes to the CEO form.
     if "EHS-04" in ids and ids <= {"EHS-04", "EHS-10", "EHS-11"}:
         ids = {"EHS-04"}
     if ids == {"EHS-10", "EHS-11"}:
         return None, "-inspection-months-v1"
+    if "EHS-21" in ids and ids <= {"EHS-20", "EHS-21"}:
+        return "EHS-21", "-emergency-contacts-v1"
     target = next(iter(ids)) if len(ids) == 1 and ids <= IMAGE_PROFILES.keys() else None
     return target, IMAGE_PROFILES.get(target, "")
 
 
 def primary_keys(name):
-    ids = guide_ids(name)
+    ids = filename_ids(name)
     # An organisation chart gives names for inspection matching. It does not
     # establish an appointment by itself, nor should it block a certificate pair.
     if "EHS-05" in ids and not re.search(r"선임|수료|위탁", name):
         ids -= {"EHS-06", "EHS-07", "EHS-08"}
-    if "EHS-21" in ids:
+    if "EHS-21" in ids and "EHS-21" in guide_ids(name):
         ids.add("EHS-20")
     return ids
 
@@ -91,6 +93,7 @@ class DocumentBank:
         self.selective = selective
         self.hints = hints
         self._inferred = None
+        self._recheck = None
         self.strong = {k: primary_keys(a["file_name"]) for k, a in self.files.items()}
         self.previous = {k: previous_keys(a) for k, a in self.files.items()}
         self.indexed = {k for k, a in self.files.items() if self.previous[k] and
@@ -103,6 +106,35 @@ class DocumentBank:
                             isinstance(a.get("previous_routes"), dict) and a["previous_routes"].get("contains_declaration")}
         self.mixed = {k for k, a in self.files.items() if is_combined(a["file_name"])}
         self.anonymous = {k for k in self.files if not self.strong[k]} - self.forms - self.indexed
+
+    def overlap_candidates(self, selected):
+        """Only unexplained cues for items without ordinary candidate files."""
+        if not self.selective:
+            return {}
+        missing = set(selected) - set().union(*self.strong.values(), *self.previous.values())
+        missing = {key for key in missing if not self.extra(key, ())}
+        choices = {}
+        for fid, attachment in self.files.items():
+            if not self.strong[fid] or fid in self.forms or fid in self.prior_forms or fid in self.mixed:
+                continue
+            other = supplementary_ids(attachment["file_name"], covered=self.strong[fid]) & missing
+            if other:
+                choices[fid] = other
+        return choices
+
+    def recheck(self, key, candidates, lookup):
+        if not any(key in ids for ids in candidates.values()):
+            return []
+        # One filename-only request shared by all missing items, including
+        # concurrent ones. Do not hold the document lock while waiting on HTTP.
+        with self.lock:
+            if self._recheck is None:
+                with file_scope(None):
+                    self._recheck = lookup()
+            pending = self._recheck
+        accepted = pending.result()
+        return [fid for fid, ids in candidates.items()
+                if key in ids and key in accepted.get(fid, ())][:1]
 
     def inferred(self):
         # No filename LLM call at all on a successful, already named selection.
@@ -192,6 +224,10 @@ class DocumentBank:
         if not self.selective:
             return list(self.files)
         chosen = [k for k in self.files if key in self.strong[k] and k not in self.forms]
+        if key == "EHS-21":
+            dedicated = [k for k in chosen if filename_ids(self.files[k]["file_name"]) == {key}]
+            if dedicated:
+                return dedicated
         if chosen and key in {"EHS-14", "EHS-20"}:
             # Historical matches in e.g. an SOP stay eligible via extra().
             return chosen

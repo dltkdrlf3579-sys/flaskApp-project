@@ -20,8 +20,8 @@ GROUPS = {
                    "점검자·일자·점검 내용·결재·위임·지적사항 및 조치결과"),
     "risk": ({"EHS-09"}, "3x3",
              "교육·규정·사전조사·공정별 참여·평가표·위험요인·대책·개선사진·점검·전파·하도사"),
-    "emergency": ({"EHS-20"}, "3x3",
-                  "시나리오·훈련 실시 및 참석 서명·사진·역할·사후 평가 및 개선"),
+    "emergency": ({"EHS-20", "EHS-21"}, "3x3",
+                  "시나리오·훈련 실시 및 참석 서명·사진·역할·사후 평가 및 개선·비상연락망과 연락처 표"),
 }
 _RENDER = BoundedSemaphore(3)
 
@@ -30,7 +30,7 @@ def plan(config, routes):
     if config.get(SECTION, "image_montage_mode", fallback="off").strip().lower() != "auto":
         return None
     for kind, (keys, default, focus) in GROUPS.items():
-        if routes and routes <= keys:
+        if routes and routes <= keys and routes != {"EHS-21"}:
             grid = config.get(SECTION, kind + "_grid", fallback=default).strip().lower().replace("×", "x")
             if grid in {"2x2", "3x2", "3x3"}:
                 return tuple(map(int, grid.split("x"))), focus

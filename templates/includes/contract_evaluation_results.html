@@ -65,11 +65,19 @@
             {% endif %}
             <span>항목 처리 <strong>{{ stats.completed }} / {{ stats.total }}</strong></span>
             {% if active %}
-            <span title="이 평가가 사용 중인 호출 수와 전체 공유 한도">AI 동시 호출 <strong>{{ stats.active }} / {{ stats.limit }}</strong></span>
+            <span>이 글 AI 동시 호출 <strong>{{ stats.active }}건</strong></span>
+            {% if stats.effective_limit is defined %}
+            <span title="같은 AI를 사용하는 게시글이 함께 쓰는 동시 호출 한도">전체 동시 한도 <strong>{{ stats.effective_limit }}건</strong>{% if stats.effective_limit != stats.limit %} (설정 {{ stats.limit }}건){% endif %}</span>
+            {% else %}
+            <span>설정 한도 {{ stats.limit }}건</span>
+            {% endif %}
             <span>이미지 {{ stats.image }}건 · 텍스트 {{ stats.text }}건</span>
             <span>파일 처리 중 {{ stats.files }}개</span>
             <span>호출 대기 {{ stats.waiting }}건</span>
-            {% if stats.rate_wait %}<span class="activity-delay">분당 한도 대기 {{ stats.rate_wait }}건</span>{% endif %}
+            {% if stats.rate_wait %}<span class="activity-delay">{{ '분당 한도' if stats.gateway_wait is defined else '분당 한도 또는 429' }} 대기 {{ stats.rate_wait }}건</span>{% endif %}
+            {% if stats.gateway_wait or stats.cooldown_s %}
+            <span class="activity-delay">429 대기 {{ stats.gateway_wait or 0 }}건{% if stats.cooldown_s %} · 새 호출 약 {{ stats.cooldown_s }}초 후 재개{% endif %}</span>
+            {% endif %}
             {% else %}
             <span>최대 동시 호출 {{ stats.peak }}건</span>
             <span>이미지 {{ stats.calls.get('image', 0) }}회 · 텍스트 {{ stats.calls.get('text', 0) }}회</span>
@@ -83,6 +91,7 @@
                 <span>최대 동시 호출 {{ stats.peak }}건</span>
                 <span>텍스트 묶음 대기 {{ stats.queued }}건</span>
                 <span>동시 한도 대기 {{ stats.slot_wait }}건</span>
+                {% if stats.fair_wait is defined %}<span>게시글 순서 대기 {{ stats.fair_wait }}건</span>{% endif %}
                 <span>재시도 대기 {{ stats.backoff }}건</span>
                 {% endif %}
                 {% for key, label in [('image','이미지'),('text','텍스트')] %}

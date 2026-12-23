@@ -11,7 +11,7 @@ from uuid import uuid4
 from .assessment_documents import evidence_records
 from .applicability import _form_record
 from .evidence import _pack, _wire
-from .guide import SEPARATE, guide_ids, supplementary_ids
+from .guide import SEPARATE, compact, filename_ids, guide_ids, supplementary_ids
 from .packets import ordered_packets
 from .run_store import RunOwnershipLost
 
@@ -80,12 +80,68 @@ def _route(client, instruction, rows, limit):
 
 
 def filename_candidates(client, attachments, prompt, limit):
-    hints = {str(a["id"]): sorted(guide_ids(a["file_name"])) for a in attachments}
+    hints = {str(a["id"]): sorted(filename_ids(a["file_name"])) for a in attachments}
     if prompt and client.mode != "mock":
         rows = (dict(source=str(a["id"]), text=a["file_name"]) for a in attachments
                 if not hints[str(a["id"])])
         hints.update(_route(client, prompt + NAME_TASK, rows, limit)[0])
     return hints
+
+
+def recheck_filenames(client, files, candidates, prompt, limit):
+    """One optional call. Neither a classification nor the filename is evidence."""
+    check = getattr(client, "recheck_filenames", None)
+    if not prompt or not callable(check):
+        return {}
+    instruction = (prompt + NAME_TASK +
+                   "\n이미 다른 항목에 분류된 파일이다. 파일명에 별도 증빙을 함께 담은 단서가 있을 때만 "
+                   "각 source의 candidates 중 가장 유력한 추가 항목 하나를 items에 넣는다. "
+                   "단순 관련성만 있으면 빈 배열로 답한다. 같은 항목은 가장 유력한 파일 하나만 선택한다.")
+    budget = limit - len(instruction.encode()) - 512
+    payload, ids = [], []
+    for fid, keys in candidates.items():
+        row = dict(source=str(len(ids)), text=files[fid]["file_name"],
+                   candidates=sorted(int(k[-2:]) for k in keys))
+        if len(_wire(payload + [row]).encode()) <= budget:
+            payload.append(row)
+            ids.append(fid)
+    if not ids:
+        return {}
+    try:
+        answer = _matches(check(instruction, _wire(payload)), len(ids))
+    except RunOwnershipLost:
+        raise
+    except Exception as exc:
+        if getattr(exc, "status_code", None) in (401, 403):
+            raise RuntimeError("사내 분류 API 인증 설정을 확인하세요.") from exc
+        logging.warning("계약평가 파일명 추가 분류 실패 (%s)", type(exc).__name__)
+        return {}
+    if not answer:
+        return {}
+    selected = {}
+    for i, fid in enumerate(ids):
+        valid = candidates[fid] & answer[str(i)]
+        if len(valid) == 1:
+            selected[fid] = valid
+    return selected
+
+
+def _contacts(row):
+    text = row["text"]
+    return (bool(re.search(r"연락망|연락처|비상연락|긴급연락|전화번호|비상전화|내선[0-9]", compact(text)))
+            or bool(re.search(r"(?<!\d)0\d{1,2}[-. )]*[0-9*]{3,4}[-. ]*[0-9*]{4}(?!\d)", text)))
+
+
+def overlap_records(documents, item_id):
+    """A second title match can open one document, not every unrelated page."""
+    for row in evidence_records(documents):
+        if row.get("reference_only"):
+            continue
+        if item_id == "EHS-21":
+            if _contacts(row):
+                yield row
+        elif item_id in guide_ids(row["text"]) or item_id in supplementary_ids(row["text"]):
+            yield row
 
 
 def index_document(client, doc, hints, items, settings, limit):
@@ -95,7 +151,8 @@ def index_document(client, doc, hints, items, settings, limit):
         return
     manifest = Path(doc["extracted_text_path"])
     instruction = (prompt or "") + BODY_TASK + _wire(hints)
-    identity = ["guide-rev4-v7" if "EHS-20" in guide_ids(doc["file_name"]) else "guide-rev4-v6",
+    named = filename_ids(doc["file_name"])
+    identity = ["guide-rev4-contacts-v1" if "EHS-21" in named else "guide-rev4-v6",
                 instruction, settings["runtime"]["CONTRACT_LLM"], manifest.name]
     cache = manifest.with_suffix("." + sha256(_wire(identity).encode()).hexdigest() + ".routes")
     try:
@@ -105,14 +162,16 @@ def index_document(client, doc, hints, items, settings, limit):
                 for ids in saved[group].values()) for group in ("primary", "secondary")):
             doc.update(unit_routes=saved["primary"], secondary_routes=saved["secondary"])
             doc["contains_declaration"] = saved.get("contains_declaration")
-            if doc["contains_declaration"] is None and not guide_ids(doc["file_name"]):
+            if doc["contains_declaration"] is None and not named:
                 doc["contains_declaration"] = any(_form_record(r) for r in evidence_records([doc])
                                                   if not r.get("reference_only"))
             return
     except (OSError, ValueError, KeyError):
         pass
     routes, secondary = {}, {}
-    named = guide_ids(doc["file_name"])
+    shared_contacts = "EHS-21" in named and len(named) > 1
+    contacts = set()
+    mentions = set()
     order = []
 
     def ambiguous():
@@ -121,6 +180,11 @@ def index_document(client, doc, hints, items, settings, limit):
                 doc["contains_declaration"] = True
             key = r["unit_key"]
             text = r["text"]
+            if shared_contacts and not r.get("reference_only"):
+                if _contacts(r):
+                    contacts.add(key)
+                elif "연락" in compact(text):
+                    mentions.add(key)
             continuation = bool(r.get("context") or re.search(
                 r"서명란|서명지|참석자|참석명단|참여자|교육생|계속|[0-9]+[.)]\s*|합계|이수자", text[:160]))
             order.append((key, continuation, r.get("reference_only", False)))
@@ -171,6 +235,18 @@ def index_document(client, doc, hints, items, settings, limit):
                 secondary[key] = sorted(set(previous).union(secondary[key]))
         routes[key] = routes[key] or hints
         previous = routes[key]
+    if shared_contacts:
+        # Continuation and filename inheritance can otherwise tag every drill
+        # photo as a contact list, including on the secondary pass.
+        relevant = contacts or mentions
+        for key, ids in routes.items():
+            direct = set(ids)
+            if key in relevant:
+                direct.add("EHS-21")
+            else:
+                direct.discard("EHS-21")
+            routes[key] = sorted(direct or named - {"EHS-21"})
+            secondary[key] = sorted(set(secondary[key]) - direct - {"EHS-21"})
     doc.update(unit_routes=routes, secondary_routes=secondary)
     if complete:
         tmp = cache.with_suffix(f".{uuid4().hex}.tmp")

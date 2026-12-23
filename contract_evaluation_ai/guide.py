@@ -65,7 +65,15 @@ def guide_ids(text):
     return {f"EHS-{n:02d}" for n in matches}
 
 
-def supplementary_ids(text):
+def filename_ids(name):
+    """A broad title cue must not classify every page with a contact footer."""
+    ids = guide_ids(name)
+    if "연락" in compact(name):
+        ids.add("EHS-21")
+    return ids
+
+
+def supplementary_ids(text, *, covered=()):
     """Weak cues are only used if primary evidence is insufficient."""
     value = compact(text)
     groups = (
@@ -79,4 +87,14 @@ def supplementary_ids(text):
         (r"재위탁|하도|수급", (16, 17)), (r"건강검진|건강진단", (18, 19)),
         (r"시나리오|훈련결과", (20,)), (r"연락망", (21,)), (r"재해율", (23,)),
     )
-    return {f"EHS-{n:02d}" for pattern, ids in groups if re.search(pattern, value) for n in ids}
+    found = set()
+    for pattern, ids in groups:
+        if re.search(pattern, value):
+            group = {f"EHS-{n:02d}" for n in ids}
+            # A generic word such as 교육 in 정기교육 is already explained by
+            # the primary title. It is not a clue for two more training items.
+            if not group.intersection(covered):
+                found.update(group)
+    if "EHS-20" in covered and "EHS-21" not in covered and "전화번호" in value:
+        found.add("EHS-21")
+    return found
