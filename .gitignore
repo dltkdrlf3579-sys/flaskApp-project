@@ -94,6 +94,9 @@ deletelist/
 # Navigator query contract and regression coverage
 !docs/navigator-dashboard.md
 !tests/test_navigator.py
+!tests/test_portal_permission_requests.py
+!tests/test_portal_performance.py
+!tests/test_portal_pool.py
 !tests/test_contract_ehs.py
 !tests/test_contract_api_capacity.py
 !tests/test_contract_evidence.py

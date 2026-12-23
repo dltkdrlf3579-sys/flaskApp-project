@@ -82,8 +82,7 @@ def test_navigation_matches_individual_checks_with_one_connection(db, monkeypatc
                         expected[code] = levels
         assert expected["CONTRACT_EVALUATION"] == (2 if dept else 1, 2)
         assert ("ACCIDENT_MGT" in expected) == bool(dept)
-        assert len(connections) > 1
-        connections.clear()
+        assert len(connections) == 1
         actual = menus.get_user_accessible_menus()
         assert {r["code"]: (r["read_level"], r["write_level"]) for r in actual} == expected
         assert len(connections) == 1

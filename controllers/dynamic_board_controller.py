@@ -12,7 +12,6 @@ from flask import jsonify, render_template
 from column_utils import determine_linked_type, normalize_column_types
 from common_mapping import smart_apply_mappings
 from controllers import BoardController
-from utils.board_layout import order_value
 
 
 class DynamicBoardController(BoardController):
@@ -22,14 +21,7 @@ class DynamicBoardController(BoardController):
         filters = self._extract_filters(request)
         page, per_page = self._default_pagination(request)
 
-        self.repository.ensure_default_sections()
-        sections = self.repository.fetch_sections()
-        section_order_map = {
-            section.get("section_key"): order_value(section.get("section_order"))
-            for section in sections
-        }
-
-        dynamic_columns = self.repository.fetch_dynamic_columns(section_order_map)
+        sections, dynamic_columns = self.repository.fetch_layout()
         self._normalize_dynamic_columns(dynamic_columns)
 
         section_columns = {

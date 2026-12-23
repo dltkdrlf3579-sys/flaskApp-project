@@ -101,3 +101,13 @@ def column_names(conn: Any, table_name: str) -> list[str]:
 
     return [row["column_name"] for row in get_columns(conn, table_name)]
 
+
+def visible_column_names(conn: Any, table_name: str) -> set[str]:
+    """Resolve the table on this connection's search path just as the board SQL does."""
+    rows = conn.execute(
+        """SELECT attname FROM pg_catalog.pg_attribute
+           WHERE attrelid = pg_catalog.to_regclass(%s)
+             AND attnum > 0 AND NOT attisdropped""",
+        (table_name,),
+    ).fetchall()
+    return {row["attname"] for row in rows}

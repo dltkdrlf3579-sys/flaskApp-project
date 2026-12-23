@@ -244,51 +244,9 @@ def get_user_permission_level(menu_code, permission_type='read'):
         if not login_id:
             return 0
 
-        if dept_id:
-            try:
-                from scoped_permission_check import get_permission_level
-                return get_permission_level(login_id, dept_id, menu_code, permission_type)
-            except Exception as scoped_exc:
-                logger.debug("Scoped permission check failed, falling back to legacy check: %s", scoped_exc)
-
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        # 개인 권한 확인
-        cursor.execute("""
-            SELECT read_level, write_level
-            FROM user_menu_permissions
-            WHERE login_id = %s AND menu_code = %s
-            AND is_active = true
-        """, (login_id, menu_code))
-
-        user_perm = cursor.fetchone()
-
-        # 부서 권한 확인 (legacy fallback)
-        dept_perm = None
-        if dept_id:
-            cursor.execute("""
-                SELECT read_level, write_level
-                FROM dept_menu_permissions
-                WHERE dept_id = %s AND menu_code = %s
-                AND is_active = true
-            """, (dept_id, menu_code))
-
-            dept_perm = cursor.fetchone()
-
-        # OR 연산 (높은 권한 우선)
-        if permission_type == 'read':
-            user_level = user_perm[0] if user_perm else 0
-            dept_level = dept_perm[0] if dept_perm else 0
-        else:  # write
-            user_level = user_perm[1] if user_perm else 0
-            dept_level = dept_perm[1] if dept_perm else 0
-
-        cursor.close()
-        conn.close()
-
-        return max(user_level, dept_level)
-
+        from scoped_permission_check import get_permission_level
+        return get_permission_level(login_id, dept_id, menu_code, permission_type,
+                                    allow_personal_only=True)
     except Exception as e:
         logger.error(f"Error getting permission level: {e}")
         return 0
@@ -402,8 +360,7 @@ def get_user_accessible_menus():
         if not login_id:
             return []
 
-        # Resolve the top bar once per render. Route and write checks still run
-        # against the current session and never trust a cached menu.
+        # Build navigation from the same request-local grants as the route guards.
         from scoped_permission_check import get_user_permission_summary
         levels = get_user_permission_summary(login_id, session.get('deptid'), menu_only=True)
         menus = []

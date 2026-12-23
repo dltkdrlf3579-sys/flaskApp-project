@@ -15,14 +15,14 @@ from db_connection import get_db_connection
 from db.schema import column_names, table_exists
 from db.upsert import safe_upsert
 from repositories.common.board_config import get_board_config
-from utils.board_layout import order_value, sort_columns, sort_sections
+from repositories.common.board_layout_repository import BoardLayoutMixin
 from upload_utils import validate_uploaded_files
 from id_generator import generate_followsop_number
 from timezone_config import get_korean_time
 from list_schema_utils import resolve_child_schema, deserialize_list_rows
 
 
-class DynamicBoardRepository:
+class DynamicBoardRepository(BoardLayoutMixin):
     """Encapsulates database operations used by dynamic, section-driven boards."""
 
     board_type = "follow_sop"
@@ -522,64 +522,6 @@ class DynamicBoardRepository:
         return True
 
     # ------------------------------------------------------------------
-    # Section / column metadata
-
-    def ensure_default_sections(self) -> None:
-        """Ensure 기본 섹션이 존재하도록 보강."""
-
-        with self.connection() as conn:
-            cursor = conn.cursor()
-            for key, name, order in self.default_sections:
-                cursor.execute(
-                    f"SELECT COUNT(*) FROM {self.section_table} WHERE section_key = %s",
-                    (key,),
-                )
-                if self._first_value(cursor.fetchone(), 0) == 0:
-                    cursor.execute(
-                        f"""
-                        INSERT INTO {self.section_table}
-                            (section_key, section_name, section_order, is_active, is_deleted)
-                        VALUES
-                            (%s, %s, %s, 1, 0)
-                        ON CONFLICT (section_key) DO NOTHING
-                        """,
-                        (key, name, order),
-                    )
-            conn.commit()
-
-    def fetch_sections(self) -> List[Dict[str, Any]]:
-        with self.connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                f"""
-                SELECT *
-                FROM {self.section_table}
-                WHERE COALESCE(is_active, 1) = 1
-                  AND COALESCE(is_deleted, 0) = 0
-                ORDER BY section_order
-                """
-            )
-            sections = [dict(row) for row in cursor.fetchall()]
-        return sort_sections(sections)
-
-    def fetch_dynamic_columns(
-        self, section_order_map: Mapping[str, float]
-    ) -> List[Dict[str, Any]]:
-        with self.connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                f"""
-                SELECT *
-                FROM {self.column_table}
-                WHERE COALESCE(is_active, 1) = 1
-                  AND COALESCE(is_deleted, 0) = 0
-                ORDER BY column_order
-                """
-            )
-            rows = [dict(row) for row in cursor.fetchall()]
-        return sort_columns(rows, dict(section_order_map))
-
-    # ------------------------------------------------------------------
     # List queries
 
     def fetch_list(
@@ -800,13 +742,7 @@ class DynamicBoardRepository:
         return detail_context
 
     def fetch_register_context(self, is_popup: bool) -> Dict[str, Any]:
-        self.ensure_default_sections()
-        sections = self.fetch_sections()
-        section_order_map = {
-            section.get('section_key'): order_value(section.get('section_order'))
-            for section in sections
-        }
-        dynamic_columns = self.fetch_dynamic_columns(section_order_map)
+        sections, dynamic_columns = self.fetch_layout()
         renderer_enabled = self._is_child_schema_renderer_enabled()
         for column in dynamic_columns:
             if not isinstance(column, dict):

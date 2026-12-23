@@ -8830,7 +8830,19 @@ def delete_partners():
 # 새로운 메뉴들의 라우트
 @app.after_request
 def add_header(response):
-    """응답 헤더 추가 - 캐시 무효화"""
+    """Allow short browser reuse only for the portal's static UI assets."""
+    if (request.endpoint == 'static' and request.method in ('GET', 'HEAD')
+            and response.status_code in (200, 304) and not app.debug):
+        filename = (request.view_args or {}).get('filename', '')
+        if (filename == 'logo-sample.png' or (
+            filename.startswith(('css/', 'js/', 'icons/', 'styles/', 'images/', 'vendor/'))
+            and filename.lower().endswith(('.css', '.js', '.woff', '.woff2', '.png', '.svg', '.ico'))
+            and '..' not in filename.split('/') and '\\' not in filename
+        )):
+            response.headers['Cache-Control'] = 'private, max-age=600, must-revalidate'
+            response.headers.pop('Pragma', None)
+            response.headers.pop('Expires', None)
+            return response
     response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     response.headers['Pragma'] = 'no-cache'
     response.headers['Expires'] = '0'
@@ -10445,6 +10457,8 @@ def slo():
 @app.before_request
 def auto_sso_redirect():
     """세션이 없으면 자동으로 SSO 시작"""
+    if request.endpoint == 'static' and request.path.startswith('/static/'):
+        return None
 
     # 제외 경로 (SSO, 정적 파일, API 등)
     excluded_paths = [

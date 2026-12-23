@@ -5,6 +5,7 @@ import configparser
 from typing import Optional
 
 from db.postgres import PostgresConnection
+from db.portal_pool import request_connection
 
 
 def _load_config() -> configparser.ConfigParser:
@@ -40,10 +41,10 @@ def get_db_connection(db_path: str = None, timeout: float = 10.0, **_legacy_opti
 
     dsn = _require_postgres_backend(config)
 
-    conn = PostgresConnection(dsn=dsn, timeout=timeout)
-    logging.debug("PostgreSQL connection established: %s", dsn)
-
-    return conn
+    lease = request_connection(config, dsn, timeout)
+    if lease is not None:
+        return lease
+    return PostgresConnection(dsn=dsn, timeout=timeout)
 
 
 def get_postgres_dsn() -> str:

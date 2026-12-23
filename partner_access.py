@@ -11,15 +11,22 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from flask import Blueprint, jsonify, render_template, request, send_file
+from flask import Blueprint, current_app, has_request_context, jsonify, render_template, request, send_file
 
 from config.menu import MENU_CONFIG
 from db_connection import get_db_connection
 from permission_helpers import enforce_permission
 from timezone_config import get_korean_time
+from utils.lookup_cache import LookupCache
 
 
 partner_access_bp = Blueprint("partner_access", __name__)
+
+
+@partner_access_bp.record_once
+def _install_location_cache(state):
+    state.app.extensions["partner_access_locations"] = LookupCache(128)
+
 
 PARTNER_ACCESS_MENU_CODE = "PARTNER_ACCESS"
 DEFAULT_RESULT_LIMIT = 1000
@@ -134,10 +141,15 @@ def _load_config() -> configparser.ConfigParser:
 
 
 def _get_partner_access_config() -> configparser.SectionProxy:
+    if has_request_context() and hasattr(request, "_partner_access_config"):
+        return request._partner_access_config
     config = _load_config()
     if not config.has_section("PARTNER_ACCESS"):
         config.add_section("PARTNER_ACCESS")
-    return config["PARTNER_ACCESS"]
+    section = config["PARTNER_ACCESS"]
+    if has_request_context():
+        request._partner_access_config = section
+    return section
 
 
 def _get_int_config(option_name: str, fallback: int) -> int:
@@ -461,6 +473,19 @@ def _query_distinct_values(
     """
     params.append(_get_distinct_limit())
 
+    # Only reuse shared location options. Search text and actual access records
+    # never enter the cache. The route checks permissions before every lookup.
+    cache = current_app.extensions.get("partner_access_locations") if has_request_context() else None
+    if cache is not None and not search_term and len(params) <= 32:
+        values = cache.get(
+            (sql, tuple(params)), lambda: tuple(_read_location_values(sql, params)),
+            keep=lambda rows: 0 < len(rows) <= 1000 and sum(map(len, rows)) <= 32768,
+        )
+        return list(values)
+    return _read_location_values(sql, params)
+
+
+def _read_location_values(sql, params):
     conn = get_db_connection()
     cursor = conn.cursor()
     try:

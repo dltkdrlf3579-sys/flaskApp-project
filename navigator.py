@@ -16,6 +16,7 @@ from flask import Blueprint, current_app, jsonify, render_template, request, sen
 from navigator_history import load_trends, save_daily
 from werkzeug.serving import is_running_from_reloader
 from permission_helpers import enforce_permission, get_user_permission_level
+from utils.lookup_cache import LookupCache
 
 navigator_bp = Blueprint('navigator', __name__)
 MENU_CODE = 'AX_EHS_NAVIGATOR'
@@ -450,6 +451,7 @@ class NavigatorSnapshots:
         self.worker = None
         self.snapshot = None
         self.failed = False
+        self.views = LookupCache(64)
 
     def start(self):
         with self.lock:
@@ -470,6 +472,7 @@ class NavigatorSnapshots:
             else:
                 with self.lock:
                     self.snapshot, self.failed = snapshot, False
+                    self.views = LookupCache(64)
                 logger.info('Navigator refreshed in %.1fs', monotonic() - started)
                 delay = max(1, self.interval - (monotonic() - started))
             self.stopped.wait(delay)
@@ -477,6 +480,11 @@ class NavigatorSnapshots:
     def read(self):
         with self.lock:
             return self.snapshot, self.failed
+
+    def read_with_views(self):
+        # A request finishing during refresh can only populate the old cache.
+        with self.lock:
+            return self.snapshot, self.failed, self.views
 
 
 @navigator_bp.record_once
@@ -506,7 +514,7 @@ def dashboard_data():
         cache = current_app.extensions['navigator_snapshots']
         if not current_app.testing:
             cache.start()
-        snapshot, failed = cache.read()
+        snapshot, failed, views = cache.read_with_views()
         if snapshot is None:
             if failed:
                 return jsonify({'error': '현황을 불러오지 못했습니다. 조회 설정과 데이터 연결을 확인해 주세요.'}), 503
@@ -517,12 +525,21 @@ def dashboard_data():
         selected = next((work for work in full['work'] if work['id'] == code), None)
         if code and not selected:
             return jsonify({'error': '조회할 업무를 찾을 수 없습니다.'}), 400
-        if level >= 3 and not selected:
-            payload = full
-        else:
-            payload = build_dashboard(settings, level, session.get('user_id'), session.get('deptid'),
-                                      runner=lambda sql, source: results[source, sql], selected=selected)
-        public = {key: value for key, value in payload.items() if key not in ('partners', 'gate')}
+        user_id, dept_id = session.get('user_id'), session.get('deptid')
+        if level >= 3:
+            level, user_id, dept_id = 3, None, None
+
+        def aggregate():
+            payload = full if level >= 3 and not selected else build_dashboard(
+                settings, level, user_id, dept_id,
+                runner=lambda sql, source: results[source, sql], selected=selected,
+            )
+            return {key: value for key, value in payload.items() if key not in ('partners', 'gate')}
+
+        public = views.get(
+            (level, user_id, dept_id, code), aggregate,
+            keep=lambda data: len(data['exceptions']) <= 250,
+        )
         response = jsonify({**public, 'queried_at': full['queried_at'], 'refresh_failed': failed,
                             'history_failed': full.get('history_failed', False)})
         response.headers['Cache-Control'] = 'no-store'

@@ -111,19 +111,22 @@ class PostgresConnection:
 
     is_postgres = True
 
-    def __init__(self, dsn: str, timeout: float = 10.0):
+    def __init__(self, dsn: str, timeout: float = 10.0, *, application_name: str | None = None):
+        options = {"application_name": application_name} if application_name else {}
         if psycopg is not None:
             self._conn = psycopg.connect(
                 dsn,
                 row_factory=dict_row,
                 client_encoding="UTF8",
                 connect_timeout=int(timeout),
+                **options,
             )
         elif psycopg2 is not None:  # pragma: no cover
             self._conn = psycopg2.connect(
                 dsn,
                 cursor_factory=psycopg2.extras.RealDictCursor,
                 connect_timeout=int(timeout),
+                **options,
             )
         else:  # pragma: no cover
             raise ImportError("psycopg is required for PostgreSQL connections")

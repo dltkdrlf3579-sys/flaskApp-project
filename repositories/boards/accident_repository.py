@@ -12,7 +12,7 @@ from flask import session
 from werkzeug.datastructures import FileStorage
 
 from db_connection import get_db_connection
-from db.schema import column_exists
+from db.schema import visible_column_names
 from db.upsert import safe_upsert
 from section_service import SectionConfigService
 from utils.sql_filters import sql_is_active_true, sql_is_deleted_false
@@ -72,23 +72,18 @@ class AccidentRepository:
             'dept_name': session.get('deptname') or session.get('dept_name') or '',
         }
 
-    def _ensure_scope_columns(self, conn) -> None:
-        altered = False
-        for column_name, column_type in self.scope_columns.items():
-            try:
-                if not self._table_has_column(conn, 'accidents_cache', column_name):
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        f"ALTER TABLE accidents_cache ADD COLUMN IF NOT EXISTS {column_name} {column_type}"
-                    )
-                    altered = True
-            except Exception as exc:
-                logging.debug("[ACCIDENT] scope column ensure skipped for %s: %s", column_name, exc)
-        if altered:
-            try:
-                conn.commit()
-            except Exception as exc:
-                logging.debug("[ACCIDENT] scope column commit skipped: %s", exc)
+    def _ensure_scope_columns(self, conn) -> set[str]:
+        # Reuse the same inventory for schema repair, access filters and sorting.
+        columns = visible_column_names(conn, 'accidents_cache')
+        additions = [
+            f"ADD COLUMN IF NOT EXISTS {name} {kind}"
+            for name, kind in self.scope_columns.items() if name not in columns
+        ]
+        if additions:
+            conn.execute("ALTER TABLE accidents_cache " + ", ".join(additions))
+            conn.commit()
+            columns.update(self.scope_columns)
+        return columns
 
     def _accident_permission_level(self, action: str) -> int:
         try:
@@ -153,7 +148,7 @@ class AccidentRepository:
 
         return False
 
-    def _build_scope_filter(self, conn, action: str, alias: str = 's') -> Tuple[str, List[Any]]:
+    def _build_scope_filter(self, columns, action: str, alias: str = 's') -> Tuple[str, List[Any]]:
         level = self._accident_permission_level(action)
         if level >= 3:
             return "1=1", []
@@ -172,12 +167,12 @@ class AccidentRepository:
         params: List[Any] = []
 
         for column_name in ('created_by_login', 'updated_by_login'):
-            if self._table_has_column(conn, 'accidents_cache', column_name):
+            if column_name in columns:
                 clauses.append(f"COALESCE({prefix}{column_name}, '') = %s")
                 params.append(login_id)
 
         for column_name in ('created_by', 'updated_by'):
-            if self._table_has_column(conn, 'accidents_cache', column_name):
+            if column_name in columns:
                 clauses.append(
                     f"(COALESCE({prefix}{column_name}, '') = %s OR COALESCE({prefix}{column_name}, '') LIKE %s)"
                 )
@@ -185,12 +180,12 @@ class AccidentRepository:
 
         if level >= 2:
             for column_name in ('created_by_dept_id', 'updated_by_dept_id'):
-                if dept_id and self._table_has_column(conn, 'accidents_cache', column_name):
+                if dept_id and column_name in columns:
                     clauses.append(f"COALESCE({prefix}{column_name}, '') = %s")
                     params.append(dept_id)
 
             for column_name in ('created_by_dept_name', 'updated_by_dept_name', 'department'):
-                if dept_name and self._table_has_column(conn, 'accidents_cache', column_name):
+                if dept_name and column_name in columns:
                     clauses.append(f"COALESCE({prefix}{column_name}, '') = %s")
                     params.append(dept_name)
 
@@ -218,7 +213,7 @@ class AccidentRepository:
         page, per_page = pagination
 
         with self.connection() as conn:
-            self._ensure_scope_columns(conn)
+            table_columns = self._ensure_scope_columns(conn)
             section_service = SectionConfigService('accident', self.db_path)
             sections = section_service.get_sections() or []
 
@@ -229,7 +224,7 @@ class AccidentRepository:
             section_columns = self._build_section_columns(dynamic_columns, sections)
 
             total_count, accidents = self._fetch_accident_rows(
-                conn, filters, page, per_page
+                conn, filters, page, per_page, table_columns
             )
 
             accidents = self._post_process_accidents(
@@ -752,9 +747,10 @@ class AccidentRepository:
         filters: Mapping[str, Any],
         page: int,
         per_page: int,
+        table_columns: set[str],
     ) -> Tuple[int, List[Dict[str, Any]]]:
         where_deleted = sql_is_deleted_false('s.is_deleted', conn)
-        scope_sql, scope_params = self._build_scope_filter(conn, 'read', alias='s')
+        scope_sql, scope_params = self._build_scope_filter(table_columns, 'read', alias='s')
         query = f"SELECT s.* FROM accidents_cache s WHERE {where_deleted} AND {scope_sql}"
         params: List[Any] = list(scope_params)
 
@@ -787,7 +783,7 @@ class AccidentRepository:
                 except Exception:
                     total_count = 0
 
-        if self._table_has_column(conn, 'accidents_cache', 'created_at'):
+        if 'created_at' in table_columns:
             if getattr(conn, 'is_postgres', False):
                 order_clause = " ORDER BY s.created_at DESC NULLS LAST, s.accident_number DESC"
             else:
@@ -803,12 +799,6 @@ class AccidentRepository:
         data = conn.execute(query, (*params, per_page, offset)).fetchall()
         accidents = [dict(row) for row in data]
         return total_count, accidents
-
-    def _table_has_column(self, conn, table_name: str, column_name: str) -> bool:
-        try:
-            return column_exists(conn, table_name, column_name)
-        except Exception:
-            return False
 
     def _post_process_accidents(
         self,
@@ -827,8 +817,12 @@ class AccidentRepository:
 
         for idx, accident in enumerate(accidents):
             accident['no'] = total_count - offset - idx
+            # SELECT s.* already includes primary_company. Keep its DB value
+            # before custom_data is merged, exactly as the old second read did.
+            primary_company = accident.get('primary_company')
             self._merge_custom_data(accident)
-            self._enrich_accident_metadata(conn, accident)
+            if accident.get('accident_number') and not accident.get('company_name') and primary_company:
+                accident['company_name'] = primary_company
             self._prepare_display_created_at(accident)
 
         try:
@@ -887,24 +881,6 @@ class AccidentRepository:
             accident['custom_data'] = custom_data
         except Exception as exc:
             logging.error(f"Error parsing custom_data: {exc}")
-
-    def _enrich_accident_metadata(self, conn, accident: Dict[str, Any]) -> None:
-        try:
-            if accident.get('accident_number') and not accident.get('company_name'):
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT primary_company
-                    FROM accidents_cache
-                    WHERE accident_number = %s
-                    """,
-                    (accident['accident_number'],),
-                )
-                row = cursor.fetchone()
-                if row and row[0]:
-                    accident['company_name'] = row[0]
-        except Exception:
-            pass
 
     def _prepare_display_created_at(self, accident: Dict[str, Any]) -> None:
         accident_number = str(accident.get('accident_number') or '')

@@ -2,7 +2,7 @@ import json
 import logging
 from datetime import datetime
 from db_connection import get_db_connection
-from db.schema import column_exists
+from db.schema import column_exists, visible_column_names, quote_identifier
 from utils.sql_filters import sql_is_active_true, sql_is_deleted_false
 
 class SectionConfigService:
@@ -28,90 +28,56 @@ class SectionConfigService:
         else:
             return 'section_config'
         
+    def _read_sections(self, conn):
+        table = self.table_name
+        columns = visible_column_names(conn, table)
+        where, params = [], ()
+        if table == 'section_config':
+            where.append("board_type = %s")
+            params = (self.board_type,)
+        if 'is_active' in columns:
+            where.append(sql_is_active_true('is_active', conn))
+        if 'is_deleted' in columns:
+            where.append(sql_is_deleted_false('is_deleted', conn))
+        order = 'section_order' if 'section_order' in columns else 'id'
+        filters = " WHERE " + " AND ".join(where) if where else ""
+        rows = conn.execute(f"SELECT * FROM {quote_identifier(table)}{filters} ORDER BY {order}", params)
+        return [dict(row) for row in rows.fetchall()]
+
     def get_sections(self):
-        """특정 보드 타입의 모든 활성 섹션 가져오기"""
-        conn = get_db_connection(self.db_path)
-        cursor = conn.cursor()
-
-        def _col_exists(table: str, col: str) -> bool:
-            try:
-                return column_exists(conn, table, col)
-            except Exception:
-                return False
-
         try:
-            table = self.table_name
-
-            if table != 'section_config':
-                where_clauses = []
-
-                if _col_exists(table, 'is_active'):
-                    where_clauses.append(sql_is_active_true('is_active', conn))
-                if _col_exists(table, 'is_deleted'):
-                    where_clauses.append(sql_is_deleted_false('is_deleted', conn))
-
-                sql = f"SELECT * FROM {table}"
-                if where_clauses:
-                    sql += " WHERE " + " AND ".join(where_clauses)
-
-                order_column = 'section_order' if _col_exists(table, 'section_order') else 'id'
-                sql += f" ORDER BY {order_column}"
-
-                cursor.execute(sql)
-            else:
-                # safety_instruction 등은 기존 section_config 테이블 사용
-                where = "board_type = %s"
-                if _col_exists('section_config', 'is_active'):
-                    where += f" AND {sql_is_active_true('is_active', conn)}"
-                add_deleted = _col_exists('section_config', 'is_deleted')
-                if add_deleted:
-                    where += f" AND {sql_is_deleted_false('is_deleted', conn)}"
-                sql = f"SELECT * FROM section_config WHERE {where} ORDER BY section_order"
-                cursor.execute(sql, (self.board_type,))
-
-            sections = [dict(row) for row in cursor.fetchall()]
-            return sections
-
-        except Exception as e:
-            logging.error(f"섹션 조회 오류: {e}")
+            with get_db_connection(self.db_path) as conn:
+                return self._read_sections(conn)
+        except Exception as exc:
+            logging.error("Section lookup failed: %s", exc)
             return self._get_default_sections()
-        finally:
-            conn.close()
-    
+
     def get_sections_with_columns(self):
-        """섹션과 해당 컬럼들을 함께 가져오기"""
-        conn = get_db_connection(self.db_path)
-        cursor = conn.cursor()
-        
         try:
-            # 섹션 가져오기
-            sections = self.get_sections()
-            
-            # 각 섹션에 대한 컬럼 가져오기
-            table_name = f"{self.board_type}_column_config"
-            
-            for section in sections:
-                where = f"tab = %s AND {sql_is_active_true('is_active', conn)}"
-                # column_config에 is_deleted 있는지 확인
-                def _has_col(col: str) -> bool:
-                    try:
-                        return column_exists(conn, table_name, col)
-                    except Exception:
-                        return False
-                if _has_col('is_deleted'):
+            with get_db_connection(self.db_path) as conn:
+                sections = self._read_sections(conn)
+                if not sections:
+                    return []
+                table = f"{self.board_type}_column_config"
+                keys = [section['section_key'] for section in sections]
+                slots = ", ".join(["%s"] * len(keys))
+                where = f"tab IN ({slots}) AND {sql_is_active_true('is_active', conn)}"
+                if 'is_deleted' in visible_column_names(conn, table):
                     where += f" AND {sql_is_deleted_false('is_deleted', conn)}"
-                cursor.execute(f"SELECT * FROM {table_name} WHERE {where} ORDER BY column_order", (section['section_key'],))
-                
-                section['columns'] = [dict(row) for row in cursor.fetchall()]
-            
-            return sections
-            
-        except Exception as e:
-            logging.error(f"섹션과 컬럼 조회 오류: {e}")
+                rows = conn.execute(
+                    f"SELECT * FROM {quote_identifier(table)} WHERE {where} ORDER BY column_order",
+                    tuple(keys),
+                )
+                by_tab = {}
+                for row in rows.fetchall():
+                    by_tab.setdefault(row['tab'], []).append(dict(row))
+                for section in sections:
+                    section['columns'] = by_tab.get(section['section_key'], [])
+                return sections
+        except Exception as exc:
+            logging.error("Section and column lookup failed: %s", exc)
             return self._get_default_sections()
-        finally:
-            conn.close()
-    
+
     def _get_default_sections(self):
         """기본 섹션 반환 (폴백용)"""
         if self.board_type == 'accident':
