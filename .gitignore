@@ -25,7 +25,6 @@ static/logo-sample.png
 !docs/contract-ehs-assessment-design.md
 !legacy/AGENTS.md
 !scripts/operations/README.md
-/prompts/contract_evaluation/
 nul
 
 # IDE 및 에디터 설정 폴더 제외
@@ -102,3 +101,11 @@ deletelist/
 !tests/test_contract_evidence.py
 !tests/test_contract_routing.py
 !tests/test_contract_applicability.py
+
+# Local deployment files must not replace site settings on copy.
+/config.ini
+/navigator_config.ini
+/config/contract-evaluation.defaults.ini
+/IQADB_CONNECT*
+/cert/
+/prompts/
