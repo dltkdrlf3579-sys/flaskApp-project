@@ -1,23 +1,13 @@
-{% if is_popup %}
-{% extends "popup-base.html" %}
-{% else %}
-{% extends "base.html" %}
-{% endif %}
+{% extends "board-form-base.html" %}
+{% set board_scoring = true %}
+{% set board_external_scoring = true %}
 
 {% from 'includes/board_form/detail_content.html' import render_detail_content %}
 {% from 'includes/board_form/save_controls.html' import render_save_button %}
 
-{% block head %}
-    {{ super() }}
-    {% include 'includes/board_form_scripts.html' %}
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/scoring-system.css') }}">
-    <script src="{{ url_for('static', filename='js/scoring-system.js') }}"></script>
-    <script src="{{ url_for('static', filename='js/scoring-external.js') }}"></script>
-{% endblock %}
-
 {% block title %}Full Process 등록{% endblock %}
 {% block popup_title %}Full Process 등록{% endblock %}
-{% block content %}
+{% block board_content %}
 
 {% if not is_popup %}
 <div class="page-header">
@@ -153,25 +143,9 @@
                                         {% set options = col.dropdown_options_mapped %}
                                     {% endif %}
                                     {% if is_multi %}
-                                    <div class="dropdown-multi-summary text-muted mb-1" data-summary-for="{{ col.column_key }}">-</div>
-                                    <div class="dropdown-multi-checkboxes" data-checkbox-for="{{ col.column_key }}" data-section="{{ section.section_key }}">
-                                        {% for opt in options %}
-                                        <label class="dropdown-multi-option form-check">
-                                            <input type="checkbox"
-                                                   class="form-check-input me-2 dropdown-multi-checkbox"
-                                                   value="{{ opt.code }}"
-                                                   data-multi-key="{{ col.column_key }}"
-                                                   data-section="{{ section.section_key }}">
-                                            <span class="form-check-label flex-grow-1">{{ opt.value }}</span>
-                                        </label>
-                                        {% endfor %}
-                                    </div>
-                                    <input type="hidden"
-                                           class="dropdown-multi-hidden-value"
-                                           data-field="{{ col.column_key }}"
-                                           data-section="{{ section.section_key }}"
-                                           data-field-type="dropdown_multi_hidden"
-                                           value="">
+                                    {% with stored=[] %}
+                                        {% include "includes/board-multi-select.html" %}
+                                    {% endwith %}
                                     {% else %}
                                     <select id="{{ col.column_key }}" 
                                             class="{{ section.section_key|replace('_', '-') }}-input" 
@@ -523,16 +497,5 @@ document.addEventListener('input', function(e) {
     }
 });
 </script>
-<!-- 공통 첨부파일 스크립트와 스타일 import -->
-{% from 'includes/attachment_section.html' import attachment_scripts, attachment_styles %}
-{{ attachment_styles() }}
-{{ attachment_scripts() }}
-
-
-<!-- Content Editor 스크립트 추가 -->
-<!-- CKEditor 스크립트 -->
-<script src="/static/js/ckeditor-simple.js"></script>
-
-<script src="{{ url_for('static', filename='js/scoring-system.js') }}"></script>
 
 {% endblock %}

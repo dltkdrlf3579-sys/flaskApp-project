@@ -160,6 +160,8 @@ document.addEventListener('DOMContentLoaded', function() {
     
     editorElements.forEach(element => {
         if (element.id && !initializedElements.has(element.id)) {
+            // The base page also has a delayed initializer for non-board editors.
+            if (element.id === 'detailed-content') window.SKIP_GLOBAL_RICHTEXT = true;
             initCKEditor(element.id);
             initializedElements.add(element.id);
         }

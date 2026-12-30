@@ -7,10 +7,14 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from contextlib import nullcontext
+from pathlib import Path
+
+from attachment_storage import discard, queue_removal, save_upload
 from db_connection import get_db_connection
 from db.upsert import safe_upsert
 from list_schema_utils import resolve_child_schema, dump_child_schema
-from upload_utils import sanitize_filename, validate_uploaded_files
+from upload_utils import validate_uploaded_files
 from repositories.common.board_config import BOARD_CONFIGS, get_board_config
 
 class ColumnService:
@@ -271,28 +275,72 @@ class CodeService:
         self.db_path = db_path
     
     def list(self, column_key: str) -> List[Dict]:
-        """드롭다운 코드 목록 조회"""
-        conn = get_db_connection(self.db_path)
-        
-        # v2 테이블 우선 조회
-        codes = conn.execute("""
-            SELECT * FROM dropdown_option_codes_v2
-            WHERE board_type = %s AND column_key = %s AND is_active = 1
-            ORDER BY display_order
-        """, (self.board_type, column_key)).fetchall()
-        
-        # v2에 없으면 레거시 테이블 조회 (임시 호환)
-        if not codes:
-            codes = conn.execute("""
-                SELECT * FROM dropdown_option_codes
-                WHERE column_key = %s AND is_active = 1
-                ORDER BY display_order
-            """, (column_key,)).fetchall()
-        
-        conn.close()
-        
-        return [dict(code) for code in codes]
-    
+        return self.list_many([column_key]).get(column_key, [])
+
+    def list_many(self, keys, *, include_unset=False, legacy=True, connection=None) -> Dict[str, List[Dict]]:
+        """Load the board's active options and fall back by missing key only."""
+        result = {key: [] for key in keys if key}
+        if not result:
+            return result
+        active = "is_active::text IN ('1', 'true')"
+        if include_unset:
+            active = f"({active} OR is_active IS NULL)"
+        with (nullcontext(connection) if connection is not None else get_db_connection(self.db_path)) as conn:
+            placeholders = ", ".join(["%s"] * len(result))
+            rows = conn.execute(f"""
+                SELECT * FROM dropdown_option_codes_v2
+                WHERE board_type = %s AND column_key IN ({placeholders}) AND {active}
+                ORDER BY column_key, display_order
+            """, (self.board_type, *result)).fetchall()
+            for row in rows:
+                result[row["column_key"]].append(dict(row))
+            missing = [key for key, values in result.items() if not values]
+            if legacy and missing:
+                placeholders = ", ".join(["%s"] * len(missing))
+                try:
+                    rows = conn.execute(f"""
+                        SELECT * FROM dropdown_option_codes d
+                        WHERE column_key IN ({placeholders}) AND {active}
+                          AND COALESCE(to_jsonb(d)->>'board_type', %s) = %s
+                        ORDER BY column_key, display_order
+                    """, (*missing, self.board_type, self.board_type)).fetchall()
+                except Exception as exc:
+                    if (getattr(exc, 'sqlstate', None) or getattr(exc, 'pgcode', None)) != '42P01':
+                        raise
+                    conn.rollback()
+                    rows = ()
+                for row in rows:
+                    result[row["column_key"]].append(dict(row))
+        return result
+
+    def display_options(self, keys):
+        """Also handle installations storing an option list in a single JSON value."""
+        return self._format_options(self.list_many(keys, include_unset=True))
+
+    def popup_options(self, keys, *, connection=None):
+        """Registration and detail forms use only explicitly active v2 codes."""
+        rows = self.list_many(keys, legacy=False, connection=connection)
+        return self._format_options(rows, keep_empty=True)
+
+    @staticmethod
+    def _format_options(grouped, *, keep_empty=False):
+        result = {}
+        for key, rows in grouped.items():
+            if len(rows) == 1:
+                value = rows[0]['option_value']
+                if isinstance(value, str) and value.strip().startswith('['):
+                    try:
+                        values = json.loads(value)
+                    except ValueError:
+                        values = None
+                    if isinstance(values, list):
+                        result[key] = [{"code": f"{key.upper()}_{i:03d}", "value": str(v)}
+                                       for i, v in enumerate(values, 1)]
+                        continue
+            result[key] = [{"code": r["option_code"], "value": r["option_value"]} for r in rows
+                           if keep_empty or r['option_code'] is not None or r['option_value'] is not None]
+        return result
+
     def save(self, column_key: str, codes: List[Dict]) -> bool:
         """드롭다운 코드 일괄 저장"""
         conn = get_db_connection(self.db_path)
@@ -431,42 +479,31 @@ class ItemService:
     
     def register(self, data: Dict) -> Dict:
         """아이템 등록"""
-        conn = get_db_connection(self.db_path)
-        cursor = conn.cursor()
-        
-        # 번호 생성
-        year = datetime.now().year
-        month = datetime.now().month
-        
-        cursor.execute(f"""
-            SELECT MAX(CAST(SUBSTR({self.board_type}_number, -4) AS INTEGER))
-            FROM {self.config['cache_table']}
-            WHERE {self.board_type}_number LIKE %s
-        """, (f"{self.config['number_prefix']}-{year:04d}-{month:02d}-%",))
-        
-        max_seq = cursor.fetchone()[0] or 0
-        number = f"{self.config['number_prefix']}-{year:04d}-{month:02d}-{max_seq + 1:04d}"
-        
-        # 데이터 저장
-        cursor.execute(f"""
-            INSERT INTO {self.config['cache_table']}
-            ({self.board_type}_number, {self.board_type}_date, title, content, 
-             custom_data, created_by, created_at, updated_at)
-            VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            RETURNING id
-        """, (
-            number,
-            data.get('date'),
-            data.get('title'),
-            data.get('content'),
-            json.dumps(data.get('custom_data', {})),
-            data.get('created_by', 'system')
-        ))
-        
-        item_id = cursor.fetchone()[0]
-        conn.commit()
-        conn.close()
-        
+        from id_generator import next_number
+
+        with get_db_connection(self.db_path) as conn:
+            cursor = conn.cursor()
+            prefix = f"{self.config['number_prefix']}-{datetime.now():%Y-%m}-"
+            number = next_number(cursor, self.config['cache_table'], f"{self.board_type}_number",
+                                 prefix, 4)
+            # 데이터 저장
+            cursor.execute(f"""
+                INSERT INTO {self.config['cache_table']}
+                ({self.board_type}_number, {self.board_type}_date, title, content,
+                 custom_data, created_by, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                RETURNING id
+            """, (
+                number,
+                data.get('date'),
+                data.get('title'),
+                data.get('content'),
+                json.dumps(data.get('custom_data', {})),
+                data.get('created_by', 'system')
+            ))
+
+            item_id = cursor.fetchone()[0]
+
         return {
             'id': item_id,
             'number': number
@@ -565,137 +602,18 @@ class AttachmentService:
         # ID 컬럼명 설정 (매핑 테이블 사용)
         self.id_column = self.ID_COLUMN_MAP.get(board_type, 'item_id')
         
-        # 테이블 생성 (없으면)
-        self._ensure_table_exists()
-    
-    def _ensure_table_exists(self):
-        """첨부파일 테이블 생성 (없으면)"""
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        cursor = conn.cursor()
-        
-        if not getattr(conn, 'is_postgres', False):
-            raise RuntimeError("AttachmentService는 PostgreSQL 연결에서만 동작합니다. config.ini 설정을 확인하세요.")
+        if board_type not in self.ID_COLUMN_MAP:
+            raise ValueError(f"Unsupported attachment board: {board_type}")
 
-        cursor.execute(
-            f"""
-                CREATE TABLE IF NOT EXISTS {self.attachment_table} (
-                    id SERIAL PRIMARY KEY,
-                    {self.id_column} TEXT NOT NULL,
-                    file_name TEXT NOT NULL,
-                    file_path TEXT NOT NULL,
-                    file_size BIGINT,
-                    mime_type TEXT,
-                    description TEXT,
-                    uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    uploaded_by TEXT DEFAULT 'system',
-                    is_deleted INTEGER DEFAULT 0
-                )
-            """
-        )
-
-        # 호환성: 기존 테이블에 is_deleted 컬럼이 없을 수도 있으므로 보강
-        def _col_exists(table: str, col: str) -> bool:
-            cursor.execute(
-                "SELECT 1 FROM information_schema.columns WHERE table_name = %s AND column_name = %s",
-                (table.lower(), col.lower())
-            )
-            return cursor.fetchone() is not None
-
-        try:
-            if not _col_exists(self.attachment_table, 'is_deleted'):
-                cursor.execute(f"ALTER TABLE {self.attachment_table} ADD COLUMN is_deleted INTEGER DEFAULT 0")
-        except Exception:
-            # 이미 추가되어 있거나 권한 문제 등은 무시 (list()에서 동적 WHERE 처리로 회피)
-            pass
-
-        # uploaded_at 누락 테이블 보강 (정렬 안정성)
-        try:
-            if not _col_exists(self.attachment_table, 'uploaded_at'):
-                cursor.execute(
-                    f"ALTER TABLE {self.attachment_table} ADD COLUMN uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
-                )
-        except Exception:
-            # 이미 존재하거나 권한 이슈는 무시 (list()에서 id로 정렬 폴백)
-            pass
-
-        # 구 스키마 호환: mime_type, uploaded_by 컬럼 보강
-        try:
-            if not _col_exists(self.attachment_table, 'mime_type'):
-                cursor.execute(f"ALTER TABLE {self.attachment_table} ADD COLUMN mime_type TEXT")
-        except Exception:
-            pass
-
-        try:
-            if not _col_exists(self.attachment_table, 'uploaded_by'):
-                cursor.execute(
-                    f"ALTER TABLE {self.attachment_table} ADD COLUMN uploaded_by TEXT DEFAULT 'system'"
-                )
-        except Exception:
-            pass
-
-        # 인덱스 추가 (중앙화된 id_column 사용)
-        cursor.execute(f"""
-            CREATE INDEX IF NOT EXISTS idx_{self.attachment_table}_{self.id_column}
-            ON {self.attachment_table}({self.id_column})
-        """)
-        
-        # 새로 생성한 연결만 닫기
-        if should_close:
-            conn.commit()
-            conn.close()
-        else:
-            conn.commit()  # 커밋은 하지만 연결은 닫지 않음
-    
     def list(self, item_id: str) -> List[Dict]:
-        """
-        특정 아이템의 첨부파일 목록 조회
-        
-        Args:
-            item_id: 아이템 식별자
-            
-        Returns:
-            첨부파일 목록
-        """
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        
-        cursor = conn.cursor()
-        
-        # 컬럼 존재 여부 체크
-        def _has_col(col: str) -> bool:
-            try:
-                cursor.execute(
-                    "SELECT 1 FROM information_schema.columns WHERE table_name = %s AND column_name = %s",
-                    (self.attachment_table.lower(), col.lower())
-                )
-                return cursor.fetchone() is not None
-            except Exception:
-                return False
-
-        # PostgreSQL native query
-        where_deleted = " AND is_deleted = 0" if _has_col('is_deleted') else ""
-        order_col = 'uploaded_at' if _has_col('uploaded_at') else 'id'
-
-        query = f"SELECT * FROM {self.attachment_table} WHERE {self.id_column} = %s{where_deleted} ORDER BY {order_col} DESC"
-        cursor.execute(query, (item_id,))
-        attachments = cursor.fetchall()
-        
-        # 새로 생성한 연결만 닫기
-        if should_close:
-            conn.close()
-        
-        return [dict(attachment) for attachment in attachments]
+        """Migration 019 prepares the schema before requests arrive."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM {self.attachment_table} WHERE {self.id_column} = %s "
+                "AND NOT COALESCE(is_deleted::boolean, false) ORDER BY uploaded_at DESC, id DESC",
+                (item_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def get_list(self, item_id: str) -> List[Dict]:
         """
@@ -703,226 +621,48 @@ class AttachmentService:
         """
         return self.list(item_id)
     
+    def _connection(self):
+        # Only commit/close connections opened here. The board owns a supplied transaction.
+        return nullcontext(self.conn) if self.conn is not None else get_db_connection(self.db_path)
+
     def add(self, item_id: str, file, meta: Dict = None) -> int:
-        """
-        첨부파일 추가
-
-        Args:
-            item_id: 아이템 식별자
-            file: 업로드된 파일 객체 (werkzeug.FileStorage)
-            meta: 추가 메타데이터 (description, uploaded_by 등)
-
-        Returns:
-            첨부파일 ID
-        """
-        import os
-        import time
-
-        # 컬럼 누락으로 인한 예외를 방지하기 위해, add 시점에서도 보강 로직 실행
-        self._ensure_table_exists()
-
         if not file or not file.filename:
             raise ValueError("파일이 없습니다.")
+        return self.bulk_add(item_id, [file], meta)[0]
 
-        valid_files, validation_errors = validate_uploaded_files([file])
-        if validation_errors:
-            raise ValueError(validation_errors[0])
-
-        file_info = valid_files[0]
-
-        original_filename = file_info['safe_filename']
-        timestamp = str(int(time.time()))
-        safe_filename = f"{timestamp}_{original_filename}"
-        
-        # 업로드 경로 생성
-        upload_folder = self.config['upload_path']
-        os.makedirs(upload_folder, exist_ok=True)
-        
-        # 파일 저장
-        file_path = os.path.join(upload_folder, safe_filename)
-        file_info['file'].save(file_path)
-        
-        # 파일 크기 계산
-        file_size = os.path.getsize(file_path)
-        
-        # MIME 타입 추출
-        file_obj = file_info['file']
-        mime_type = file_obj.content_type if hasattr(file_obj, 'content_type') else 'application/octet-stream'
-        
-        # DB에 저장
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        
-        cursor = conn.cursor()
-
-        # PostgreSQL RETURNING clause
-        sql = f"""
-            INSERT INTO {self.attachment_table}
-            ({self.id_column}, file_name, file_path, file_size, mime_type, description, uploaded_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            RETURNING id
-        """
-
-        params = (
-            item_id,
-            original_filename,
-            file_path,
-            file_size,
-            mime_type,
-            meta.get('description', '') if meta else '',
-            meta.get('uploaded_by', 'system') if meta else 'system'
-        )
-
-        try:
-            cursor.execute(sql, params)
-        except Exception as exc:
-            # 컬럼 누락 등 스키마 불일치가 감지되면 재보강 후 한 번 더 시도
-            message = str(exc).lower()
-            if any(keyword in message for keyword in ('mime_type', 'uploaded_by', 'uploaded_at', 'is_deleted')):
-                logging.warning("[%s] attachment insert failed due to schema mismatch. Re-applying ensure step.", self.board_type)
-                self._ensure_table_exists()
-                cursor = conn.cursor()
-                cursor.execute(sql, params)
-            else:
-                raise
-
-        # PostgreSQL에서 RETURNING 결과 가져오기
-        result = cursor.fetchone()
-        attachment_id = result['id'] if result else None
-        conn.commit()
-        
-        # 새로 생성한 연결만 닫기
-        if should_close:
-            conn.close()
-        
-        logging.info(f"[{self.board_type}] 첨부파일 추가: {original_filename} (ID: {attachment_id})")
-        
-        return attachment_id
-    
-    def update_meta(self, attachment_id: int, meta: Dict) -> bool:
-        """
-        첨부파일 메타데이터 수정
-        
-        Args:
-            attachment_id: 첨부파일 ID
-            meta: 수정할 메타데이터
-            
-        Returns:
-            성공 여부
-        """
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        
-        cursor = conn.cursor()
-        
-        update_fields = []
-        params = []
-        
-        if 'description' in meta:
-            update_fields.append("description = %s")
-            params.append(meta['description'])
-
-        if 'uploaded_by' in meta:
-            update_fields.append("uploaded_by = %s")
-            params.append(meta['uploaded_by'])
-        
-        if not update_fields:
-            if should_close:
-                conn.close()
+    def update_meta(self, attachment_id: int, meta: Dict, *, item_id=None) -> bool:
+        fields = [key for key in ("description", "uploaded_by") if key in meta]
+        if not fields:
             return False
-        
-        params.append(attachment_id)
-        
-        cursor.execute(f"""
-            UPDATE {self.attachment_table}
-            SET {', '.join(update_fields)}
-            WHERE id = %s AND is_deleted = 0
-        """, params)
-        
-        conn.commit()
-        success = cursor.rowcount > 0
-        
-        # 새로 생성한 연결만 닫기
-        if should_close:
-            conn.close()
-        
-        return success
-    
-    def delete(self, ids: List[int], hard_delete: bool = False) -> int:
-        """
-        첨부파일 삭제 (기본: soft delete)
-        
-        Args:
-            ids: 삭제할 첨부파일 ID 목록
-            hard_delete: True면 실제 파일도 삭제
-            
-        Returns:
-            삭제된 개수
-        """
+        params = [meta[key] for key in fields] + [attachment_id]
+        where = "id = %s AND NOT COALESCE(is_deleted::boolean, false)"
+        if item_id is not None:
+            where += f" AND {self.id_column} = %s"
+            params.append(item_id)
+        with self._connection() as conn:
+            updates = ", ".join(f"{key} = %s" for key in fields)
+            return conn.execute(f"UPDATE {self.attachment_table} SET {updates} WHERE {where}", params).rowcount > 0
+
+    def delete(self, ids: List[int], hard_delete: bool = False, *, item_id=None) -> int:
         if not ids:
             return 0
-        
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        cursor = conn.cursor()
-        
-        if hard_delete:
-            # 파일 경로 먼저 조회
-            cursor.execute(f"""
-                SELECT file_path FROM {self.attachment_table}
-                WHERE id IN ({','.join(['%s'] * len(ids))})
-            """, ids)
-            file_paths = [row[0] for row in cursor.fetchall()]
-            
-            # DB에서 삭제
-            cursor.execute(f"""
-                DELETE FROM {self.attachment_table}
-                WHERE id IN ({','.join(['%s'] * len(ids))})
-            """, ids)
-            
-            # 실제 파일 삭제
-            import os
-            for file_path in file_paths:
-                if os.path.exists(file_path):
-                    try:
-                        os.remove(file_path)
-                        logging.info(f"파일 삭제: {file_path}")
-                    except Exception as e:
-                        logging.error(f"파일 삭제 실패: {file_path}, {e}")
-        else:
-            # Soft delete
-            cursor.execute(f"""
-                UPDATE {self.attachment_table}
-                SET is_deleted = 1
-                WHERE id IN ({','.join(['%s'] * len(ids))})
-            """, ids)
-        
-        deleted_count = cursor.rowcount
-        conn.commit()
-        
-        # 새로 생성한 연결만 닫기
-        if should_close:
-            conn.close()
-        
-        logging.info(f"[{self.board_type}] {deleted_count}개 첨부파일 삭제")
-        
-        return deleted_count
-    
+        params = list(ids)
+        where = f"id IN ({', '.join(['%s'] * len(ids))})"
+        if item_id is not None:
+            where += f" AND {self.id_column} = %s"
+            params.append(item_id)
+        with self._connection() as conn:
+            if hard_delete:
+                rows = conn.execute(
+                    f"DELETE FROM {self.attachment_table} WHERE {where} RETURNING file_path", params
+                ).fetchall()
+                queue_removal(conn, self.attachment_table, self.config['upload_path'],
+                              [r["file_path"] for r in rows if r["file_path"]])
+                return len(rows)
+            return conn.execute(
+                f"UPDATE {self.attachment_table} SET is_deleted = '1' WHERE {where}", params
+            ).rowcount
+
     def download(self, attachment_id: int) -> Optional[Dict]:
         """
         첨부파일 다운로드 정보 조회
@@ -933,26 +673,14 @@ class AttachmentService:
         Returns:
             파일 정보 (path, name, mime_type)
         """
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        
-        cursor = conn.cursor()
-
-        cursor.execute(
-            f"SELECT file_path, file_name, mime_type FROM {self.attachment_table} "
-            "WHERE id = %s AND is_deleted = 0",
-            (attachment_id,)
-        )
-        attachment = cursor.fetchone()
+        with self._connection() as conn:
+            attachment = conn.execute(
+                f"SELECT file_path, file_name, mime_type FROM {self.attachment_table} "
+                "WHERE id = %s AND NOT COALESCE(is_deleted::boolean, false)",
+                (attachment_id,),
+            ).fetchone()
 
         if not attachment:
-            if should_close:
-                conn.close()
             logging.debug(
                 "[%s] attachment not found: table=%s id=%s",
                 self.board_type,
@@ -969,12 +697,7 @@ class AttachmentService:
         if not os.path.isabs(file_path):
             file_path = os.path.join(os.getcwd(), file_path.lstrip('/\\'))
 
-        exists = os.path.exists(file_path)
-
-        if should_close:
-            conn.close()
-
-        if not exists:
+        if not os.path.exists(file_path):
             logging.debug(
                 "[%s] attachment missing on disk: id=%s path=%s",
                 self.board_type,
@@ -990,88 +713,26 @@ class AttachmentService:
         }
     
     def bulk_add(self, item_id: str, files: List, meta: Dict = None) -> List[int]:
-        """
-        여러 파일 일괄 업로드
-        
-        Args:
-            item_id: 아이템 식별자
-            files: 파일 목록
-            meta: 공통 메타데이터
-            
-        Returns:
-            첨부파일 ID 목록
-        """
-        import os
-        import time
-        attachment_ids = []
-
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        
-        cursor = conn.cursor()
-        
-        valid_files, validation_errors = validate_uploaded_files(files)
-        if validation_errors:
-            if should_close:
-                conn.close()
-            raise ValueError(validation_errors[0])
-
-        for file_info in valid_files:
-            try:
-                file = file_info['file']
-                original_filename = sanitize_filename(file_info['safe_filename'])
-                timestamp = str(int(time.time()))
-                safe_filename = f"{timestamp}_{original_filename}"
-
-                upload_folder = self.config['upload_path']
-                os.makedirs(upload_folder, exist_ok=True)
-
-                file_path = os.path.join(upload_folder, safe_filename)
-                file.save(file_path)
-
-                file_size = os.path.getsize(file_path)
-                mime_type = file.content_type if hasattr(file, 'content_type') else 'application/octet-stream'
-
-                sql = f"""
+        valid_files, errors = validate_uploaded_files(files)
+        if errors:
+            raise ValueError(errors[0])
+        meta = meta or {}
+        ids = []
+        with self._connection() as conn:
+            for info in valid_files:
+                file, name = info["file"], info["safe_filename"]
+                path = save_upload(self.config["upload_path"], name, file)
+                conn.on_transaction_end(rolled_back=lambda p=path: discard(p))
+                row = conn.execute(f"""
                     INSERT INTO {self.attachment_table}
                     ({self.id_column}, file_name, file_path, file_size, mime_type, description, uploaded_by)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    RETURNING id
-                """
+                    VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
+                """, (item_id, name, path, Path(path).stat().st_size,
+                      getattr(file, "content_type", None) or "application/octet-stream",
+                      meta.get("description", ""), meta.get("uploaded_by", "system"))).fetchone()
+                ids.append(row["id"])
+        return ids
 
-                cursor.execute(sql, (
-                    item_id,
-                    original_filename,
-                    file_path,
-                    file_size,
-                    mime_type,
-                    meta.get('description', '') if meta else '',
-                    meta.get('uploaded_by', 'system') if meta else 'system'
-                ))
-
-                result = cursor.fetchone()
-                attachment_id = result[0] if result else None
-                attachment_ids.append(attachment_id)
-                logging.info(f"[{self.board_type}] 첨부파일 추가: {original_filename} (ID: {attachment_id})")
-
-            except Exception as e:
-                logging.error(f"파일 업로드 실패: {file_info['file'].filename}, {e}")
-                continue
-        
-        # 커밋
-        conn.commit()
-        
-        # 새로 생성한 연결만 닫기
-        if should_close:
-            conn.close()
-        
-        return attachment_ids
-    
     def get_stats(self, item_id: str = None) -> Dict:
         """
         첨부파일 통계 조회
@@ -1082,43 +743,31 @@ class AttachmentService:
         Returns:
             통계 정보
         """
-        # 기존 연결이 있으면 재사용, 없으면 새로 생성
-        if self.conn:
-            conn = self.conn
-            should_close = False
-        else:
-            conn = get_db_connection(self.db_path)
-            should_close = True
-        
-        cursor = conn.cursor()
+        with self._connection() as conn:
+            cursor = conn.cursor()
+            if item_id:
+                cursor.execute(f"""
+                    SELECT
+                        COUNT(*) as total_count,
+                        SUM(file_size) as total_size,
+                        AVG(file_size) as avg_size,
+                        MAX(file_size) as max_size
+                    FROM {self.attachment_table}
+                    WHERE {self.id_column} = %s AND NOT COALESCE(is_deleted::boolean, false)
+                """, (item_id,))
+            else:
+                cursor.execute(f"""
+                    SELECT
+                        COUNT(*) as total_count,
+                        SUM(file_size) as total_size,
+                        AVG(file_size) as avg_size,
+                        MAX(file_size) as max_size,
+                        COUNT(DISTINCT {self.id_column}) as item_count
+                    FROM {self.attachment_table}
+                    WHERE NOT COALESCE(is_deleted::boolean, false)
+                """)
 
-        if item_id:
-            cursor.execute(f"""
-                SELECT
-                    COUNT(*) as total_count,
-                    SUM(file_size) as total_size,
-                    AVG(file_size) as avg_size,
-                    MAX(file_size) as max_size
-                FROM {self.attachment_table}
-                WHERE {self.id_column} = %s AND is_deleted = 0
-            """, (item_id,))
-        else:
-            cursor.execute(f"""
-                SELECT
-                    COUNT(*) as total_count,
-                    SUM(file_size) as total_size,
-                    AVG(file_size) as avg_size,
-                    MAX(file_size) as max_size,
-                    COUNT(DISTINCT {self.id_column}) as item_count
-                FROM {self.attachment_table}
-                WHERE is_deleted = 0
-            """)
-
-        stats = cursor.fetchone()
-
-        # 새로 생성한 연결만 닫기
-        if should_close:
-            conn.close()
+            stats = cursor.fetchone()
 
         # Convert tuple to dict
         if item_id:

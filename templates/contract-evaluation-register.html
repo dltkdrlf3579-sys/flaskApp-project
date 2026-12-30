@@ -230,8 +230,9 @@
                 </div>
             </div>
             {% if can_edit %}<div class="attachment-guide">
-                PDF, DOCX, PPTX, XLSX, JPG, JPEG, PNG 파일을 여러 개 선택하거나 이곳에 끌어 놓으세요.
-                압축파일은 PC에서 압축을 푼 뒤 올려 주세요. 파일당 최대 {{ max_upload_size_mb }} MB입니다.
+                {{ allowed_extensions|join(', ')|upper }} 파일을 여러 개 선택하거나 이곳에 끌어 놓으세요. 파일당 최대 {{ max_upload_size_mb }} MB입니다.
+                <div>결재메일은 본문과 삽입 이미지를 읽습니다. 메일에 첨부된 별도 문서는 따로 올리고, 압축파일은 풀어서 올려 주세요.</div>
+                <div id="attachment-notice" role="status" aria-live="polite"></div>
             </div>{% endif %}
             <div class="section-content attachment-scroll">
                 <input
@@ -334,7 +335,7 @@
     </dialog>
     {% endif %}
     {% if evaluation %}<p id="grading-feedback" class="grading-note" role="status" hidden></p>
-    <script defer src="{{ url_for('static', filename='js/contract-evaluation-grading.js', v='picker-1') }}"
+    <script defer src="{{ url_for('static', filename='js/contract-evaluation-grading.js', v='progress-2') }}"
             data-panel-url="{{ url_for('contract_evaluation.contract_evaluation_detail_page', evaluation_id=evaluation.evaluation_id, panel='grading') }}"
             data-run-url="{{ url_for('contract_evaluation.contract_evaluation_ai_job_create', evaluation_id=evaluation.evaluation_id) }}"
             data-revision="{{ evaluation.revision }}" data-key="{{ grading_key }}"></script>{% endif %}
@@ -358,6 +359,9 @@ function toggleContractEvaluationSection(contentId, button) {
     const maxFileSizeBytes = {{ max_upload_size_mb }} * 1024 * 1024;
     const allowedExtensions = new Set({{ allowed_extensions | tojson }});
     const selectedFiles = [];
+    const attachmentNotice = document.getElementById('attachment-notice');
+    let fileChecks = Promise.resolve();
+    let excluded = 0;
     const isPopup = {{ 'true' if is_popup else 'false' }};
     let nextFileId = 1;
     const existingCount = {{ attachments|length }};
@@ -412,12 +416,12 @@ function toggleContractEvaluationSection(contentId, button) {
         button.classList.toggle('btn-outline-secondary', pending);
         button.textContent = item ? '교체 취소' : deleted ? '삭제 취소' : '삭제';
         button.setAttribute('aria-label', row.querySelector('.file-link').textContent + ' ' + button.textContent);
-        message.textContent = item ? item.file.name + (needsFile(item) ? ' · 다시 선택 필요' : ' · 교체 예정') : (deleted ? '삭제 예정' : '');
-        updateFileSummary();
+        message.textContent = item ? item.displayName + (needsFile(item) ? ' · 다시 선택 필요' : ' · 교체 예정') : (deleted ? '삭제 예정' : '');
     }
     function restoreDraft() {
         try {
             for (const key of Object.keys(sessionStorage)) {
+                if (key === recordPrefix + 'attachment-notice') continue;
                 if (key.startsWith(namespace) && !key.startsWith(ownerPrefix) ||
                     key.startsWith(recordPrefix) && key !== draftKey) sessionStorage.removeItem(key);
             }
@@ -437,7 +441,6 @@ function toggleContractEvaluationSection(contentId, button) {
                 const id = row.dataset.existingId;
                 if (savedReplacements.has(id)) replacements.set(id,revive(savedReplacements.get(id)));
                 else if (draft.removed.includes(id)) deletedFiles.add(id);
-                updateFileRow(row);
             });
             renderFiles();
             draftMessage.hidden = false;
@@ -572,7 +575,54 @@ function toggleContractEvaluationSection(contentId, button) {
         document.getElementById('file-size').textContent = (totalBytes / (1024 * 1024)).toFixed(2);
     }
 
+    function attachmentSummary(duplicates, renamed) {
+        return [duplicates && '중복 파일 ' + duplicates + '개 제외',
+                renamed && '같은 이름의 파일 ' + renamed + '개에 번호 추가'].filter(Boolean).join(' · ');
+    }
+
+    function uploadName(name) {
+        // Match the server's sanitized display names, keeping a numbered download intact.
+        const numbered = name.trim().match(/^(.+)( \([1-9][0-9]*\))(\.[a-zA-Z0-9]+)$/);
+        const source = numbered ? numbered[1] + numbered[3] : name.trim();
+        const clean = source.normalize('NFKC').replace(/[\\/]/g, '_')
+            .replace(/[^0-9A-Za-z가-힣._-]+/g, '_').replace(/^[._ ]+|[._ ]+$/g, '');
+        return numbered ? clean.replace(/(\.[^.]+)$/, numbered[2] + '$1') : clean;
+    }
+
+    function planFileNames() {
+        const used = new Map();
+        const rows = form.querySelectorAll('[data-existing-id]');
+        for (const row of rows) {
+            const id = row.dataset.existingId;
+            if (!deletedFiles.has(id) && !replacements.has(id)) {
+                used.set(row.querySelector('.file-link').textContent.toLowerCase(), Number(row.dataset.size));
+            }
+        }
+        let renamed = 0;
+        let verifyOnSave = false;
+        for (const item of [...selectedFiles, ...replacements.values()]) {
+            const name = uploadName(item.file.name);
+            item.displayName = name;
+            if (used.has(name.toLowerCase())) {
+                const dot = name.lastIndexOf('.');
+                const stem = name.slice(0, dot).replace(/ \([1-9][0-9]*\)$/, '');
+                let n = 1;
+                do {
+                    item.displayName = stem + ' (' + n++ + ')' + name.slice(dot);
+                } while (used.has(item.displayName.toLowerCase()));
+                if (used.get(name.toLowerCase()) === item.file.size) verifyOnSave = true;
+                renamed++;
+            }
+            used.set(item.displayName.toLowerCase(), item.file.size);
+        }
+        rows.forEach(updateFileRow);
+        attachmentNotice.textContent = verifyOnSave
+            ? [attachmentSummary(excluded, 0), '저장할 때 같은 이름의 파일을 비교해 중복은 제외하고 다른 파일에만 번호를 붙입니다.'].filter(Boolean).join(' · ')
+            : attachmentSummary(excluded, renamed);
+    }
+
     function renderFiles() {
+        planFileNames();
         tableBody.replaceChildren();
 
         if (selectedFiles.length === 0) {
@@ -604,8 +654,8 @@ function toggleContractEvaluationSection(contentId, button) {
             icon.textContent = '📄';
             const fileName = document.createElement('span');
             fileName.className = 'file-name-text';
-            fileName.title = item.file.name;
-            fileName.textContent = item.file.name;
+            fileName.title = item.displayName;
+            fileName.textContent = item.displayName;
             const fileSize = document.createElement('span');
             fileSize.className = 'file-size';
             fileSize.textContent = `(${formatFileSize(item.file.size)})`;
@@ -647,7 +697,7 @@ function toggleContractEvaluationSection(contentId, button) {
             const removeButton = document.createElement('button');
             removeButton.className = 'btn btn-sm btn-outline-danger';
             removeButton.type = 'button';
-            removeButton.setAttribute('aria-label', `${item.file.name} 삭제`);
+            removeButton.setAttribute('aria-label', `${item.displayName} 삭제`);
             removeButton.textContent = '삭제';
             removeButton.addEventListener('click', () => {
                 const targetIndex = selectedFiles.findIndex(fileItem => fileItem.id === item.id);
@@ -682,17 +732,50 @@ function toggleContractEvaluationSection(contentId, button) {
         return '';
     }
 
-    function addFiles(files) {
+    async function sameContents(a, b) {
+        // Only local, same-name, same-size files reach this point. Bound memory for large PDFs.
+        const chunk = 1024 * 1024;
+        try {
+            for (let i = 0; i < a.size; i += chunk) {
+                const [left, right] = await Promise.all([a, b].map(f => f.slice(i, i + chunk).arrayBuffer()));
+                const x = new Uint8Array(left), y = new Uint8Array(right);
+                if (x.length !== y.length || x.length !== Math.min(chunk, a.size - i)) return false;
+                for (let j = 0; j < x.length; j++) if (x[j] !== y[j]) return false;
+            }
+            return true;
+        } catch (_) {
+            return false; // Leave verification to the server.
+        }
+    }
+
+    async function addSelection(files) {
         const messages = [];
         clearErrors();
         for (const file of files) {
             const error = checkFile(file);
-            if (error) messages.push(error);
+            if (error) { messages.push(error); continue; }
+            const name = uploadName(file.name).toLowerCase();
+            const candidates = selectedFiles.filter(item => item.file instanceof File &&
+                item.file.size === file.size && uploadName(item.file.name).toLowerCase() === name);
+            let duplicate = false;
+            for (const item of candidates) {
+                attachmentNotice.textContent = '같은 이름의 파일을 비교하고 있습니다.';
+                if (await sameContents(item.file, file) && selectedFiles.includes(item)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) excluded++;
             else selectedFiles.push({id: nextFileId++, file, description: ''});
         }
         renderFiles();
         saveDraft();
         if (messages.length) showErrors(messages);
+    }
+
+    function addFiles(files) {
+        const selection = Array.from(files);
+        fileChecks = fileChecks.then(() => addSelection(selection));
     }
 
     fileInput.addEventListener('change', () => {
@@ -722,7 +805,7 @@ function toggleContractEvaluationSection(contentId, button) {
             const prior = replacements.get(row.dataset.existingId);
             if (prior?.uploadId) discardUploads([prior.uploadId]);
             replacements.set(row.dataset.existingId, {file, description: ''});
-            updateFileRow(row);
+            renderFiles();
             saveDraft();
         });
     });
@@ -739,7 +822,7 @@ function toggleContractEvaluationSection(contentId, button) {
         } else {
             deletedFiles.add(id);
         }
-        updateFileRow(row);
+        renderFiles();
         saveDraft();
     }));
     document.getElementById('select-partner').addEventListener('click', () => {
@@ -758,6 +841,12 @@ function toggleContractEvaluationSection(contentId, button) {
     };
     restoreDraft();
     {% if evaluation %}
+    try {
+        const noticeKey = recordPrefix + 'attachment-notice';
+        const summary = sessionStorage.getItem(noticeKey);
+        if (summary) attachmentNotice.textContent = summary;
+        sessionStorage.removeItem(noticeKey);
+    } catch (_) {}
     function hasChanges() {
         return ['title','description','business_number'].some(name =>
             form.elements[name].value !== form.elements[name].defaultValue) ||
@@ -785,6 +874,11 @@ function toggleContractEvaluationSection(contentId, button) {
 
     form.addEventListener('submit', async event => {
         event.preventDefault();
+        let checking;
+        do {
+            checking = fileChecks;
+            await checking;
+        } while (checking !== fileChecks);
         if (saveButton.disabled) return;
         clearErrors();
         if (!form.reportValidity()) {
@@ -834,7 +928,6 @@ function toggleContractEvaluationSection(contentId, button) {
                 if (payload.missing_upload_id) {
                     const missing = additions.find(item => item.uploadId === payload.missing_upload_id);
                     if (missing) missing.uploadId = null;
-                    document.querySelectorAll('[data-existing-id]').forEach(updateFileRow);
                     renderFiles();
                     saveDraft();
                 }
@@ -843,6 +936,12 @@ function toggleContractEvaluationSection(contentId, button) {
             }
 
             clearDraft();
+            const summary = attachmentSummary(excluded + (payload.duplicate_count || 0), payload.renamed_count);
+            if (summary) {
+                try {
+                    sessionStorage.setItem(ownerPrefix + payload.evaluation_id + '/attachment-notice', summary);
+                } catch (_) {}
+            }
             if (window.opener && !window.opener.closed) window.opener.location.reload();
             const next = new URL(payload.redirect_url, location.origin);
             if (isPopup) next.searchParams.set('popup','1');

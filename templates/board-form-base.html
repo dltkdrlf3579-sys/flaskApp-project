@@ -1,0 +1,52 @@
+{% extends "popup-base.html" if is_popup else "base.html" %}
+
+{% block head %}
+    {{ super() }}
+    {% if board_fields_enabled | default(true) %}
+        {% include 'includes/board_form_scripts.html' %}
+    {% endif %}
+    {% if board_scoring %}
+        <link rel="stylesheet" href="{{ url_for('static', filename='css/scoring-system.css') }}">
+        <script src="{{ url_for('static', filename='js/scoring-system.js') }}"></script>
+    {% endif %}
+    {% if board_external_scoring %}
+        <script src="{{ url_for('static', filename='js/scoring-external.js') }}"></script>
+    {% endif %}
+{% endblock %}
+
+{# popup-base loads the editor itself. Only base.html renders this block. #}
+{% block board_editor %}
+    {% if board_editor_enabled | default(true) %}
+        <script src="{{ url_for('static', filename='js/ckeditor-simple.js') }}"></script>
+    {% endif %}
+{% endblock %}
+
+{% block content %}
+    {% block board_content %}{% endblock %}
+    {% from 'includes/attachment_section.html' import attachment_scripts, attachment_styles %}
+    {{ attachment_styles() }}
+    {{ attachment_scripts() }}
+    {% if board_number_fields %}
+<script>
+// 숫자 입력 유효성 검사 함수들
+function isNumberKey(evt, inputEl) {
+    var charCode = (evt.which) ? evt.which : evt.keyCode;
+    var t = (inputEl && inputEl.getAttribute('data-number-type')) || 'float';
+    if (charCode > 31 && (charCode < 48 || charCode > 57)) {
+        if (t === 'float' && charCode === 46) return true; // '.' 허용 (실수)
+        return false;
+    }
+    return true;
+}
+
+function validateNumberInput(input) {
+    const t = input.getAttribute('data-number-type') || 'float';
+    const value = input.value;
+    const numericValue = t === 'integer' ? value.replace(/[^0-9]/g, '') : value.replace(/[^0-9.]/g, '');
+    if (value !== numericValue) {
+        input.value = numericValue;
+    }
+}
+</script>
+    {% endif %}
+{% endblock %}

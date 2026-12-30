@@ -349,7 +349,22 @@ def test_upload_run_replace_cleanup_and_reregister(tmp_path, monkeypatch):
         second = saved.json["job_id"]
         assert second != first and client.post(endpoint + "/edit", data=updated).json["job_id"] == second
         assert all(a["assessment_status"] == "평가 대기" for a in state(second)["attachments"])
+        poll_url = f"/contract-evaluation/{evaluation}?panel=grading"
+        snapshot = client.get(poll_url, headers={"X-Grading-Version": "initial"}).json
+        assert snapshot["version"] and snapshot["html"]
+        headers = {"X-Grading-Version": snapshot["version"]}
+        with monkeypatch.context() as patches:
+            def no_reload(*args):
+                raise AssertionError("An unchanged panel loaded full evidence")
+            patches.setattr(board, "_load_contract_evaluation_detail", no_reload)
+            pulse = client.get(poll_url, headers=headers).json
+            assert pulse["activity"] and "html" not in pulse and "files" not in pulse
+        with get_db_connection() as database:
+            database.execute("UPDATE attachments SET description=description WHERE id=%s",
+                             (state(second)["attachments"][0]["id"],))
+        assert client.get(poll_url, headers=headers).json["version"] != snapshot["version"]
         worker._execute_claim(worker._claim_next_job())
+        assert "html" in client.get(poll_url, headers=headers).json
         two = state(second)
         assert two["job"]["business_number"] == "222-22-22222"
         assert one["job"]["business_number"] == "012-34-56789"

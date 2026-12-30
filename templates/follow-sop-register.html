@@ -1,22 +1,13 @@
-{% if is_popup %}
-{% extends "popup-base.html" %}
-{% else %}
-{% extends "base.html" %}
-{% endif %}
+{% extends "board-form-base.html" %}
+{% set board_scoring = true %}
+{% set board_number_fields = true %}
 
 {% from 'includes/board_form/detail_content.html' import render_detail_content %}
 {% from 'includes/board_form/save_controls.html' import render_save_button %}
 
-{% block head %}
-    {{ super() }}
-    {% include 'includes/board_form_scripts.html' %}
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/scoring-system.css') }}">
-    <script src="{{ url_for('static', filename='js/scoring-system.js') }}"></script>
-{% endblock %}
-
 {% block title %}Follow SOP 등록{% endblock %}
 {% block popup_title %}Follow SOP 등록{% endblock %}
-{% block content %}
+{% block board_content %}
 
 {% if not is_popup %}
 <div class="page-header">
@@ -150,25 +141,9 @@
                                         {% set options = col.dropdown_options_mapped %}
                                     {% endif %}
                                     {% if is_multi %}
-                                    <div class="dropdown-multi-summary text-muted mb-1" data-summary-for="{{ col.column_key }}">-</div>
-                                    <div class="dropdown-multi-checkboxes" data-checkbox-for="{{ col.column_key }}" data-section="{{ section.section_key }}">
-                                        {% for opt in options %}
-                                        <label class="dropdown-multi-option form-check">
-                                            <input type="checkbox"
-                                                   class="form-check-input me-2 dropdown-multi-checkbox"
-                                                   value="{{ opt.code }}"
-                                                   data-multi-key="{{ col.column_key }}"
-                                                   data-section="{{ section.section_key }}">
-                                            <span class="form-check-label flex-grow-1">{{ opt.value }}</span>
-                                        </label>
-                                        {% endfor %}
-                                    </div>
-                                    <input type="hidden"
-                                           class="dropdown-multi-hidden-value"
-                                           data-field="{{ col.column_key }}"
-                                           data-section="{{ section.section_key }}"
-                                           data-field-type="dropdown_multi_hidden"
-                                           value="">
+                                    {% with stored=[] %}
+                                        {% include "includes/board-multi-select.html" %}
+                                    {% endwith %}
                                     {% else %}
                                     <select id="{{ col.column_key }}" 
                                             class="{{ section.section_key|replace('_', '-') }}-input" 
@@ -486,37 +461,5 @@ const registerFollowSop = BoardDetail.createUpdater({
 window.registerFollowSop = registerFollowSop;
 
 </script>
-<!-- 공통 첨부파일 스크립트와 스타일 import -->
-{% from 'includes/attachment_section.html' import attachment_scripts, attachment_styles %}
-{{ attachment_styles() }}
-{{ attachment_scripts() }}
-
-
-<!-- CKEditor 스크립트 -->
-<script src="/static/js/ckeditor-simple.js"></script>
-
-<script>
-// 숫자 입력 유효성 검사 함수들
-function isNumberKey(evt, inputEl) {
-    var charCode = (evt.which) ? evt.which : evt.keyCode;
-    var t = (inputEl && inputEl.getAttribute('data-number-type')) || 'float';
-    if (charCode > 31 && (charCode < 48 || charCode > 57)) {
-        if (t === 'float' && charCode === 46) return true;
-        return false;
-    }
-    return true;
-}
-
-function validateNumberInput(input) {
-    const t = input.getAttribute('data-number-type') || 'float';
-    const value = input.value;
-    const numericValue = t === 'integer' ? value.replace(/[^0-9]/g, '') : value.replace(/[^0-9.]/g, '');
-    if (value !== numericValue) {
-        input.value = numericValue;
-    }
-}
-</script>
-
-<!-- scoring-system.js는 head에서 로드됨; 별도 서버호출 계산 제거 (클라이언트 합산) -->
 
 {% endblock %}

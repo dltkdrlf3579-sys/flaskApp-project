@@ -10,6 +10,7 @@ import numpy as np
 import json
 import re
 from db_connection import get_db_connection, get_postgres_dsn
+from db.master_sync import count_rows, refresh, replace_partners
 from db.upsert import safe_upsert
 
 # 설정 파일 로드
@@ -20,15 +21,15 @@ config_path = os.path.join(os.path.dirname(__file__), 'config.ini')
 config.read(config_path, encoding='utf-8')
 module_folder = config.get('DATABASE', 'IQADB_MODULE_PATH')
 
-# IQADB_CONNECT310 모듈 로드
+# IQADB_CONNECT3 모듈 로드
 try:
     sys.path.insert(0, os.path.abspath(module_folder))
-    from IQADB_CONNECT310 import *
+    from IQADB_CONNECT3 import iqadb1
     IQADB_AVAILABLE = True
-    print(f"[SUCCESS] IQADB_CONNECT310 모듈 로드 성공: {module_folder}")
+    print(f"[SUCCESS] IQADB_CONNECT3 모듈 로드 성공: {module_folder}")
 except ImportError as e:
     IQADB_AVAILABLE = False
-    print(f"[WARNING] IQADB_CONNECT310 모듈을 가져올 수 없습니다: {e}")
+    print(f"[WARNING] IQADB_CONNECT3 모듈을 가져올 수 없습니다: {e}")
 except Exception as e:
     IQADB_AVAILABLE = False
     print(f"[ERROR] IQADB 모듈 로드 중 오류 발생: {e}")
@@ -267,10 +268,10 @@ def _coerce_datetime_value(value):
 
 def execute_SQL(query):
     """
-    기존 성공 방식: IQADB_CONNECT310을 사용한 데이터베이스 조회
+    기존 성공 방식: IQADB_CONNECT3을 사용한 데이터베이스 조회
     """
     if not IQADB_AVAILABLE:
-        raise Exception("IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+        raise Exception("IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
     
     conn = iqadb1()
     try:
@@ -585,57 +586,32 @@ class PartnerDataManager:
     def sync_partners_from_external_db(self):
         """외부 DB에서 협력사 마스터 데이터 동기화"""
         if not IQADB_AVAILABLE:
-            logging.error("IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            logging.error("IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
         
         try:
             # config.ini에서 PARTNERS_QUERY 가져오기
             query = self.config.get('MASTER_DATA_QUERIES', 'PARTNERS_QUERY')
-            print(f"[INFO] 실행할 쿼리: {query[:100]}...")
             
             # 외부 DB에서 데이터 조회
-            print("[INFO] IQADB_CONNECT310을 사용하여 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 데이터 조회 시작...")
             df = execute_SQL(query)
             # 외부 DB 컬럼명이 대문자/혼합/한글일 수 있어 표준화 필요
             df = _normalize_df(df)
             df = df.replace({'None': None, 'null': None, 'NULL': None})
             print(f"[INFO] 데이터 조회 완료: {len(df)} 건")
-            try:
-                print(f"[DEBUG] Partners DataFrame columns: {list(df.columns)}")
-            except Exception:
-                pass
-            
+            count_rows(fetched=len(df))
             if df.empty:
                 print("[WARNING] 조회된 데이터가 없습니다.")
                 return False
             
-            # DataFrame을 SQLite에 저장
-            conn = get_db_connection(self.local_db_path, timeout=30.0)
-            cursor = conn.cursor()
-            
-            # PostgreSQL connection settings are handled by the driver/config.
-            
-            # 트랜잭션 시작
-            cursor.execute("BEGIN")
-            
-            # 기존 is_deleted 보존을 위해 백업 (custom_data는 없음)
-            cursor.execute("""
-                CREATE TEMP TABLE partners_backup AS 
-                SELECT business_number, is_deleted 
-                FROM partners_cache
-            """)
-            
-            # 기존 캐시 데이터 삭제
-            cursor.execute("DELETE FROM partners_cache")
-            
-            # 배치 삽입을 위한 데이터 준비
             rows = []
-            _skipped_missing_bn = 0
             for _, row in df.iterrows():
-                # 필수 키 누락(빈 문자열 포함) 행은 스킵하여 UNIQUE 충돌과 파이프라인 중단을 방지
-                business_number = str(row.get('business_number') or '').strip()
-                if not business_number:
-                    _skipped_missing_bn += 1
+                raw_number = row.get("business_number")
+                if pd.isna(raw_number):
+                    continue
+                business_number = str(raw_number).strip()
+                if not business_number or business_number.lower() in ("nan", "none", "null"):
                     continue
 
                 # 숫자/금액/카운트 안전 변환
@@ -693,91 +669,14 @@ class PartnerDataManager:
                     perm_workers
                 ))
             
-            # 배치 삽입 (중복 키는 업서트)
-            try:
-                cursor.executemany('''
-                    INSERT INTO partners_cache (
-                        business_number, company_name, partner_class, business_type_major,
-                        business_type_minor, hazard_work_flag, representative, address,
-                        average_age, annual_revenue, transaction_count, permanent_workers,
-                        is_deleted
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
-                    ON CONFLICT (business_number)
-                    DO UPDATE SET
-                        company_name = EXCLUDED.company_name,
-                        partner_class = EXCLUDED.partner_class,
-                        business_type_major = EXCLUDED.business_type_major,
-                        business_type_minor = EXCLUDED.business_type_minor,
-                        hazard_work_flag = EXCLUDED.hazard_work_flag,
-                        representative = EXCLUDED.representative,
-                        address = EXCLUDED.address,
-                        average_age = EXCLUDED.average_age,
-                        annual_revenue = EXCLUDED.annual_revenue,
-                        transaction_count = EXCLUDED.transaction_count,
-                        permanent_workers = EXCLUDED.permanent_workers,
-                        updated_at = CURRENT_TIMESTAMP
-                ''', rows)
-            except Exception as _bulk_err:
-                # Fallback: per-row insert with savepoints to skip bad rows
-                print(f"[WARN] bulk insert failed: {_bulk_err}. Fallback to per-row inserts.")
-                ok, bad = 0, 0
-                for vals in rows:
-                    try:
-                        cursor.execute("SAVEPOINT sp_row")
-                        cursor.execute('''
-                            INSERT INTO partners_cache (
-                                business_number, company_name, partner_class, business_type_major,
-                                business_type_minor, hazard_work_flag, representative, address,
-                                average_age, annual_revenue, transaction_count, permanent_workers,
-                                is_deleted
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
-                            ON CONFLICT (business_number)
-                            DO UPDATE SET
-                                company_name = EXCLUDED.company_name,
-                                partner_class = EXCLUDED.partner_class,
-                                business_type_major = EXCLUDED.business_type_major,
-                                business_type_minor = EXCLUDED.business_type_minor,
-                                hazard_work_flag = EXCLUDED.hazard_work_flag,
-                                representative = EXCLUDED.representative,
-                                address = EXCLUDED.address,
-                                average_age = EXCLUDED.average_age,
-                                annual_revenue = EXCLUDED.annual_revenue,
-                                transaction_count = EXCLUDED.transaction_count,
-                                permanent_workers = EXCLUDED.permanent_workers,
-                                updated_at = CURRENT_TIMESTAMP
-                        ''', vals)
-                        cursor.execute("RELEASE SAVEPOINT sp_row")
-                        ok += 1
-                    except Exception as _row_err:
-                        try:
-                            cursor.execute("ROLLBACK TO SAVEPOINT sp_row")
-                        except Exception:
-                            pass
-                        bad += 1
-                print(f"[INFO] per-row insert: ok={ok}, skipped={bad}")
-            
-            # 기존 is_deleted 복원
-            cursor.execute("""
-                UPDATE partners_cache 
-                SET is_deleted = COALESCE(
-                    (SELECT is_deleted FROM partners_backup 
-                     WHERE partners_backup.business_number = partners_cache.business_number),
-                    0
-                )
-            """)
-            
-            # 임시 테이블 삭제
-            cursor.execute("DROP TABLE partners_backup")
-            
-            conn.commit()
-            conn.close()
-            
-            print(f"[SUCCESS] ✅ 협력사 데이터 {len(df)}건 동기화 완료")
+            minimum = self.config.getint("DATABASE", "PARTNER_SYNC_MIN_PERCENT", fallback=80)
+            with get_db_connection(self.local_db_path, timeout=30.0) as conn:
+                applied = replace_partners(conn, rows, len(df), minimum)
+            count_rows(applied=applied)
+            logging.info("Partners refreshed received=%d applied=%d", len(df), applied)
             return True
-            
-        except Exception as e:
-            print(f"[ERROR] ❌ 데이터 동기화 실패: {e}")
-            traceback.print_exc()
+        except Exception as exc:
+            logging.error("Partner refresh rejected (%s)", type(exc).__name__)
             return False
     
     def sync_accidents_from_external_db(self):
@@ -788,79 +687,72 @@ class PartnerDataManager:
         - 단일 백엔드(get_db_connection) 사용으로 운영/개발 일관성 보장
         """
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
 
         try:
             query = self.config.get('MASTER_DATA_QUERIES', 'ACCIDENTS_QUERY')
             print(f"[INFO] 실행할 사고 쿼리: {query[:100]}...")
 
-            print("[INFO] IQADB_CONNECT310을 사용하여 사고 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 사고 데이터 조회 시작...")
             df = execute_SQL(query)
             df = _normalize_df(df)
             print(f"[INFO] 사고 데이터 조회 완료: {len(df)} 건")
 
+            count_rows(fetched=len(df))
             if df.empty:
                 print("[WARNING] 조회된 사고 데이터가 없습니다.")
                 return False
 
-            conn = get_db_connection(timeout=30.0)
-            cursor = conn.cursor()
-            try:
-                cursor.execute("BEGIN")
-            except Exception:
-                pass
+            with get_db_connection(timeout=30.0) as conn:
+                from db.upsert import safe_upsert
+                from timezone_config import get_korean_time
 
-            from db.upsert import safe_upsert
-            from timezone_config import get_korean_time
+                processed = 0
+                for _, row in df.iterrows():
+                    acc_no = str(row.get('accident_number') or '').strip()
+                    if not acc_no:
+                        continue
 
-            processed = 0
-            for _, row in df.iterrows():
-                acc_no = str(row.get('accident_number') or '').strip()
-                if not acc_no:
-                    continue
+                    def g(k, alt=''):
+                        return _to_sqlite_safe(row.get(k, alt))
 
-                def g(k, alt=''):
-                    return _to_sqlite_safe(row.get(k, alt))
+                    created_val = row.get('created_at')
+                    if not created_val:
+                        created_val = get_korean_time().strftime('%Y-%m-%d %H:%M:%S')
 
-                created_val = row.get('created_at')
-                if not created_val:
-                    created_val = get_korean_time().strftime('%Y-%m-%d %H:%M:%S')
+                    data = {
+                        'accident_number': acc_no,
+                        'accident_name': g('accident_name'),
+                        'workplace': g('workplace'),
+                        'accident_grade': g('accident_grade'),
+                        'major_category': g('major_category'),
+                        'injury_form': g('injury_form') or g('unjury_form'),
+                        'injury_type': g('injury_type'),
+                        'accident_date': g('accident_date'),
+                        'day_of_week': g('day_of_week'),
+                        'report_date': g('report_date'),
+                        'building': g('building'),
+                        'floor': g('floor'),
+                        'location_category': g('location_category'),
+                        'location_detail': g('location_detail'),
+                        'custom_data': '{}',
+                        'is_deleted': 0,
+                        'created_at': created_val
+                    }
 
-                data = {
-                    'accident_number': acc_no,
-                    'accident_name': g('accident_name'),
-                    'workplace': g('workplace'),
-                    'accident_grade': g('accident_grade'),
-                    'major_category': g('major_category'),
-                    'injury_form': g('injury_form') or g('unjury_form'),
-                    'injury_type': g('injury_type'),
-                    'accident_date': g('accident_date'),
-                    'day_of_week': g('day_of_week'),
-                    'report_date': g('report_date'),
-                    'building': g('building'),
-                    'floor': g('floor'),
-                    'location_category': g('location_category'),
-                    'location_detail': g('location_detail'),
-                    'custom_data': '{}',
-                    'is_deleted': 0,
-                    'created_at': created_val
-                }
+                    update_cols = [
+                        'accident_name','workplace','accident_grade','major_category',
+                        'injury_form','injury_type','accident_date','day_of_week','report_date',
+                        'building','floor','location_category','location_detail'
+                    ]
 
-                update_cols = [
-                    'accident_name','workplace','accident_grade','major_category',
-                    'injury_form','injury_type','accident_date','day_of_week','report_date',
-                    'building','floor','location_category','location_detail'
-                ]
+                    safe_upsert(conn, 'accidents_cache', data, conflict_cols=['accident_number'], update_cols=update_cols)
+                    processed += 1
 
-                safe_upsert(conn, 'accidents_cache', data, conflict_cols=['accident_number'], update_cols=update_cols)
-                processed += 1
-
-            try:
-                conn.commit()
-            except Exception:
-                pass
-            conn.close()
+                if not processed:
+                    raise ValueError("No valid accident identifiers")
+            count_rows(applied=processed)
 
             print(f"[SUCCESS] ✅ 사고 데이터 {processed}건 업서트 완료 (기존값 보존)")
             return True
@@ -885,31 +777,31 @@ class PartnerDataManager:
             df = _normalize_df(df)
             print(f"[INFO] 임직원 데이터 조회 완료: {len(df)} 건")
             
+            count_rows(fetched=len(df))
             if df.empty:
                 print("[WARNING] 조회된 임직원 데이터가 없습니다.")
                 return False
             
             # 전용 PostgreSQL 캐시에 저장
-            conn = get_db_connection(self.local_db_path)
-            cursor = conn.cursor()
-            
-            # 기존 캐시 데이터 삭제
-            cursor.execute("DELETE FROM employees_cache")
-            
-            # DataFrame을 레코드 배열로 변환하여 캐시에 삽입
-            for _, row in df.iterrows():
-                cursor.execute('''
-                    INSERT INTO employees_cache (
-                        employee_id, employee_name, department_name
-                    ) VALUES (%s, %s, %s)
-                ''', (
-                    row.get('employee_id', ''),
-                    row.get('employee_name', ''),
-                    row.get('department_name', '')
-                ))
-            
-            conn.commit()
-            conn.close()
+            with get_db_connection(self.local_db_path) as conn:
+                cursor = conn.cursor()
+
+                # 기존 캐시 데이터 삭제
+                cursor.execute("DELETE FROM employees_cache")
+
+                # DataFrame을 레코드 배열로 변환하여 캐시에 삽입
+                for _, row in df.iterrows():
+                    cursor.execute('''
+                        INSERT INTO employees_cache (
+                            employee_id, employee_name, department_name
+                        ) VALUES (%s, %s, %s)
+                    ''', (
+                        row.get('employee_id', ''),
+                        row.get('employee_name', ''),
+                        row.get('department_name', '')
+                    ))
+
+            count_rows(applied=len(df))
             
             print(f"[SUCCESS] ✅ 임직원 데이터 {len(df)}건 동기화 완료")
             return True
@@ -922,7 +814,7 @@ class PartnerDataManager:
     def sync_departments_from_external_db(self):
         """외부 DB에서 부서 데이터 동기화"""
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
         
         try:
@@ -931,35 +823,35 @@ class PartnerDataManager:
             print(f"[INFO] 실행할 부서 쿼리: {query[:100]}...")
             
             # 외부 DB에서 데이터 조회
-            print("[INFO] IQADB_CONNECT310을 사용하여 부서 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 부서 데이터 조회 시작...")
             df = execute_SQL(query)
             print(f"[INFO] 부서 데이터 조회 완료: {len(df)} 건")
             
+            count_rows(fetched=len(df))
             if df.empty:
                 print("[WARNING] 조회된 부서 데이터가 없습니다.")
                 return False
             
             # SQLite에 저장
-            conn = get_db_connection(self.local_db_path)
-            cursor = conn.cursor()
-            
-            # 기존 캐시 데이터 삭제
-            cursor.execute("DELETE FROM departments_cache")
-            
-            # DataFrame을 레코드 배열로 변환하여 SQLite에 삽입
-            for _, row in df.iterrows():
-                cursor.execute('''
-                    INSERT INTO departments_cache (
-                        dept_code, dept_name, parent_dept_code
-                    ) VALUES (%s, %s, %s)
-                ''', (
-                    row.get('dept_code', ''),
-                    row.get('dept_name', ''),
-                    row.get('parent_dept_code', ''),
-                ))
-            
-            conn.commit()
-            conn.close()
+            with get_db_connection(self.local_db_path) as conn:
+                cursor = conn.cursor()
+
+                # 기존 캐시 데이터 삭제
+                cursor.execute("DELETE FROM departments_cache")
+
+                # DataFrame을 레코드 배열로 변환하여 SQLite에 삽입
+                for _, row in df.iterrows():
+                    cursor.execute('''
+                        INSERT INTO departments_cache (
+                            dept_code, dept_name, parent_dept_code
+                        ) VALUES (%s, %s, %s)
+                    ''', (
+                        row.get('dept_code', ''),
+                        row.get('dept_name', ''),
+                        row.get('parent_dept_code', ''),
+                    ))
+
+            count_rows(applied=len(df))
             
             print(f"[SUCCESS] ✅ 부서 데이터 {len(df)}건 동기화 완료")
             return True
@@ -972,7 +864,7 @@ class PartnerDataManager:
     def sync_buildings_from_external_db(self):
         """외부 DB에서 건물 데이터 동기화"""
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
         
         try:
@@ -981,36 +873,36 @@ class PartnerDataManager:
             print(f"[INFO] 실행할 건물 쿼리: {query[:100]}...")
             
             # 외부 DB에서 데이터 조회
-            print("[INFO] IQADB_CONNECT310을 사용하여 건물 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 건물 데이터 조회 시작...")
             df = execute_SQL(query)
             print(f"[INFO] 건물 데이터 조회 완료: {len(df)} 건")
             
+            count_rows(fetched=len(df))
             if df.empty:
                 print("[WARNING] 조회된 건물 데이터가 없습니다.")
                 return False
             
             # SQLite에 저장
-            conn = get_db_connection(self.local_db_path)
-            cursor = conn.cursor()
-            
-            # 기존 캐시 데이터 삭제
-            cursor.execute("DELETE FROM buildings_cache")
-            
-            # DataFrame을 레코드 배열로 변환하여 SQLite에 삽입
-            for _, row in df.iterrows():
-                cursor.execute('''
-                    INSERT INTO buildings_cache (
-                        building_code, building_name, SITE, SITE_TYPE
-                    ) VALUES (%s, %s, %s, %s)
-                ''', (
-                    row.get('building_code', ''),
-                    row.get('building_name', ''),
-                    row.get('site', row.get('SITE', '')),  # 대소문자 모두 처리
-                    row.get('site_type', row.get('SITE_TYPE', ''))  # 대소문자 모두 처리
-                ))
-            
-            conn.commit()
-            conn.close()
+            with get_db_connection(self.local_db_path) as conn:
+                cursor = conn.cursor()
+
+                # 기존 캐시 데이터 삭제
+                cursor.execute("DELETE FROM buildings_cache")
+
+                # DataFrame을 레코드 배열로 변환하여 SQLite에 삽입
+                for _, row in df.iterrows():
+                    cursor.execute('''
+                        INSERT INTO buildings_cache (
+                            building_code, building_name, SITE, SITE_TYPE
+                        ) VALUES (%s, %s, %s, %s)
+                    ''', (
+                        row.get('building_code', ''),
+                        row.get('building_name', ''),
+                        row.get('site', row.get('SITE', '')),  # 대소문자 모두 처리
+                        row.get('site_type', row.get('SITE_TYPE', ''))  # 대소문자 모두 처리
+                    ))
+
+            count_rows(applied=len(df))
             
             print(f"[SUCCESS] ✅ 건물 데이터 {len(df)}건 동기화 완료")
             return True
@@ -1023,7 +915,7 @@ class PartnerDataManager:
     def sync_contractors_from_external_db(self):
         """외부 DB에서 협력사 근로자 데이터 동기화"""
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
         
         try:
@@ -1032,36 +924,36 @@ class PartnerDataManager:
             print(f"[INFO] 실행할 협력사 근로자 쿼리: {query[:100]}...")
             
             # 외부 DB에서 데이터 조회
-            print("[INFO] IQADB_CONNECT310을 사용하여 협력사 근로자 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 협력사 근로자 데이터 조회 시작...")
             df = execute_SQL(query)
             print(f"[INFO] 협력사 근로자 데이터 조회 완료: {len(df)} 건")
             
+            count_rows(fetched=len(df))
             if df.empty:
                 print("[WARNING] 조회된 협력사 근로자 데이터가 없습니다.")
                 return False
             
             # SQLite에 저장
-            conn = get_db_connection(self.local_db_path)
-            cursor = conn.cursor()
-            
-            # 기존 캐시 데이터 삭제
-            cursor.execute("DELETE FROM contractors_cache")
-            
-            # DataFrame을 레코드 배열로 변환하여 SQLite에 삽입
-            for _, row in df.iterrows():
-                cursor.execute('''
-                    INSERT INTO contractors_cache (
-                        worker_id, worker_name, company_name, business_number
-                    ) VALUES (%s, %s, %s, %s)
-                ''', (
-                    row.get('worker_id', ''),
-                    row.get('worker_name', ''),
-                    row.get('company_name', ''),
-                    row.get('business_number', '')
-                ))
-            
-            conn.commit()
-            conn.close()
+            with get_db_connection(self.local_db_path) as conn:
+                cursor = conn.cursor()
+
+                # 기존 캐시 데이터 삭제
+                cursor.execute("DELETE FROM contractors_cache")
+
+                # DataFrame을 레코드 배열로 변환하여 SQLite에 삽입
+                for _, row in df.iterrows():
+                    cursor.execute('''
+                        INSERT INTO contractors_cache (
+                            worker_id, worker_name, company_name, business_number
+                        ) VALUES (%s, %s, %s, %s)
+                    ''', (
+                        row.get('worker_id', ''),
+                        row.get('worker_name', ''),
+                        row.get('company_name', ''),
+                        row.get('business_number', '')
+                    ))
+
+            count_rows(applied=len(df))
             
             print(f"[SUCCESS] ✅ 협력사 근로자 데이터 {len(df)}건 동기화 완료")
             return True
@@ -1074,7 +966,7 @@ class PartnerDataManager:
     def sync_divisions_from_external_db(self):
         """외부 DB에서 사업부 데이터 동기화"""
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
 
         try:
@@ -1085,46 +977,48 @@ class PartnerDataManager:
             df = _normalize_df(df)
             print(f"[INFO] 사업부 데이터 조회 완료: {len(df)} 건")
 
+            count_rows(fetched=len(df))
             if df.empty:
                 print("[WARNING] 조회된 사업부 데이터가 없습니다.")
                 return False
 
-            conn = get_db_connection(self.local_db_path)
-            cursor = conn.cursor()
+            with get_db_connection(self.local_db_path) as conn:
+                cursor = conn.cursor()
 
-            cursor.execute("DELETE FROM divisions_cache")
+                cursor.execute("DELETE FROM divisions_cache")
 
-            rows = []
-            for _, row in df.iterrows():
-                code = str(row.get('division_code') or row.get('code') or '').strip()
-                name = str(row.get('division_name') or row.get('name') or '').strip()
-                if not code or not name:
-                    continue
-                parent = str(row.get('parent_division_code') or row.get('parent_code') or row.get('parent') or '').strip()
-                level = row.get('division_level', row.get('level'))
-                level_int = _safe_int(level)
-                manager = str(row.get('division_manager') or row.get('manager') or '').strip()
-                location = str(row.get('division_location') or row.get('location') or '').strip()
+                rows = []
+                for _, row in df.iterrows():
+                    code = str(row.get('division_code') or row.get('code') or '').strip()
+                    name = str(row.get('division_name') or row.get('name') or '').strip()
+                    if not code or not name:
+                        continue
+                    parent = str(row.get('parent_division_code') or row.get('parent_code') or row.get('parent') or '').strip()
+                    level = row.get('division_level', row.get('level'))
+                    level_int = _safe_int(level)
+                    manager = str(row.get('division_manager') or row.get('manager') or '').strip()
+                    location = str(row.get('division_location') or row.get('location') or '').strip()
 
-                rows.append((code, name, parent, level_int, manager, location))
+                    rows.append((code, name, parent, level_int, manager, location))
 
-            if rows:
-                cursor.executemany('''
-                    INSERT INTO divisions_cache (
-                        division_code, division_name, parent_division_code,
-                        division_level, division_manager, division_location
-                    ) VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (division_code)
-                    DO UPDATE SET
-                        division_name = EXCLUDED.division_name,
-                        parent_division_code = EXCLUDED.parent_division_code,
-                        division_level = EXCLUDED.division_level,
-                        division_manager = EXCLUDED.division_manager,
-                        division_location = EXCLUDED.division_location
-                ''', rows)
+                if rows:
+                    cursor.executemany('''
+                        INSERT INTO divisions_cache (
+                            division_code, division_name, parent_division_code,
+                            division_level, division_manager, division_location
+                        ) VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (division_code)
+                        DO UPDATE SET
+                            division_name = EXCLUDED.division_name,
+                            parent_division_code = EXCLUDED.parent_division_code,
+                            division_level = EXCLUDED.division_level,
+                            division_manager = EXCLUDED.division_manager,
+                            division_location = EXCLUDED.division_location
+                    ''', rows)
 
-            conn.commit()
-            conn.close()
+                if not rows:
+                    raise ValueError("No valid divisions")
+            count_rows(applied=len(rows))
 
             print(f"[SUCCESS] ✅ 사업부 데이터 {len(rows)}건 동기화 완료")
             return True
@@ -1137,7 +1031,7 @@ class PartnerDataManager:
     def sync_safety_instructions_from_external_db(self):
         """외부 DB에서 안전지시서 데이터 동기화"""
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
         
         try:
@@ -1148,7 +1042,7 @@ class PartnerDataManager:
             print(f"[INFO] 실행할 안전지시서 쿼리: {query[:100]}...")
             
             # 외부 DB에서 데이터 조회
-            print("[INFO] IQADB_CONNECT310을 사용하여 안전지시서 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 안전지시서 데이터 조회 시작...")
             df = execute_SQL(query)
             print(f"[INFO] 안전지시서 데이터 조회 완료: {len(df)} 건")
             
@@ -1243,7 +1137,7 @@ class PartnerDataManager:
     def sync_followsop_from_external_db(self):
         """외부 DB에서 FollowSOP 데이터 동기화 (동적 컬럼 방식)"""
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
         
         try:
@@ -1259,7 +1153,7 @@ class PartnerDataManager:
             print(f"[INFO] 실행할 FollowSOP 쿼리: {query[:100]}...")
             
             # 외부 DB에서 데이터 조회
-            print("[INFO] IQADB_CONNECT310을 사용하여 FollowSOP 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 FollowSOP 데이터 조회 시작...")
             df = execute_SQL(query)
             print(f"[INFO] FollowSOP 데이터 조회 완료: {len(df)} 건")
             
@@ -1401,7 +1295,7 @@ class PartnerDataManager:
     def sync_fullprocess_from_external_db(self):
         """외부 DB에서 FullProcess 데이터 동기화 (동적 컬럼 방식)"""
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
         
         try:
@@ -1417,7 +1311,7 @@ class PartnerDataManager:
             print(f"[INFO] 실행할 FullProcess 쿼리: {query[:100]}...")
             
             # 외부 DB에서 데이터 조회
-            print("[INFO] IQADB_CONNECT310을 사용하여 FullProcess 데이터 조회 시작...")
+            print("[INFO] IQADB_CONNECT3을 사용하여 FullProcess 데이터 조회 시작...")
             df = execute_SQL(query)
             df = _normalize_df(df)
             df = df.replace({'None': None, 'null': None, 'NULL': None})
@@ -1592,7 +1486,7 @@ class PartnerDataManager:
 
     def _sync_subcontract_board_from_external(self, query_keys, table_name, id_column, date_candidates, generator_import_path, board_name):
         if not IQADB_AVAILABLE:
-            print(f"[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다. ({board_name})")
+            print(f"[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다. ({board_name})")
             return False
 
         query = None
@@ -1710,7 +1604,7 @@ class PartnerDataManager:
         print("="*80)
 
         if not IQADB_AVAILABLE:
-            print("[ERROR] IQADB_CONNECT310 모듈을 사용할 수 없습니다.")
+            print("[ERROR] IQADB_CONNECT3 모듈을 사용할 수 없습니다.")
             return False
 
         try:
@@ -2247,144 +2141,9 @@ db_config = DatabaseConfig()
 partner_manager = PartnerDataManager()
 
 def maybe_daily_sync(force=False):
-    """하루에 한 번만 동기화하는 유틸리티 함수
-    
-    Args:
-        force: True면 무조건 동기화 실행 (최초 실행 시 사용)
-    """
-    conn = get_db_connection(db_config.local_db_path)
-    cur = conn.cursor()
-    
-    # 동기화 상태 테이블 생성
-    cur.execute('''
-        CREATE TABLE IF NOT EXISTS sync_state (
-            id INTEGER PRIMARY KEY CHECK (id=1),
-            last_full_sync TIMESTAMP
-        )
-    ''')
-    
-    # 캐시 테이블이 비어있는지 확인 (최초 실행 감지)
-    cur.execute("SELECT COUNT(*) FROM partners_cache")
-    partners_count = cur.fetchone()[0]
-    if partners_count == 0:
-        print("[INFO] 캐시 테이블이 비어있음 - 최초 실행으로 감지, 강제 동기화")
-        force = True
-    
-    # 마지막 동기화 시간 확인
-    row = cur.execute("SELECT last_full_sync FROM sync_state WHERE id=1").fetchone()
-    need_sync = True
-    
-    if row and row[0]:
-        last = pd.to_datetime(row[0])
-        need_sync = (pd.Timestamp.now() - last) > pd.Timedelta(days=1)
-        print(f"[INFO] 마지막 동기화: {row[0]}, 동기화 필요: {need_sync}")
-    else:
-        print("[INFO] 첫 동기화 수행 필요")
-    
-    if force or need_sync:
-        print("[INFO] 일일 동기화 시작...")
-        success = False
-        
-        # 협력사 데이터 동기화
-        try:
-            if partner_manager.sync_partners_from_external_db():
-                success = True
-                print("[SUCCESS] 협력사 데이터 동기화 완료")
-        except Exception as e:
-            print(f"[ERROR] 협력사 동기화 실패: {e}")
-        
-        # 사고 데이터 동기화
-        try:
-            if partner_manager.sync_accidents_from_external_db():
-                success = True
-                print("[SUCCESS] 사고 데이터 동기화 완료")
-        except Exception as e:
-            print(f"[ERROR] 사고 동기화 실패: {e}")
-        
-        # 임직원 데이터 동기화: LOCAL_DATA_QUERIES 전용, IQADB fallback 없음
-        try:
-            if partner_manager.config.has_option('LOCAL_DATA_QUERIES', 'EMPLOYEE_QUERY'):
-                if partner_manager.sync_employees_from_external_db():
-                    success = True
-                    print("[SUCCESS] 임직원 데이터 동기화 완료")
-            else:
-                print("[INFO] LOCAL_DATA_QUERIES.EMPLOYEE_QUERY not found - skip")
-        except Exception as e:
-            print(f"[ERROR] 임직원 동기화 실패: {e}")
-            
-        try:
-            if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'DEPARTMENT_QUERY'):
-                partner_manager.sync_departments_from_external_db()
-        except Exception as e:
-            print(f"[ERROR] 부서 동기화 실패: {e}")
-            
-        try:
-            if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'BUILDING_QUERY'):
-                partner_manager.sync_buildings_from_external_db()
-        except Exception as e:
-            print(f"[ERROR] 건물 동기화 실패: {e}")
-            
-        try:
-            if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'CONTRACTOR_QUERY'):
-                partner_manager.sync_contractors_from_external_db()
-        except Exception as e:
-            print(f"[ERROR] 협력사 근로자 동기화 실패: {e}")
-            
-        # 환경안전지시서는 최초 1회만 동기화 (이미 데이터가 있으면 절대 동기화 안 함)
-        try:
-            if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'SAFETY_INSTRUCTIONS_QUERY'):
-                # 동기화 이력 테이블 확인/생성
-                cur.execute('''
-                    CREATE TABLE IF NOT EXISTS safety_instructions_sync_history (
-                        id INTEGER PRIMARY KEY CHECK (id=1),
-                        first_sync_done INTEGER DEFAULT 0,
-                        sync_date TIMESTAMP,
-                        record_count INTEGER
-                    )
-                ''')
-                
-                # 동기화 이력 확인
-                cur.execute("SELECT first_sync_done FROM safety_instructions_sync_history WHERE id=1")
-                sync_history = cur.fetchone()
-                
-                if not sync_history or sync_history[0] == 0:
-                    # 최초 1회만 실행
-                    print("[INFO] 환경안전지시서 최초 1회 동기화 실행")
-                    partner_manager.sync_safety_instructions_from_external_db()
-                    
-                    # 동기화 완료 기록
-                    cur.execute("SELECT COUNT(*) FROM safety_instructions_cache")
-                    count = cur.fetchone()[0]
-                    # safe_upsert 사용
-                    sync_data = {
-                        'id': 1,
-                        'first_sync_done': 1,
-                        'sync_date': None,  # 자동으로 처리됨
-                        'record_count': count
-                    }
-                    safe_upsert(conn, 'safety_instructions_sync_history', sync_data)
-                    conn.commit()
-                    print(f"[SUCCESS] 환경안전지시서 최초 동기화 완료: {count}건")
-                else:
-                    cur.execute("SELECT COUNT(*) FROM safety_instructions_cache")
-                    current_count = cur.fetchone()[0]
-                    print(f"[INFO] 환경안전지시서 동기화 영구 스킵 (최초 동기화 완료됨, 현재 {current_count}건)")
-        except Exception as e:
-            print(f"[ERROR] 안전지시서 동기화 실패: {e}")
-        
-        # 동기화 성공 시 마지막 동기화 시간 업데이트 (safe_upsert 사용)
-        if success:
-            sync_data = {
-                'id': 1,
-                'last_full_sync': pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
-            }
-            safe_upsert(conn, 'sync_state', sync_data)
-            conn.commit()
-            print(f"[SUCCESS] 일일 동기화 완료: {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    else:
-        print("[INFO] 동기화 스킵 (24시간 미경과)")
-    
-    conn.close()
+    """Compatibility entry point for the original master sync."""
+    return maybe_daily_sync_master(force=force)
+
 
 def _ensure_boot_sync_tables(conn):
     """
@@ -2409,207 +2168,117 @@ def _ensure_boot_sync_tables(conn):
     conn.commit()
 
 def maybe_daily_sync_master(force=False):
-    """
-    마스터 데이터(협력사, 사고, 부서, 건물, 협력사근로자): 매일 1회.
-    - 공용DB 항목은 [MASTER_DATA_QUERIES] 기준으로 수행.
-    - 임직원은 보안상 [LOCAL_DATA_QUERIES] 기준으로 전용 PostgreSQL에서만 수행.
-    """
-    import pandas as pd
-    conn = get_db_connection(db_config.local_db_path)
-    _ensure_boot_sync_tables(conn)
-    cur = conn.cursor()
+    """Run only configured targets still due today, or all on an explicit refresh."""
+    with get_db_connection(db_config.local_db_path) as conn:
+        _ensure_boot_sync_tables(conn)
+        return refresh(conn, partner_manager, force)
 
-    need = True
-    if not force:
-        row = cur.execute("SELECT last_master_sync FROM master_sync_state WHERE id=1").fetchone()
-        if row and row[0]:
-            from timezone_config import get_korean_time
-            last = pd.to_datetime(row[0])
-            today = get_korean_time().date()
-            need = last.date() < today
 
-    if not need and not force:
-        print("[INFO] Master daily sync skipped (already synced today)")
-        conn.close()
-        return
-
-    print("[INFO] 마스터 데이터 동기화 시작...")
-    
-    # 먼저 모든 캐시 테이블 구조 확인/생성 (init_local_tables 호출)
-    partner_manager.init_local_tables()
-    
-    # sync 파트(쿼리 존재 시에만)
-    success = False
-    
-    # 협력사 데이터 동기화
-    try:
-        if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'PARTNERS_QUERY'):
-            if partner_manager.sync_partners_from_external_db():
-                success = True
-                print("[SUCCESS] 협력사 데이터 동기화 완료")
-        else:
-            print("[INFO] PARTNERS_QUERY not found - skip")
-    except Exception as e:
-        print(f"[ERROR] 협력사 동기화 실패: {e}")
-
-    # 사고 데이터 동기화
-    try:
-        if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'ACCIDENTS_QUERY'):
-            if partner_manager.sync_accidents_from_external_db():
-                success = True
-                print("[SUCCESS] 사고 데이터 동기화 완료")
-        else:
-            print("[INFO] ACCIDENTS_QUERY not found - skip")
-    except Exception as e:
-        print(f"[ERROR] 사고 동기화 실패: {e}")
-
-    # 임직원 데이터 동기화: LOCAL_DATA_QUERIES 전용, IQADB fallback 없음
-    try:
-        if partner_manager.config.has_option('LOCAL_DATA_QUERIES', 'EMPLOYEE_QUERY'):
-            if partner_manager.sync_employees_from_external_db():
-                success = True
-                print("[SUCCESS] 임직원 데이터 동기화 완료")
-        else:
-            print("[INFO] LOCAL_DATA_QUERIES.EMPLOYEE_QUERY not found - skip")
-    except Exception as e:
-        print(f"[ERROR] 임직원 동기화 실패: {e}")
-        
-    try:
-        if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'DEPARTMENT_QUERY'):
-            partner_manager.sync_departments_from_external_db()
-            print("[SUCCESS] 부서 데이터 동기화 완료")
-    except Exception as e:
-        print(f"[ERROR] 부서 동기화 실패: {e}")
-        
-    try:
-        if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'BUILDING_QUERY'):
-            partner_manager.sync_buildings_from_external_db()
-            print("[SUCCESS] 건물 데이터 동기화 완료")
-    except Exception as e:
-        print(f"[ERROR] 건물 동기화 실패: {e}")
-        
-    try:
-        if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'CONTRACTOR_QUERY'):
-            partner_manager.sync_contractors_from_external_db()
-            print("[SUCCESS] 협력사 근로자 데이터 동기화 완료")
-    except Exception as e:
-        print(f"[ERROR] 협력사 근로자 동기화 실패: {e}")
-
-    try:
-        if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'DIVISION_QUERY'):
-            partner_manager.sync_divisions_from_external_db()
-            print("[SUCCESS] 사업부 데이터 동기화 완료")
-    except Exception as e:
-        print(f"[ERROR] 사업부 동기화 실패: {e}")
-
-    # 동기화 성공 시 마지막 동기화 시간 업데이트 (safe_upsert 사용)
-    if success or force:
-        sync_data = {
-            'id': 1,
-            'last_master_sync': None  # datetime('now') 또는 CURRENT_TIMESTAMP로 자동 처리됨
-        }
-        safe_upsert(conn, 'master_sync_state', sync_data)
-        conn.commit()
-        print(f"[SUCCESS] 마스터 데이터 동기화 완료: {pd.Timestamp.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    else:
-        print("[WARNING] 모든 동기화 실패")
-    
-    conn.close()
-
-def maybe_one_time_sync_content(force=False):
+def maybe_one_time_sync_content(force=False, *, safety_only=False):
     """
     컨텐츠 데이터(환경안전지시서 등): 최초 1회만. CONTENT_DATA_QUERIES 섹션 기준.
     - 안전지시서(safety_instructions_cache): 최초 1회만 채움
     - 필요 시 FOLLOWSOP/FULLPROCESS 등 확장(키 존재하면)
     """
-    conn = get_db_connection(db_config.local_db_path)
-    _ensure_boot_sync_tables(conn)
-    cur = conn.cursor()
+    with get_db_connection(db_config.local_db_path) as conn:
+        _ensure_boot_sync_tables(conn)
+        cur = conn.cursor()
 
-    def _do_once(name, runner):
-        # 상태 조회
-        row = cur.execute("SELECT first_sync_done FROM content_sync_state WHERE name=%s", (name,)).fetchone()
-        done = (row and row[0] == 1)
-        if done and not force:
-            print(f"[INFO] Content '{name}' already synced (once).")
-            return
-        # 실행
-        ok = runner()
-        if ok or force:
-            # safe_upsert 사용  
-            sync_data = {
-                'name': name,
-                'first_sync_done': 1,
-                'first_sync_at': None  # 자동으로 처리됨
-            }
-            safe_upsert(conn, 'content_sync_state', sync_data)
-            conn.commit()
+        failed = []
 
-    # 안전지시서(쿼리 존재 시에만 수행)
-    if partner_manager.config.has_section('CONTENT_DATA_QUERIES') and \
-       partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'SAFETY_INSTRUCTIONS_QUERY'):
-        def run_safety():
-            try:
-                return partner_manager.sync_safety_instructions_from_external_db()
-            except Exception as e:
-                print(f"[ERROR] SAFETY_INSTRUCTIONS sync: {e}")
-                return False
-        _do_once('safety_instructions', run_safety)
+        def _do_once(name, runner):
+            if safety_only and name != 'safety_instructions':
+                return
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("portal:once:" + name,))
+            if name == 'safety_instructions' and not force:
+                if cur.execute("SELECT to_regclass('safety_instructions_sync_history') AS t").fetchone()["t"]:
+                    if cur.execute("SELECT 1 FROM safety_instructions_sync_history WHERE id=1 AND first_sync_done=1").fetchone():
+                        conn.commit()
+                        return
+            # 상태 조회
+            row = cur.execute("SELECT first_sync_done FROM content_sync_state WHERE name=%s", (name,)).fetchone()
+            done = (row and row[0] == 1)
+            if done and not force:
+                conn.commit()
+                print(f"[INFO] Content '{name}' already synced (once).")
+                return
+            # 실행
+            ok = runner()
+            if ok:
+                conn.execute("""INSERT INTO content_sync_state(name, first_sync_done, first_sync_at)
+                                VALUES (%s, 1, CURRENT_TIMESTAMP)
+                                ON CONFLICT(name) DO UPDATE SET first_sync_done=1, first_sync_at=CURRENT_TIMESTAMP""",
+                             (name,))
+                conn.commit()
+            else:
+                failed.append(name)
+                conn.rollback()
 
-    # FollowSOP 동기화 (쿼리 존재 시에만 수행)
-    if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'FOLLOWSOP_QUERY') or 
-        partner_manager.config.has_option('MASTER_DATA_QUERIES', 'FOLLOWSOP_QUERY')):
-        def run_followsop():
-            try:
-                return partner_manager.sync_followsop_from_external_db()
-            except Exception as e:
-                print(f"[ERROR] FOLLOWSOP sync: {e}")
-                return False
-        _do_once('followsop', run_followsop)
-    
-    # FullProcess 동기화 (쿼리 존재 시에만 수행)
-    if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'FULLPROCESS_QUERY') or
-        partner_manager.config.has_option('MASTER_DATA_QUERIES', 'FULLPROCESS_QUERY')):
-        def run_fullprocess():
-            try:
-                return partner_manager.sync_fullprocess_from_external_db()
-            except Exception as e:
-                print(f"[ERROR] FULLPROCESS sync: {e}")
-                return False
-        _do_once('fullprocess', run_fullprocess)
+        if any(partner_manager.config.has_option(section, 'SAFETY_INSTRUCTIONS_QUERY')
+               for section in ('CONTENT_DATA_QUERIES', 'MASTER_DATA_QUERIES')):
+            def run_safety():
+                try:
+                    return partner_manager.sync_safety_instructions_from_external_db()
+                except Exception as e:
+                    print(f"[ERROR] SAFETY_INSTRUCTIONS sync: {e}")
+                    return False
+            _do_once('safety_instructions', run_safety)
 
-    # Subcontract Approval 동기화
-    if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'SUBCONTRACT_APPROVAL_QUERY') or
-        partner_manager.config.has_option('MASTER_DATA_QUERIES', 'SUBCONTRACT_APPROVAL_QUERY')):
-        def run_subcontract_approval():
-            try:
-                return partner_manager.sync_subcontract_approval_from_external_db()
-            except Exception as e:
-                print(f"[ERROR] SUBCONTRACT_APPROVAL sync: {e}")
-                return False
-        _do_once('subcontract_approval', run_subcontract_approval)
+        # FollowSOP 동기화 (쿼리 존재 시에만 수행)
+        if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'FOLLOWSOP_QUERY') or
+            partner_manager.config.has_option('MASTER_DATA_QUERIES', 'FOLLOWSOP_QUERY')):
+            def run_followsop():
+                try:
+                    return partner_manager.sync_followsop_from_external_db()
+                except Exception as e:
+                    print(f"[ERROR] FOLLOWSOP sync: {e}")
+                    return False
+            _do_once('followsop', run_followsop)
 
-    # Subcontract Report 동기화
-    if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'SUBCONTRACT_REPORT_QUERY') or
-        partner_manager.config.has_option('MASTER_DATA_QUERIES', 'SUBCONTRACT_REPORT_QUERY')):
-        def run_subcontract_report():
-            try:
-                return partner_manager.sync_subcontract_report_from_external_db()
-            except Exception as e:
-                print(f"[ERROR] SUBCONTRACT_REPORT sync: {e}")
-                return False
-        _do_once('subcontract_report', run_subcontract_report)
+        # FullProcess 동기화 (쿼리 존재 시에만 수행)
+        if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'FULLPROCESS_QUERY') or
+            partner_manager.config.has_option('MASTER_DATA_QUERIES', 'FULLPROCESS_QUERY')):
+            def run_fullprocess():
+                try:
+                    return partner_manager.sync_fullprocess_from_external_db()
+                except Exception as e:
+                    print(f"[ERROR] FULLPROCESS sync: {e}")
+                    return False
+            _do_once('fullprocess', run_fullprocess)
 
-    # Partner Change Requests 동기화 (쿼리 존재 시에만 수행)
-    if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'PARTNER_CHANGE_REQUESTS_QUERY') or
-        partner_manager.config.has_option('MASTER_DATA_QUERIES', 'PARTNER_CHANGE_REQUESTS_QUERY')):
-        def run_partner_change_requests():
-            try:
-                return partner_manager.sync_partner_change_requests_from_external_db()
-            except Exception as e:
-                print(f"[ERROR] PARTNER_CHANGE_REQUESTS sync: {e}")
-                return False
-        _do_once('partner_change_requests', run_partner_change_requests)
+        # Subcontract Approval 동기화
+        if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'SUBCONTRACT_APPROVAL_QUERY') or
+            partner_manager.config.has_option('MASTER_DATA_QUERIES', 'SUBCONTRACT_APPROVAL_QUERY')):
+            def run_subcontract_approval():
+                try:
+                    return partner_manager.sync_subcontract_approval_from_external_db()
+                except Exception as e:
+                    print(f"[ERROR] SUBCONTRACT_APPROVAL sync: {e}")
+                    return False
+            _do_once('subcontract_approval', run_subcontract_approval)
 
-    conn.close()
+        # Subcontract Report 동기화
+        if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'SUBCONTRACT_REPORT_QUERY') or
+            partner_manager.config.has_option('MASTER_DATA_QUERIES', 'SUBCONTRACT_REPORT_QUERY')):
+            def run_subcontract_report():
+                try:
+                    return partner_manager.sync_subcontract_report_from_external_db()
+                except Exception as e:
+                    print(f"[ERROR] SUBCONTRACT_REPORT sync: {e}")
+                    return False
+            _do_once('subcontract_report', run_subcontract_report)
+
+        # Partner Change Requests 동기화 (쿼리 존재 시에만 수행)
+        if (partner_manager.config.has_option('CONTENT_DATA_QUERIES', 'PARTNER_CHANGE_REQUESTS_QUERY') or
+            partner_manager.config.has_option('MASTER_DATA_QUERIES', 'PARTNER_CHANGE_REQUESTS_QUERY')):
+            def run_partner_change_requests():
+                try:
+                    return partner_manager.sync_partner_change_requests_from_external_db()
+                except Exception as e:
+                    print(f"[ERROR] PARTNER_CHANGE_REQUESTS sync: {e}")
+                    return False
+            _do_once('partner_change_requests', run_partner_change_requests)
+
+    return {"success": not failed, "failed": failed}
+
 partner_manager.db_config = db_config  # 순환 참조 해결

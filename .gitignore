@@ -1,5 +1,6 @@
 # 기본 제외 파일들만
 *.log
+*.log.[0-9]*
 __pycache__/
 *.pyc
 venv/
@@ -96,8 +97,15 @@ deletelist/
 !tests/test_portal_permission_requests.py
 !tests/test_portal_performance.py
 !tests/test_portal_pool.py
+!tests/test_board_save_safety.py
+!tests/test_portal_shared.py
+!tests/test_portal_stage7.py
+!docs/portal-stage-6.md
+!docs/portal-stage-7-review.md
+!docs/portal-stage-7.md
 !tests/test_contract_ehs.py
 !tests/test_contract_api_capacity.py
+!tests/test_contract_recovery.py
 !tests/test_contract_evidence.py
 !tests/test_contract_routing.py
 !tests/test_contract_applicability.py

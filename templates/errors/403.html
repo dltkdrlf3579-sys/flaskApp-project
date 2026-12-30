@@ -28,29 +28,32 @@
 
 <script>
 function requestPermission() {
-    const empId = '{{ session.get("emp_id") }}';
-    const menu = '{{ g.required_menu }}';
-
-    if(!empId) {
-        alert('로그인이 필요합니다.');
-        window.location.href = '/login';
+    const menu = {{ (g.required_menu or '')|tojson }};
+    if (!menu) {
+        window.location.href = {{ url_for('permission_request_page')|tojson }};
         return;
     }
-
-    // 권한 요청 API 호출
-    fetch('/api/permissions/request', {
+    const reason = prompt('권한 신청 사유를 10자 이상 입력하세요.');
+    if (reason === null) return;
+    if (reason.trim().length < 10) {
+        alert('신청 사유를 10자 이상 입력해 주세요.');
+        return;
+    }
+    fetch({{ url_for('create_permission_request')|tojson }}, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
-            emp_id: empId,
             menu_code: menu,
-            reason: prompt('권한 요청 사유를 입력하세요:')
+            permission_type: {{ ('read_write' if g.required_action in ['write','edit','create','update'] else 'read')|tojson }},
+            reason: reason.trim()
         })
     })
     .then(res => res.json())
     .then(data => {
-        if(data.success) {
+        if (data.status === 'success') {
             alert('권한 요청이 전송되었습니다. 관리자 승인을 기다려주세요.');
+        } else {
+            alert(data.error || data.message || '권한 신청에 실패했습니다.');
         }
     })
     .catch(err => {

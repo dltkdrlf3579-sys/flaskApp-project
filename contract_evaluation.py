@@ -89,10 +89,15 @@ def _validate_contract_evaluation_files(
         if not original_filename:
             continue
 
+        # Keep the portal's numbered downloads recognizable when uploaded again.
+        numbered = re.fullmatch(r"(.+)( \([1-9][0-9]*\))(\.[a-zA-Z0-9]+)", original_filename)
         safe_filename = sanitize_filename(
-            original_filename,
+            numbered[1] + numbered[3] if numbered else original_filename,
             fallback_prefix="contract_evaluation",
         )
+        if numbered and "." in safe_filename:
+            stem, ext = safe_filename.rsplit(".", 1)
+            safe_filename = stem + numbered[2] + "." + ext
         extension = (
             safe_filename.rsplit(".", 1)[1].lower()
             if "." in safe_filename
@@ -128,6 +133,7 @@ def _validate_contract_evaluation_files(
             "file": file,
             "safe_filename": safe_filename,
             "extension": extension,
+            "file_size": file_size,
             "size_mb": file_size / (1024 * 1024),
             "index": index,
         })
@@ -740,25 +746,66 @@ def delete_contract_evaluations():
     return jsonify(success=True, pending=pending, message=message), 202 if pending else 200
 
 
+def _grading_snapshot(evaluation_id, can_edit):
+    """Fetch progress with a change token, without fetching evidence or filenames.
+
+    Sample BEFORE loading a full panel. A concurrent update can cause one extra
+    reload, but cannot leave an old panel marked as current.
+    """
+    with get_db_connection() as conn:
+        row = conn.execute("""
+            SELECT j.id, j.status, j.stage, j.progress_message, j.progress_current, j.progress_total,
+                   to_jsonb(j)->'api_metrics' AS api_metrics,
+                   EXTRACT(EPOCH FROM clock_timestamp())::bigint AS sampled_now,
+                   jsonb_build_array(e.revision, j.id, j.status, j.stage, j.attempt, j.execution_mode,
+                     (SELECT array_agg(ROW(r.item_id,r.xmin::text,r.ctid::text) ORDER BY r.item_id)
+                        FROM contract_evaluation_item_results r WHERE r.job_id=j.id),
+                     (SELECT array_agg(ROW(d.attachment_id,d.xmin::text,d.ctid::text) ORDER BY d.attachment_id)
+                        FROM contract_evaluation_documents d WHERE d.job_id=j.id),
+                     (SELECT array_agg(ROW(a.id,a.xmin::text,a.ctid::text) ORDER BY a.id)
+                        FROM attachments a WHERE a.board_type=%s AND a.item_key=e.evaluation_id
+                        AND COALESCE(a.is_deleted,0)=0))::text AS marker
+              FROM contract_evaluations e JOIN contract_evaluation_jobs j ON j.evaluation_id=e.evaluation_id
+             WHERE e.evaluation_id=%s AND e.is_deleted=0
+             ORDER BY j.attempt DESC LIMIT 1
+        """, (ATTACHMENT_BOARD_TYPE, evaluation_id)).fetchone()
+    if not row or row["status"] not in ("running", "queued"):
+        return None, None
+    job = row_to_dict(row)
+    marker = job.pop("marker") + str(can_edit)
+    metrics = job.get("api_metrics")
+    if isinstance(metrics, dict):
+        metrics["age"] = max(0, job["sampled_now"] - metrics.get("sampled_at", 0))
+    return hashlib.sha256(marker.encode("utf-8")).hexdigest(), job
+
+
 @contract_evaluation_bp.route("/contract-evaluation/<evaluation_id>")
 def contract_evaluation_detail_page(evaluation_id: str):
     guard = enforce_permission(CONTRACT_EVALUATION_MENU_CODE, "view")
     if guard:
         return guard
 
+    panel_request = request.args.get("panel") == "grading"
+    can_edit = get_user_permission_level(CONTRACT_EVALUATION_MENU_CODE, "write") > 0
+    revision = None
+    if panel_request and request.headers.get("X-Grading-Version"):
+        revision, activity = _grading_snapshot(evaluation_id, can_edit)
+        if activity and revision == request.headers["X-Grading-Version"]:
+            fragment = current_app.jinja_env.get_template("includes/contract_evaluation_activity.html")
+            return jsonify(version=revision, activity=fragment.render(job=activity, active=True))
+
     detail = _load_contract_evaluation_detail(evaluation_id)
     if not detail:
         abort(404)
-    if request.args.get("panel") == "grading":
+    if panel_request:
         # The fragment has no navigation. Keep Flask's Jinja environment (including
         # autoescape and url_for) without running whole-page menu processors.
         panel = current_app.jinja_env.get_template("includes/contract_evaluation_results.html")
-        return jsonify(html=panel.render(**detail,
-                           can_edit=get_user_permission_level(CONTRACT_EVALUATION_MENU_CODE, "write") > 0),
-                       grading_key=str(uuid4()),
+        return jsonify(html=panel.render(**detail, can_edit=can_edit),
+                       version=revision, grading_key=str(uuid4()),
                        files=[{"id": a["id"], "status": a["assessment_status"], "note": a["assessment_note"]}
                               for a in detail["attachments"]])
-    return _render_evaluation_form(detail, can_edit=get_user_permission_level(CONTRACT_EVALUATION_MENU_CODE, "write") > 0)
+    return _render_evaluation_form(detail, can_edit=can_edit)
 
 
 @contract_evaluation_bp.route(
@@ -945,6 +992,74 @@ def contract_evaluation_unit(evaluation_id: str, job_id: int, attachment_id: int
     abort(404)
 
 
+def _attachment_digest(info):
+    """Compare colliding uploads only. Never reuse this digest for evaluation."""
+    if "_digest" not in info:
+        digest = hashlib.sha256()
+        try:
+            if "file" in info:
+                stream = info["file"]
+                stream.seek(0)
+            else:
+                stream = (PROJECT_ROOT / info["file_path"]).open("rb")
+            try:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            finally:
+                if "file" in info:
+                    stream.seek(0)
+                else:
+                    stream.close()
+            info["_digest"] = digest.digest()
+        except (OSError, ValueError):
+            # A locked VM file is not proof of a duplicate. Keep both.
+            info["_digest"] = None
+    return info["_digest"]
+
+
+def _plan_attachments(existing, additions):
+    """Reserve display names in selection order, independent of upload completion."""
+    used = {row["file_name"].casefold() for row in existing}
+    by_name_size = {}
+
+    def remember(info, source_name):
+        used.add(info["file_name"].casefold())
+        key = (source_name.casefold(), info["file_size"])
+        by_name_size.setdefault(key, []).append(info)
+
+    for row in existing:
+        info = dict(row)
+        remember(info, info["file_name"])
+        # A previous save may already have numbered a second copy of this name.
+        base = re.sub(r" \([1-9][0-9]*\)(?=\.[^.]+$)", "", info["file_name"])
+        if base != info["file_name"] and base.casefold() in used:
+            remember(info, base)
+
+    accepted, skipped = [], []
+    renamed = 0
+    for info in additions:
+        name = info["file_name"]
+        matches = by_name_size.get((name.casefold(), info["file_size"]))
+        if matches:
+            digest = _attachment_digest(info)
+            if digest and any(_attachment_digest(prior) == digest for prior in matches):
+                skipped.append(info)
+                continue
+        if name.casefold() in used:
+            stem, ext = name.rsplit(".", 1)
+            stem = re.sub(r" \([1-9][0-9]*\)$", "", stem)
+            number = 1
+            while f"{stem} ({number}).{ext}".casefold() in used:
+                number += 1
+            info["file_name"] = f"{stem} ({number}).{ext}"
+            renamed += 1
+        remember(info, name)
+        if info["file_name"] != name:
+            remember(info, info["file_name"])
+        accepted.append(info)
+    return accepted, skipped, renamed
+
+
 def _store_upload(file_info, settings, group, paths: list[Path], *, reserve=None):
     vm_folder = settings.get("vm_folder")
     directory = vm_folder or settings["upload_root"] / ATTACHMENT_BOARD_TYPE / group
@@ -1055,8 +1170,6 @@ def contract_evaluation_create(evaluation_id: str | None = None):
         removed_ids = {int(value) for value in request.form.getlist("remove_attachment_ids")}
         revision = int(request.form["edit_revision"]) if evaluation_id else None
         key = str(UUID(request.form["request_key"])) if request.form.get("request_key") else None
-        if len(pending_ids) != len(set(pending_ids)):
-            raise ValueError()
         dates = [date.fromisoformat(v) if v else None for v in (
             request.form.get("contract_start_date"), request.form.get("contract_end_date"))]
         if dates[0] and dates[1] and dates[0] > dates[1]:
@@ -1076,6 +1189,7 @@ def contract_evaluation_create(evaluation_id: str | None = None):
     editing = evaluation_id is not None
     committing = False
     job_id = None
+    existing = []
     try:
         if editing:
             current = conn.execute(
@@ -1096,15 +1210,14 @@ def contract_evaluation_create(evaluation_id: str | None = None):
             if revision != current["edit_revision"]:
                 return jsonify(success=False, message="다른 변경이 저장되었습니다. 화면을 새로 열어 확인해 주세요."), 409
             rows = conn.execute(
-                """SELECT id FROM attachments WHERE item_key = %s AND board_type = %s AND is_deleted = 0""",
+                """SELECT id, file_name, file_path, file_size FROM attachments
+                   WHERE item_key = %s AND board_type = %s AND is_deleted = 0 ORDER BY id""",
                 (evaluation_id, ATTACHMENT_BOARD_TYPE),
             ).fetchall()
-            remaining = {r["id"] for r in rows}
-            if not removed_ids.issubset(remaining):
+            if not removed_ids.issubset({r["id"] for r in rows}):
                 return jsonify(success=False, message="첨부 목록이 변경되었습니다. 새로고침해 주세요."), 409
-            remaining.difference_update(removed_ids)
+            existing = [r for r in rows if r["id"] not in removed_ids]
         else:
-            remaining = set()
             if key:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (actor["id"] + key,))
                 seen = conn.execute(
@@ -1132,29 +1245,50 @@ def contract_evaluation_create(evaluation_id: str | None = None):
             if not partner or not partner["company_name"]:
                 return jsonify(success=False, message="협력사 기준정보에서 업체를 다시 선택해 주세요."), 400
             company_name = partner["company_name"]
-        if not remaining and not pending_ids and not direct:
+        if not existing and not pending_ids and not direct:
             return jsonify(success=False, message="평가할 첨부파일을 1개 이상 추가해 주세요."), 400
-        incoming = []
-        for upload_id in pending_ids:
-            pending = conn.execute(
-                """DELETE FROM contract_evaluation_pending_uploads WHERE id = %s AND owner_id = %s AND file_size > 0
-                   AND created_at >= CURRENT_TIMESTAMP - INTERVAL '48 hours'
-                   RETURNING file_name, file_path, mime_type, file_size, file_sha256""", (upload_id, actor["id"]),
-            ).fetchone()
+        additions = []
+        positions = {}
+        for i, upload_id in enumerate(pending_ids):
+            positions.setdefault(upload_id, i)
+        staged = {}
+        if positions:
+            # Lock in a consistent order and restore the user's order for names/descriptions.
+            staged = conn.execute(
+                """SELECT id, file_name, file_path, mime_type, file_size
+                   FROM contract_evaluation_pending_uploads
+                   WHERE id IN (SELECT jsonb_array_elements_text(%s::jsonb)::uuid)
+                     AND owner_id = %s AND file_size > 0
+                     AND created_at >= CURRENT_TIMESTAMP - INTERVAL '48 hours'
+                   ORDER BY id FOR UPDATE""", (list(positions), actor["id"]),
+            ).fetchall()
+            staged = {str(row["id"]): row for row in staged}
+        for upload_id, i in positions.items():
+            pending = staged.get(upload_id)
             if not pending or not (PROJECT_ROOT / pending["file_path"]).is_file():
                 return jsonify(success=False, missing_upload_id=upload_id,
                                message="임시 업로드가 만료되었습니다. 표시된 파일을 다시 선택해 주세요."), 409
             if settings.get("vm_folder") and (PROJECT_ROOT / pending["file_path"]).resolve().parent != settings["vm_folder"]:
                 return jsonify(success=False, missing_upload_id=upload_id,
                                message=f"{pending['file_name']}: 첨부 저장 폴더가 변경되었습니다. 새 경로에 업로드하려면 파일을 다시 선택해 주세요."), 409
-            incoming.append(pending)
+            additions.append(dict(pending, upload_id=upload_id, position=i))
+        for i, info in enumerate(direct, start=len(pending_ids)):
+            additions.append(dict(info, file_name=info["safe_filename"], position=i))
+        incoming, skipped, renamed = _plan_attachments(existing, additions)
+        accepted_ids = [info["upload_id"] for info in incoming if "upload_id" in info]
+        if accepted_ids:
+            conn.execute(
+                """DELETE FROM contract_evaluation_pending_uploads
+                   WHERE id IN (SELECT jsonb_array_elements_text(%s::jsonb)::uuid) AND owner_id = %s""",
+                (accepted_ids, actor["id"]),
+            )
         if editing:
             conn.execute(
                 """UPDATE contract_evaluations SET contract_name = %s, description = %s, company_name = %s, business_number = %s,
                    modified_at = CURRENT_TIMESTAMP, edit_revision = edit_revision + 1, revision = revision + %s
                    WHERE evaluation_id = %s""",
                 (title, description, company_name, business_number,
-                 int(bool(removed_ids or pending_ids or direct or business_number != prior_number)), evaluation_id),
+                 int(bool(removed_ids or incoming or business_number != prior_number)), evaluation_id),
             )
             if key:
                 conn.execute(
@@ -1175,9 +1309,11 @@ def contract_evaluation_create(evaluation_id: str | None = None):
                 (record_id, evaluation_id, number or None, title, *dates, actor["id"], actor["name"],
                  actor["dept_id"], actor["dept_name"], actor["id"], description, key, company_name, business_number),
             )
-        for file_info in direct:
-            incoming.append(_store_upload(file_info, settings, evaluation_id, paths))
-        for i, info in enumerate(incoming):
+        for info in incoming:
+            i = info["position"]
+            if "file" in info:
+                info["safe_filename"] = info["file_name"]
+                info = _store_upload(info, settings, evaluation_id, paths)
             annotation = str(descriptions[i] or "")[:1000] if i < len(descriptions) else ""
             conn.execute(
                 """INSERT INTO attachments (board_type,item_key,file_name,file_path,mime_type,file_size,description,uploaded_by,file_sha256)
@@ -1204,11 +1340,23 @@ def contract_evaluation_create(evaluation_id: str | None = None):
         conn.close()
     if editing and removed_ids:
         cleanup_removed_attachments(settings, evaluation_id)
-    return _saved_response(evaluation_id, 200 if editing else 201, job_id)
+    discarded_ids = [info["upload_id"] for info in skipped if "upload_id" in info]
+    if discarded_ids:
+        # A failed registration must leave its staged files available for retry.
+        try:
+            with get_db_connection() as cleanup_conn:
+                cleanup_pending_uploads(cleanup_conn, ids=discarded_ids, owner=actor["id"])
+        except Exception:
+            logging.exception("계약평가 중복 임시 첨부 정리 실패, 만료 시 재시도")
+    duplicates = len(skipped) + len(pending_ids) - len(positions)
+    return _saved_response(evaluation_id, 200 if editing else 201, job_id,
+                           duplicates=duplicates, renamed=renamed)
 
 
-def _saved_response(evaluation_id: str, status_code: int, job_id: int | None = None):
+def _saved_response(evaluation_id: str, status_code: int, job_id: int | None = None, *,
+                    duplicates: int = 0, renamed: int = 0):
     return jsonify(success=True, evaluation_id=evaluation_id, job_id=job_id,
+                   duplicate_count=duplicates, renamed_count=renamed,
                    message="등록하고 AI 평가를 접수했습니다." if job_id else "저장되었습니다.",
                    redirect_url=url_for("contract_evaluation.contract_evaluation_detail_page",
                                         evaluation_id=evaluation_id)), status_code

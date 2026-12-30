@@ -6,6 +6,7 @@ use PostgreSQL syntax and `%s` placeholders before reaching this layer.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Iterable
 
 try:
@@ -138,21 +139,59 @@ class PostgresConnection:
         cursor = self.cursor()
         return cursor.execute(sql, params)
 
+    def on_transaction_end(self, *, committed=None, rolled_back=None):
+        """Callbacks belong to this handle and this transaction, never the next borrower."""
+        self.__dict__.setdefault("_transaction_actions", []).append((committed, rolled_back))
+
+    def _finish_actions(self, committed):
+        for pair in self.__dict__.pop("_transaction_actions", ()):
+            action = pair[0 if committed else 1]
+            if action:
+                try:
+                    action()
+                except Exception:
+                    logging.exception("PostgreSQL transaction cleanup failed")
+
     def commit(self):
-        return self._conn.commit()
+        if not self.__dict__.get("_transaction_actions"):
+            return self._conn.commit()
+        # PostgreSQL turns COMMIT on an aborted transaction into a silent rollback.
+        if self._conn.info.transaction_status == 3:  # libpq PQTRANS_INERROR
+            self.rollback()
+            raise RuntimeError("Cannot commit a failed attachment transaction")
+        try:
+            self._conn.commit()
+        except Exception as exc:
+            state = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None) or ""
+            if state.startswith(("22", "23", "40")) and state != "40003":
+                self._finish_actions(False)
+            else:
+                # Connection lost during COMMIT: either outcome is possible.
+                self.__dict__.pop("_transaction_actions", None)
+                logging.exception("Attachment commit outcome unknown. Retaining files")
+            raise
+        self._finish_actions(True)
 
     def rollback(self):
-        return self._conn.rollback()
+        try:
+            return self._conn.rollback()
+        finally:
+            self._finish_actions(False)
 
     def close(self):
-        return self._conn.close()
+        try:
+            return self._conn.close()
+        finally:
+            self._finish_actions(False)
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if exc_type:
-            self.rollback()
-        else:
-            self.commit()
-        self.close()
+        try:
+            if exc_type:
+                self.rollback()
+            else:
+                self.commit()
+        finally:
+            self.close()

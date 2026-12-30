@@ -32,7 +32,7 @@ from .quick_checks import SINGLE, single_proof, eligible, training_cues
 from .item_plan import is_combined, form_name, image_profile
 from . import montage
 from .run_store import RunOwnershipLost, check_cancelled, file_progress
-from .settings import ALLOWED_EXTENSIONS, positive_int
+from .settings import ALLOWED_EXTENSIONS, MAIL_EXTENSIONS, positive_int
 
 
 SECTION = "CONTRACT_TEXT_EXTRACTOR"
@@ -223,15 +223,17 @@ class EvidenceReader:
 
     def read(self, path, name, source_format=None):
         spec = None
-        slides = (source_format or Path(name).suffix.lower().lstrip(".")) == "pptx"
+        kind = source_format or Path(name).suffix.lower().lstrip(".")
+        # A message body and its seal must stay together, even for single-proof items.
+        read_all = kind == "pptx" or kind in MAIL_EXTENSIONS
         if self.item_first:
             self.target, suffix = image_profile(name)
             self.cache_tag += suffix
-        if self.item_first and not is_combined(name) and not form_name(name):
+        if self.item_first and not read_all and not is_combined(name) and not form_name(name):
             routes = filename_ids(name)
-            if not slides and callable(getattr(self.extractor.analysis_client, "select_pages", None)):
+            if callable(getattr(self.extractor.analysis_client, "select_pages", None)):
                 spec = montage.plan(self.config, routes)
-            if not slides and not spec and len(routes) == 1 and routes <= SINGLE:
+            if not spec and len(routes) == 1 and routes <= SINGLE:
                 self.target = next(iter(routes))
                 yield from self._until_proven(path, name, source_format)
                 return
@@ -264,7 +266,7 @@ class EvidenceReader:
                             if (self.target == "EHS-13" and not row.get("reference_only")
                                     and row["status"] == "ok" and eligible(row["text"], name, row["location"])):
                                 cues.update(training_cues(row["text"]))
-                        if not slides and cues == {"attendance", "exam", "materials"}:
+                        if not read_all and cues == {"attendance", "exam", "materials"}:
                             # Include any in-flight replies, particularly adverse findings.
                             while pending:
                                 yield from self._completed(pending.popleft())
@@ -327,6 +329,8 @@ class EvidenceReader:
                 if not exc.allow_native:
                     raise
                 yield from self._source_units(path, name, "pdf-native")
+        elif ext[1:] in MAIL_EXTENSIONS:
+            yield from self._mail(path, ext[1:])
         elif ext in {".docx", ".pptx", ".xlsx"}:
             with zipfile.ZipFile(path) as archive:
                 expanded = sum(entry.file_size for entry in archive.infolist())
@@ -352,15 +356,48 @@ class EvidenceReader:
         else:
             yield from self._image(path, "image", "원본 이미지")
 
+    def _mail(self, path, extension):
+        from .mail_evidence import read_mail
+
+        header, body, images = read_mail(path, extension)
+        location = "메일 본문" if extension == "eml" else "웹 보관본 본문"
+        text = (header + "\n" + body).strip()
+        if not body:
+            from itertools import chain
+            first = next(images, None)
+            if not first:
+                raise ValueError("메일에 읽을 수 있는 본문이나 삽입 이미지가 없습니다. 결재 내용을 확인할 수 있는 파일을 올려 주세요.")
+            images = chain((first,), images)
+        if self.item_first and not self.target:
+            # Anonymous downloads may identify the worksheet only in the subject.
+            self.target, suffix = image_profile(text[:240])
+            self.cache_tag += suffix
+        yield from self._text("mail-body", location, "text", text)
+        seen = set()
+        for i, data in enumerate(images, 1):
+            check_cancelled()
+            key, where = f"mail-image-{i}", f"{location} · 삽입 이미지 {i}"
+            if not data:
+                yield _unit(key, where, "image", status="failed", warning="메일에 포함된 이미지 데이터를 찾지 못했습니다.")
+                continue
+            digest = hashlib.sha256(data).digest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            yield from self._image(BytesIO(data), key, where, embedded=True)
+
     def _text(self, key, location, kind, value, *, preview="", warning=""):
         text = str(value or "").strip()
         for start in range(0, len(text), self.chunk_size):
             yield _unit(f"{key}-{start}", location, kind, text[start:start + self.chunk_size],
                         status="partial" if warning else "ok", warning=warning, preview=preview)
 
-    def _image(self, path, key, location, *, whole=False):
+    def _image(self, path, key, location, *, whole=False, embedded=False):
         try:
-            with Image.open(path) as source:
+            formats = ("PNG", "JPEG", "GIF", "BMP", "TIFF", "WEBP") if embedded else None
+            with Image.open(path, formats=formats) as source:
+                if embedded and max(source.size) <= 2:
+                    return
                 if source.width * source.height > 75_000_000:
                     raise ValueError("이미지 픽셀 수가 판독 한도를 초과합니다.")
                 picture = ImageOps.exif_transpose(source)

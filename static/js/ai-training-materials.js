@@ -66,6 +66,41 @@
         else window.location.assign(form.dataset.listUrl);
     });
 
+    const deleteButton = document.getElementById('training-delete');
+    if (deleteButton) deleteButton.addEventListener('click', async () => {
+        if (saving) return;
+        if (!window.confirm('이 게시글과 첨부파일을 모두 삭제하시겠습니까?\n삭제 후 복구할 수 없으며, 저장하지 않은 변경사항은 반영되지 않습니다.')) return;
+        const data = new FormData();
+        data.set('version', form.elements.version.value);
+        saving = true;
+        errorBox.hidden = true;
+        const disabledStates = [...form.querySelectorAll('button, input, select')].map(element => [element, element.disabled]);
+        disabledStates.forEach(([element]) => { element.disabled = true; });
+        deleteButton.textContent = '삭제 중...';
+        try {
+            const response = await fetch(deleteButton.dataset.deleteUrl, {method: 'POST', body: data});
+            const result = await response.json().catch(() => ({message: `서버 응답 오류 (${response.status})`}));
+            if (!response.ok || !result.success) throw new Error(result.message || '삭제에 실패했습니다.');
+            const message = '게시글이 삭제되었습니다.';
+            window.alert(result.warning ? `${message}\n\n${result.warning}` : message);
+            if (window.opener && !window.opener.closed) {
+                try {
+                    window.opener.location.reload();
+                    window.close();
+                } catch (error) {
+                    console.warn('목록 창을 새로고침하지 못했습니다.', error);
+                }
+            }
+            window.location.replace(form.dataset.listUrl);
+        } catch (error) {
+            showError(error.message);
+        } finally {
+            saving = false;
+            deleteButton.textContent = '게시글 삭제';
+            disabledStates.forEach(([element, disabled]) => { element.disabled = disabled; });
+        }
+    });
+
     if (!fileInput) return;
     document.getElementById('training-add').addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', () => {
@@ -92,6 +127,10 @@
             uploadedAt.className = 'training-file-date';
             uploadedAt.textContent = '첨부일: 저장 시 기록';
             nameCell.append(uploadedAt);
+            const uploadedBy = document.createElement('small');
+            uploadedBy.className = 'training-file-date';
+            uploadedBy.textContent = '업로드자·부서: 저장 시 기록';
+            nameCell.append(uploadedBy);
             const descriptionCell = row.insertCell();
             descriptionCell.className = 'training-description-cell';
             const description = document.createElement('input');

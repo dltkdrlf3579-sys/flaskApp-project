@@ -4,7 +4,8 @@ import configparser
 from pathlib import Path
 
 
-ALLOWED_EXTENSIONS = ("pdf", "docx", "pptx", "xlsx", "jpg", "jpeg", "png")
+MAIL_EXTENSIONS = ("eml", "mht", "mhtml")
+ALLOWED_EXTENSIONS = ("pdf", "docx", "pptx", "xlsx", "jpg", "jpeg", "png", *MAIL_EXTENSIONS)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 

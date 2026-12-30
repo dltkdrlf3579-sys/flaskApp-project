@@ -64,10 +64,18 @@ _EXECUTIVE = re.compile(r"대표이사|경영책임자|대표자|대표|사업�
 _SEAL_LETTERS = re.compile(r"(?:인영|직인|인감|도장)(?:의|내부|속)?(?:글자|문자|글씨|내용|성명)(?:가|는|이)?(?:판독|식별)불가")
 
 
-def executive_approval(q, tagged=False):
+def executive_approval(q, tagged=False, *, mail=False):
     """Test each approval mark independently. An absent signature cannot veto a seal."""
     if re.search(r"작성예시|작성방법|작성안내|서명(?:또는|/|및)날인(?:필수|필요|요망|$)", q):
         return False
+    if mail:
+        # A request/notification and an actual approval often use the same HTML template.
+        if re.search(r"반려|취소|미승인|미결재|부결|보류|대기|진행중|(?:결재|승인)(?:를|을|자)?[|:：]*(?:요청|예정|중)", q):
+            return False
+        executive = bool(re.search(r"대표이사|경영책임자|대표자|최종결재자", q))
+        if executive and re.search(r"(?:^|\|)(?:최종)?(?:승인|승인완료|결재완료)(?:\||$)", q):
+            return True
+        tagged = tagged and executive
     if re.search(r"(?:대표이사|경영책임자|대표자)(?:의)?확인(?:완료|필(?!요))", q):
         return True
     for match in _APPROVAL.finditer(q):
@@ -114,7 +122,12 @@ def observations(key, candidate, fact):
         if key == "EHS-04":
             q = compact(fact["evidence_summary"])
             inferred = set(tags)
-            if executive_approval(q, tagged=1 in inferred):
+            if fact.get("unit_key", "").startswith("mail-"):
+                approved = any(executive_approval(compact(line), tagged=1 in inferred, mail=True)
+                               for line in fact["evidence_summary"].splitlines())
+            else:
+                approved = executive_approval(q, tagged=1 in inferred)
+            if approved:
                 inferred.add(1)
             else:
                 inferred.discard(1)

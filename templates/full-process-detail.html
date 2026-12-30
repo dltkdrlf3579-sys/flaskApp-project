@@ -1,23 +1,13 @@
-{% if is_popup %}
-{% extends "popup-base.html" %}
-{% else %}
-{% extends "base.html" %}
-{% endif %}
+{% extends "board-form-base.html" %}
+{% set board_scoring = true %}
+{% set board_external_scoring = true %}
 
 {% from 'includes/board_form/detail_content.html' import render_detail_content %}
 {% from 'includes/board_form/save_controls.html' import render_save_button %}
 
-{% block head %}
-    {{ super() }}
-    {% include 'includes/board_form_scripts.html' %}
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/scoring-system.css') }}">
-    <script src="{{ url_for('static', filename='js/scoring-system.js') }}"></script>
-    <script src="{{ url_for('static', filename='js/scoring-external.js') }}"></script>
-{% endblock %}
-
 {% block title %}Full Process 상세정보{% endblock %}
 {% block popup_title %}{{ process.fullprocess_number }} - Full Process 상세정보{% endblock %}
-{% block content %}
+{% block board_content %}
 
 {% if not is_popup %}
 <div class="page-header">
@@ -182,45 +172,9 @@
                                         {% set options = col.dropdown_options_mapped %}
                                     {% endif %}
                                     {% if is_multi %}
-                                        {% set raw_values = [] %}
-                                        {% if col_value is sequence and not (col_value is string) %}
-                                            {% set raw_values = col_value | map('string') | list %}
-                                        {% elif col_value %}
-                                            {% set raw_values = [col_value|string] %}
-                                        {% endif %}
-                                        {% set selected_codes = [] %}
-                                        {% set selected_labels = [] %}
-                                        {% for rv in raw_values %}
-                                            {% for opt in options %}
-                                                {% if opt.code == rv or opt.value == rv %}
-                                                    {% if opt.code not in selected_codes %}
-                                                        {% set selected_codes = selected_codes + [opt.code] %}
-                                                        {% set selected_labels = selected_labels + [opt.value] %}
-                                                    {% endif %}
-                                                {% endif %}
-                                            {% endfor %}
-                                        {% endfor %}
-                                        {% set display_values = selected_labels if selected_labels else raw_values %}
-                                        <div class="dropdown-multi-summary text-muted mb-1" data-summary-for="{{ col.column_key }}">{{ display_values|join(', ') if display_values else '-' }}</div>
-                                        <div class="dropdown-multi-checkboxes" data-checkbox-for="{{ col.column_key }}" data-section="{{ section.section_key }}">
-                                            {% for opt in options %}
-                                            <label class="dropdown-multi-option form-check">
-                                                <input type="checkbox"
-                                                       class="form-check-input me-2 dropdown-multi-checkbox"
-                                                       value="{{ opt.code }}"
-                                                       data-multi-key="{{ col.column_key }}"
-                                                       data-section="{{ section.section_key }}"
-                                                       {% if opt.code in selected_codes %}checked{% endif %}>
-                                                <span class="form-check-label flex-grow-1">{{ opt.value }}</span>
-                                            </label>
-                                            {% endfor %}
-                                        </div>
-                                        <input type="hidden"
-                                               class="dropdown-multi-hidden-value"
-                                               data-field="{{ col.column_key }}"
-                                               data-section="{{ section.section_key }}"
-                                               data-field-type="dropdown_multi_hidden"
-                                               value="{{ selected_codes|tojson if selected_codes else '' }}">
+                                        {% with stored=col_value %}
+                                            {% include "includes/board-multi-select.html" %}
+                                        {% endwith %}
                                     {% else %}
                                         {% set single_value = col_value|string if col_value is not none else '' %}
                                         <select class="{{ section.section_key }}-input" 
@@ -639,13 +593,5 @@ const updateFullProcess = BoardDetail.createUpdater({
 
 window.updateFullProcess = updateFullProcess;
 </script>
-<!-- 공통 첨부파일 스크립트와 스타일 import -->
-{% from 'includes/attachment_section.html' import attachment_scripts, attachment_styles %}
-{{ attachment_styles() }}
-{{ attachment_scripts() }}
-
-
-<!-- CKEditor 스크립트 -->
-<script src="/static/js/ckeditor-simple.js"></script>
 
 {% endblock %}

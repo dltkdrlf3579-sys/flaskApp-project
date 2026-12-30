@@ -81,6 +81,7 @@ class _Lease(PostgresConnection):
             if physical is None:
                 return
             self._outstanding.discard(self)
+        self._finish_actions(False)
         try:
             for cursor in list(self._cursors):
                 cursor.close()

@@ -72,7 +72,7 @@ def load_settings():
 def initialize_schema():
     with get_db_connection() as conn:
         for filename in ("008_create_ai_training_materials.sql", "009_add_ai_training_material_part.sql",
-                         "010_add_ai_training_file_metadata.sql"):
+                         "010_add_ai_training_file_metadata.sql", "011_add_ai_training_actor_metadata.sql"):
             sql = (PROJECT_ROOT / "migrations" / filename).read_text(encoding="utf-8")
             conn.execute(sql)
 
@@ -88,6 +88,10 @@ def current_author():
         "department_name": str(session.get("deptname") or session.get("dept_name")
                                or session.get("department") or ""),
     }
+
+
+def can_delete_material():
+    return permission_helpers.is_super_admin() or get_user_permission_level(MENU_CODE, "write") >= 4
 
 
 def request_number(row):
@@ -230,13 +234,15 @@ def save_material(title, files, author, material_id=None, keep_ids=None, version
                 raise ValueError("첨부파일을 1개 이상 추가해 주세요.")
             row = conn.execute(
                 """INSERT INTO ai_training_materials
-                   (title, author_id, author_name, department_id, department_name, updated_by, import_key, part_name,
+                   (title, author_id, author_name, department_id, department_name, updated_by,
+                    updated_by_name, updated_department_id, updated_department_name, import_key, part_name,
                     created_at, updated_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                            COALESCE(%s::timestamp, CURRENT_TIMESTAMP), COALESCE(%s::timestamp, CURRENT_TIMESTAMP))
                    ON CONFLICT (import_key) DO NOTHING RETURNING *""",
                 (title, author["author_id"], author["author_name"], author.get("department_id", ""),
-                 author.get("department_name", ""), author["author_id"], import_key, part_name,
+                 author.get("department_name", ""), author["author_id"], author["author_name"],
+                 author.get("department_id", ""), author.get("department_name", ""), import_key, part_name,
                  import_created_at, import_created_at),
             ).fetchone()
             if row is None:
@@ -273,8 +279,10 @@ def save_material(title, files, author, material_id=None, keep_ids=None, version
             changed = title != row["title"] or part_name != row["part_name"] or bool(prepared) or bool(removed_paths) or description_changed
             if changed:
                 conn.execute("""UPDATE ai_training_materials SET title = %s, part_name = %s,
-                             updated_at = clock_timestamp(), updated_by = %s WHERE id = %s""",
-                             (title, part_name, author["author_id"], material_id))
+                             updated_at = clock_timestamp(), updated_by = %s, updated_by_name = %s,
+                             updated_department_id = %s, updated_department_name = %s WHERE id = %s""",
+                             (title, part_name, author["author_id"], author["author_name"],
+                              author.get("department_id", ""), author.get("department_name", ""), material_id))
         folder = settings["folder"] / request_number(row)
         if prepared:
             folder.mkdir(parents=True, exist_ok=True)
@@ -292,10 +300,12 @@ def save_material(title, files, author, material_id=None, keep_ids=None, version
                 except OSError as exc:
                     raise NewUploadCopyError("new_upload 파일 복사 실패") from exc
             conn.execute("""INSERT INTO ai_training_material_files
-                         (material_id, file_name, storage_path, file_size, sha256, description)
-                         VALUES (%s, %s, %s, %s, %s, %s)""",
+                         (material_id, file_name, storage_path, file_size, sha256, description,
+                          uploaded_by, uploaded_by_name, uploaded_department_id, uploaded_department_name)
+                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                          (material_id, item["name"], destination.relative_to(settings["folder"]).as_posix(),
-                          item["size"], item["sha256"], item["description"]))
+                          item["size"], item["sha256"], item["description"], author["author_id"],
+                          author["author_name"], author.get("department_id", ""), author.get("department_name", "")))
         if removed_files:
             deleted_at = datetime.now(timezone(timedelta(hours=9)))
             notice_name = deleted_at.strftime("%H%M%S_%f_") + uuid4().hex + ".txt"
@@ -319,6 +329,48 @@ def save_material(title, files, author, material_id=None, keep_ids=None, version
     result = {"id": material_id, "request_number": request_number(row)}
     if failed_removals:
         result["warning"] = "게시글은 저장됐지만 이전 파일 일부를 폴더에서 삭제하지 못했습니다. 학습 전에 서버 로그에 표시된 파일과 폴더 권한을 확인해 주세요."
+    return result
+
+
+def delete_material(material_id, version, author):
+    settings = load_settings()
+    notice_paths = []
+    removed_paths = []
+    conn = get_db_connection()
+    try:
+        row = conn.execute("SELECT * FROM ai_training_materials WHERE id = %s FOR UPDATE",
+                           (material_id,)).fetchone()
+        if row is None:
+            return None
+        if row["updated_at"].isoformat() != version:
+            raise MaterialConflict("다른 변경사항이 저장되었습니다. 창을 새로고침 후 다시 삭제해 주세요.")
+        attachments = conn.execute("SELECT * FROM ai_training_material_files WHERE material_id = %s ORDER BY id",
+                                   (material_id,)).fetchall()
+        for item in attachments:
+            removed_paths.append(stored_path(item["storage_path"], settings))
+            removed_paths.append(stored_path(item["storage_path"], settings, new_upload=True))
+        deleted_at = datetime.now(timezone(timedelta(hours=9)))
+        notice_path = stored_path(
+            "_deletions/" + deleted_at.strftime("%Y-%m-%d/%H%M%S_%f_") + uuid4().hex + ".txt",
+            settings, new_upload=True,
+        )
+        notice_paths.append(notice_path)
+        try:
+            write_deletion_notice(notice_path, row, attachments, author, deleted_at)
+        except OSError as exc:
+            raise DeletionNoticeError("new_upload 삭제 이력 저장 실패") from exc
+        conn.execute("DELETE FROM ai_training_materials WHERE id = %s", (material_id,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        remove_saved_files(notice_paths)
+        raise
+    finally:
+        conn.close()
+    failed_removals = remove_saved_files(removed_paths)
+    result = {"id": material_id}
+    if failed_removals:
+        result["warning"] = "게시글은 삭제됐지만 첨부파일 일부를 폴더에서 삭제하지 못했습니다. 학습 전에 서버 로그에 표시된 파일과 폴더 권한을 확인해 주세요."
     return result
 
 
@@ -349,7 +401,7 @@ def materials_page():
         total_pages = max(1, math.ceil(total / per_page))
         page = min(page, total_pages)
         rows = conn.execute("SELECT material.* FROM ai_training_materials material WHERE " + where_sql +
-                            " ORDER BY material.updated_at DESC, material.id DESC LIMIT %s OFFSET %s",
+                            " ORDER BY material.created_at DESC, material.id DESC LIMIT %s OFFSET %s",
                             params + (per_page, (page - 1) * per_page)).fetchall()
     return render_template("ai-training-materials.html", materials=rows, query=query,
                            total_count=total, page=page, total_pages=total_pages, per_page=per_page,
@@ -386,6 +438,7 @@ def detail_page(material_id):
                            request_number=request_number(row), settings=load_settings(),
                            parts=MATERIAL_PARTS, selected_part=row["part_name"],
                            can_write=get_user_permission_level(MENU_CODE, "write") > 0,
+                           can_delete=can_delete_material(),
                            is_popup=request.args.get("popup") == "1")
 
 
@@ -421,6 +474,26 @@ def save_api(material_id=None):
     except Exception:
         logger.exception("AI 학습자료 저장 실패")
         return jsonify(success=False, message="저장하지 못했습니다. 서버 로그와 파일 저장 폴더 권한을 확인해 주세요."), 500
+
+
+@ai_training_materials_bp.route("/api/ai-training-materials/<int:material_id>/delete", methods=["POST"])
+def delete_api(material_id):
+    if not can_delete_material():
+        return jsonify(success=False, message="게시글 삭제는 쓰기 권한이 관리자 이상인 사용자만 가능합니다."), 403
+    author = current_author()
+    try:
+        deleted = delete_material(material_id, request.form.get("version"), author)
+        if deleted is None:
+            return jsonify(success=False, message="게시글이 존재하지 않습니다."), 404
+        return jsonify(success=True, **deleted)
+    except MaterialConflict as exc:
+        return jsonify(success=False, message=str(exc)), 409
+    except DeletionNoticeError:
+        logger.exception("AI 학습자료 게시글 삭제 이력 저장 실패; 삭제 취소")
+        return jsonify(success=False, message="삭제 이력을 새 업로드 폴더(new_upload)에 기록하지 못해 삭제를 취소했습니다. 폴더 쓰기 권한·디스크 여유 공간을 확인해 주세요."), 500
+    except Exception:
+        logger.exception("AI 학습자료 게시글 삭제 실패")
+        return jsonify(success=False, message="삭제하지 못했습니다. 서버 로그와 파일 저장 폴더 권한을 확인해 주세요."), 500
 
 
 @ai_training_materials_bp.route("/ai-training-materials/files/<int:file_id>/download")

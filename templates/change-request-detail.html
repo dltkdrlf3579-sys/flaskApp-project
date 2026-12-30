@@ -1,19 +1,10 @@
-{% if is_popup %}
-{% extends "popup-base.html" %}
-{% else %}
-{% extends "base.html" %}
-{% endif %}
+{% extends "board-form-base.html" %}
 
 {% from 'includes/board_form/save_controls.html' import render_save_button %}
 
-{% block head %}
-    {{ super() }}
-    {% include 'includes/board_form_scripts.html' %}
-{% endblock %}
-
 {% block title %}변경요청 상세정보{% endblock %}
 {% block popup_title %}{{ request_data.request_number or request_data.id }} - 변경요청 상세정보{% endblock %}
-{% block content %}
+{% block board_content %}
 
 {% if not is_popup %}
 <div class="page-header">
@@ -1243,14 +1234,5 @@ function handleDepartmentSelection(selectedItem) {
     }
 }
 </script>
-
-<!-- 공통 첨부파일 스크립트와 스타일 import -->
-{% from 'includes/attachment_section.html' import attachment_scripts, attachment_styles %}
-{{ attachment_styles() }}
-{{ attachment_scripts() }}
-
-<!-- Content Editor 스크립트 추가 -->
-<!-- CKEditor 스크립트 -->
-<script src="/static/js/ckeditor-simple.js"></script>
 
 {% endblock %}

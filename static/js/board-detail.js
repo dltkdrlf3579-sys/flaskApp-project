@@ -6,8 +6,6 @@
     console.warn('[board-detail] BoardForm helpers are required but missing.');
   }
 
-  const PLACEHOLDER_STRINGS = ['none', 'null', 'undefined'];
-
   function resolveActorMeta() {
     const meta = global.__BOARD_USER__ || {};
     const userName = (meta && meta.user_name) || '';
@@ -61,21 +59,6 @@
     }
   }
 
-  function cleanNonePlaceholders(root) {
-    const scope = root || document;
-    const shouldClear = (val) => typeof val === 'string' && PLACEHOLDER_STRINGS.includes(val.trim().toLowerCase());
-    scope.querySelectorAll('input[type="text"], input[type="number"], textarea').forEach((el) => {
-      if (el && shouldClear(el.value || '')) {
-        el.value = '';
-      }
-    });
-    scope.querySelectorAll('.value, .readonly-highlight').forEach((el) => {
-      if (el && shouldClear(el.textContent || '')) {
-        el.textContent = '';
-      }
-    });
-  }
-
   const BoardDetail = {
     toggleSection(sectionId, toggleButton) {
       if (!sectionId) {
@@ -104,7 +87,6 @@
         idField,
         idValue,
         sections,
-        sectionColumns,
         attachmentsSelector = '#attachments-tbody .table-row',
         popupReload = false,
         reloadCurrent = true,
@@ -127,34 +109,31 @@
           formData.append(idField, idValue);
         }
 
-        if (global.BoardForm && typeof global.BoardForm.getEditorContent === 'function') {
-          const detailedContent = global.BoardForm.getEditorContent('detailed-content');
-          formData.append('detailed_content', detailedContent);
-        }
+        try {
+          const form = global.BoardForm;
+          const editor = document.getElementById('detailed-content') || document.getElementById('detailed_content');
+          if (editor) {
+            formData.append('detailed_content', form.getEditorContent(editor.id));
+          }
 
-        if (global.BoardForm && typeof global.BoardForm.collectDynamicFields === 'function') {
-          const dynamicData = global.BoardForm.collectDynamicFields({ sections: sections || [] });
-          const grouped = global.BoardForm.groupFieldsBySection(dynamicData, sectionColumns || {});
-          global.BoardForm.appendSectionGroups(formData, grouped);
-          global.BoardForm.appendCustomData(formData, dynamicData);
+          // Send one complete field map. The server still accepts older section payloads.
+          const fields = form.collectDynamicFields({ sections: sections || [], strict: true });
+          if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+            throw new Error('Missing board fields');
+          }
+          formData.append('custom_data', JSON.stringify(fields));
+          form.appendPendingFiles(formData, global.pendingFiles || []);
+          if (includeDeletedAttachments) {
+            formData.append('deleted_attachments', JSON.stringify(global.deletedAttachments || []));
+          }
+          const attachments = form.buildAttachmentMeta({ rowSelector: attachmentsSelector });
+          formData.append('attachment_data', JSON.stringify(attachments));
+          appendUserMetadata(formData);
+        } catch (error) {
+          alert(failurePrefix + ' · 입력 내용과 첨부파일을 확인해주세요. 저장 요청을 보내지 않았습니다.');
+          if (typeof onError === 'function') onError(error);
+          return;
         }
-
-        if (global.BoardForm && typeof global.BoardForm.appendPendingFiles === 'function') {
-          const pending = global.pendingFiles && Array.isArray(global.pendingFiles) ? global.pendingFiles : [];
-          global.BoardForm.appendPendingFiles(formData, pending);
-        }
-
-        if (includeDeletedAttachments && global.BoardForm && typeof global.BoardForm.appendDeletedAttachments === 'function') {
-          const deleted = global.deletedAttachments && Array.isArray(global.deletedAttachments) ? global.deletedAttachments : [];
-          global.BoardForm.appendDeletedAttachments(formData, deleted);
-        }
-
-        if (global.BoardForm && typeof global.BoardForm.buildAttachmentMeta === 'function') {
-          const attachmentMeta = global.BoardForm.buildAttachmentMeta({ rowSelector: attachmentsSelector });
-          formData.append('attachment_data', JSON.stringify(attachmentMeta));
-        }
-
-        appendUserMetadata(formData);
 
         fetch(endpoint, {
           method: 'POST',
@@ -211,14 +190,4 @@
   };
 
   global.BoardDetail = BoardDetail;
-
-  if (typeof document !== 'undefined') {
-    document.addEventListener('DOMContentLoaded', () => {
-      try {
-        cleanNonePlaceholders();
-      } catch (err) {
-        console.warn('[board-detail] failed to normalize placeholder values', err);
-      }
-    });
-  }
 })(window);

@@ -1,139 +1,51 @@
-import logging
-from datetime import datetime
-from typing import Iterable, Optional
+"""Board number previews and transaction-scoped final allocation."""
+import re
 
-from timezone_config import get_korean_time
+from db.schema import quote_identifier
 from db_connection import get_db_connection
-from db.schema import table_exists
+from timezone_config import get_korean_time
 
 
-def _resolve_existing_table(conn, primary: str, candidates: Optional[Iterable[str]] = None) -> str:
-    """Return the first table name that exists on the current backend."""
-    names: list[str] = []
-    if primary:
-        names.append(primary)
-    if candidates:
-        for name in candidates:
-            if name and name not in names:
-                names.append(name)
-
-    if not names:
-        return primary
-
-    for name in names:
-        try:
-            exists = table_exists(conn, name)
-        except Exception:
-            exists = False
-
-        if exists:
-            return name
-
-    return primary
-
-
-def generate_unique_id(prefix, db_path, table_name, id_column, base_datetime=None, counter_digits=4, table_candidates=None):
-    """
-    접두사 + yyMMdd + N자리 순번 형식의 고유 ID 생성
-
-    Args:
-        prefix: ID 접두사 (예: 'FS', 'FP', 'SI')
-        db_path: 데이터베이스 경로
-        table_name: 테이블명
-        id_column: ID 컬럼명
-        base_datetime: 기준 시간 (없으면 현재 한국 시간 사용)
-        counter_digits: 순번 자릿수 (FS는 4자리, FP는 5자리)
-
-    Returns:
-        str: 생성된 고유 ID (예: FS2412010001, FP24120100001)
-    """
-    if base_datetime:
-        # 전달받은 시간 사용 (created_at 기반)
-        korean_time = base_datetime
-    else:
-        # 기본값: 현재 한국 시간
-        korean_time = get_korean_time()
-
-    base_id = korean_time.strftime('%y%m%d')  # yyMMdd (날짜만)
-
-    conn = None
-    cursor = None
-    resolved_table = table_name
-
-    try:
-        conn = get_db_connection(db_path, timeout=30.0)
-        resolved_table = _resolve_existing_table(conn, table_name, table_candidates)
-        cursor = conn.cursor()
-
-        pattern = f"{prefix}{base_id}%"
+def next_number(cursor, table, column, prefix, digits, *, other_tables=(), preview=False):
+    """Use the INSERT transaction. Preview numbers are never reservations."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", prefix):
+        raise ValueError("Invalid number prefix")
+    if not preview:
+        # Use one lock per board, including imports that span several dates.
+        # The MAX must be a separate statement to see the previous writer's commit.
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                       (f"portal:number:{table}:{column}",))
+    col = quote_identifier(column)
+    highest = 0
+    for source in (table, *other_tables):
+        if other_tables:
+            cursor.execute("SELECT to_regclass(%s) AS rel", (source,))
+            if not cursor.fetchone()["rel"]:
+                continue
         cursor.execute(
-            f"""
-            SELECT {id_column}
-            FROM {resolved_table}
-            WHERE {id_column} LIKE %s
-            ORDER BY {id_column} DESC
-            LIMIT 1
-            """,
-            (pattern,),
+            f"SELECT MAX(substring({col} FROM %s)::numeric) AS last_seq "
+            f"FROM {quote_identifier(source)} WHERE {col} LIKE %s",
+            (f"^{prefix}([0-9]+)$", prefix + "%"),
         )
-
-        result = cursor.fetchone()
-
-        if result:
-            if isinstance(result, dict):
-                last_id = result.get(id_column)
-                if not last_id and result:
-                    try:
-                        last_id = next(iter(result.values()))
-                    except Exception:
-                        last_id = None
-            else:
-                try:
-                    last_id = result[0]
-                except Exception:
-                    last_id = None
-            last_counter = int(str(last_id)[len(prefix) + 6:]) if last_id else 0
-            new_counter = last_counter + 1
-        else:
-            new_counter = 1
-
-        max_counter = 10 ** counter_digits - 1
-        if new_counter > max_counter:
-            logging.warning(f"Counter overflow for {prefix}{base_id}, resetting to 1")
-            new_counter = 1
-
-        unique_id = f"{prefix}{base_id}{new_counter:0{counter_digits}d}"
-
-        conn.commit()
-        logging.info(f"고유 ID 생성: {unique_id} (table={resolved_table})")
-        return unique_id
-
-    except Exception as e:
-        if conn:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        logging.error(f"ID 생성 오류: {e}")
-        import random
-        max_random = 10 ** counter_digits - 1
-        fallback_id = f"{prefix}{base_id}{random.randint(1, max_random):0{counter_digits}d}"
-        logging.warning(f"폴백 ID 사용: {fallback_id}")
-        return fallback_id
-    finally:
-        try:
-            if cursor and hasattr(cursor, 'close'):
-                cursor.close()
-        except Exception:
-            pass
-        if conn:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        highest = max(highest, int(cursor.fetchone()["last_seq"] or 0))
+    return f"{prefix}{highest + 1:0{digits}d}"
 
 
-def generate_followsop_number(db_path, base_datetime=None):
+def generate_unique_id(prefix, db_path, table_name, id_column, base_datetime=None,
+                       counter_digits=4, table_candidates=None, *, cursor=None, table=None):
+    stem = prefix + (base_datetime or get_korean_time()).strftime("%y%m%d")
+    if cursor is not None:
+        return next_number(cursor, table or table_name, id_column, stem, counter_digits)
+    with get_db_connection(db_path, timeout=30.0) as conn:
+        cur = conn.cursor()
+        for name in (table_name, *(table_candidates or ())):
+            cur.execute("SELECT to_regclass(%s) AS rel", (name,))
+            if cur.fetchone()["rel"]:
+                return next_number(cur, name, id_column, stem, counter_digits, preview=True)
+        return f"{stem}{1:0{counter_digits}d}"
+
+
+def generate_followsop_number(db_path, base_datetime=None, *, cursor=None, table=None):
     """Follow SOP 점검번호 생성 (FSYYMMDDNNNN - 4자리 순번)"""
     return generate_unique_id(
         'FS',
@@ -143,10 +55,11 @@ def generate_followsop_number(db_path, base_datetime=None):
         base_datetime,
         counter_digits=4,
         table_candidates=('follow_sop_cache', 'followsop_cache'),
+        cursor=cursor, table=table,
     )
 
 
-def generate_fullprocess_number(db_path, base_datetime=None):
+def generate_fullprocess_number(db_path, base_datetime=None, *, cursor=None, table=None):
     """Full Process 평가번호 생성 (FPYYMMDDNNNNN - 5자리 순번)"""
     return generate_unique_id(
         'FP',
@@ -156,10 +69,11 @@ def generate_fullprocess_number(db_path, base_datetime=None):
         base_datetime,
         counter_digits=5,
         table_candidates=('full_process_cache', 'fullprocess_cache'),
+        cursor=cursor, table=table,
     )
 
 
-def generate_subcontract_approval_number(db_path, base_datetime=None):
+def generate_subcontract_approval_number(db_path, base_datetime=None, *, cursor=None, table=None):
     """산안법 도급승인 번호 생성 (SAyyMMdd### - 3자리 순번)"""
     return generate_unique_id(
         'SA',
@@ -168,10 +82,11 @@ def generate_subcontract_approval_number(db_path, base_datetime=None):
         'approval_number',
         base_datetime,
         counter_digits=3,
+        cursor=cursor, table=table,
     )
 
 
-def generate_subcontract_report_number(db_path, base_datetime=None):
+def generate_subcontract_report_number(db_path, base_datetime=None, *, cursor=None, table=None):
     """화관법 도급신고 번호 생성 (SRyyMMdd### - 3자리 순번)"""
     return generate_unique_id(
         'SR',
@@ -180,73 +95,13 @@ def generate_subcontract_report_number(db_path, base_datetime=None):
         'report_number',
         base_datetime,
         counter_digits=3,
+        cursor=cursor, table=table,
     )
 
 
-def generate_safeplace_number(db_path, base_datetime=None):
-    """Safe Workplace 점검번호 생성 (SPYYMMDDNNNN - 4자리 순번)
-
-    기본적으로 PostgreSQL을 사용하고, 실패 시 기존 SQLite 로직으로 폴백한다.
-    """
-    korean_time = base_datetime or get_korean_time()
-    base_id = korean_time.strftime('%y%m%d')
-    prefix = 'SP'
-
-    try:
-        from db_connection import get_db_connection
-        conn = get_db_connection()
-        table_name = _resolve_existing_table(conn, 'safe_workplace', ('safe_workplace_cache',))
-        cursor = conn.cursor()
-
-        pattern = f"{prefix}{base_id}%"
-        cursor.execute(
-            f"""
-            SELECT safeplace_no
-            FROM {table_name}
-            WHERE safeplace_no LIKE %s
-            ORDER BY safeplace_no DESC
-            LIMIT 1
-            """,
-            (pattern,),
-        )
-
-        row = cursor.fetchone()
-        last_id = None
-        if row:
-            if isinstance(row, dict):
-                last_id = row.get('safeplace_no')
-                if not last_id and row:
-                    try:
-                        last_id = next(iter(row.values()))
-                    except Exception:
-                        last_id = None
-            else:
-                try:
-                    last_id = row[0]
-                except Exception:
-                    last_id = None
-
-        if last_id:
-            try:
-                last_counter = int(str(last_id)[len(prefix) + 6:])
-            except ValueError:
-                last_counter = 0
-            new_counter = last_counter + 1
-        else:
-            new_counter = 1
-
-        max_counter = 10 ** 4 - 1
-        if new_counter > max_counter:
-            logging.warning(f"Safe Workplace counter overflow for {prefix}{base_id}, resetting to 1")
-            new_counter = 1
-
-        unique_id = f"{prefix}{base_id}{new_counter:04d}"
-
-        cursor.close()
-        conn.close()
-        logging.info(f"Safe Workplace 고유 ID 생성(PostgreSQL): {unique_id} (table={table_name})")
-        return unique_id
-
-    except Exception as e:
-        logging.error(f"Safe Workplace ID 생성(PostgreSQL) 실패: {e}")
-        raise
+def generate_safeplace_number(db_path, base_datetime=None, *, cursor=None, table=None):
+    return generate_unique_id(
+        'SP', db_path, 'safe_workplace', 'safeplace_no', base_datetime,
+        counter_digits=4, table_candidates=('safe_workplace_cache',),
+        cursor=cursor, table=table,
+    )

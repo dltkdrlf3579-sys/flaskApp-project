@@ -1406,6 +1406,7 @@ def register_permission_routes(app):
             }), 500
 
     @app.route('/api/permission-requests', methods=['GET'])
+    @_admin_required
     def get_permission_requests():
         """권한 신청 목록 조회"""
         try:
@@ -1488,12 +1489,13 @@ def register_permission_routes(app):
             }), 500
 
     @app.route('/api/permission-requests/<int:request_id>/approve', methods=['POST'])
+    @_admin_required
     def approve_permission_request(request_id):
         """권한 신청 승인"""
+        conn = None
         try:
-            data = request.json
+            data = request.get_json(silent=True) or {}
             reviewer_id = session.get('user_id')
-            reviewer_comp_id = session.get('compid')
             review_comment = data.get('comment', '')
 
             if not reviewer_id:
@@ -1506,13 +1508,11 @@ def register_permission_routes(app):
             cursor.execute("""
                 SELECT login_id, menu_code, permission_type, status
                 FROM permission_requests
-                WHERE id = %s AND is_active = true
+                WHERE id = %s AND is_active = true FOR UPDATE
             """, (request_id,))
 
             request_row = cursor.fetchone()
             if not request_row:
-                cursor.close()
-                conn.close()
                 logger.warning("Permission request not found: id=%s", request_id)
                 return jsonify({'error': '신청을 찾을 수 없습니다'}), 404
 
@@ -1522,8 +1522,6 @@ def register_permission_routes(app):
             status = _row_value(request_row, 3, 'status')
 
             if status != 'pending':
-                cursor.close()
-                conn.close()
                 logger.warning("Permission request already processed: id=%s status=%s", request_id, status)
                 return jsonify({
                     'status': 'skipped',
@@ -1533,9 +1531,6 @@ def register_permission_routes(app):
 
             permissions_payload = data.get('permissions') or {}
             payload_entry = permissions_payload.get(menu_code) if isinstance(permissions_payload, dict) else None
-
-            emp_levels, partner_levels = _load_request_default_levels()
-            applicant_comp_id = session.get('compid') or _get_user_company_id(login_id)
 
             def _sanitize_level(value):
                 try:
@@ -1549,6 +1544,8 @@ def register_permission_routes(app):
                 if write_level > 0 and read_level == 0:
                     read_level = write_level
             else:
+                emp_levels, partner_levels = _load_request_default_levels()
+                applicant_comp_id = _get_user_company_id(login_id)
                 read_level, write_level = _default_levels_for_request(
                     menu_code=menu_code,
                     permission_type=permission_type,
@@ -1557,8 +1554,13 @@ def register_permission_routes(app):
                     partner_levels=partner_levels,
                 )
 
-            # 사용자 권한 업데이트 (UPSERT)
-            cursor.execute("""
+            # 재승인은 읽기·쓰기만 복원한다. 기존 활성 권한의 삭제 설정은 유지한다.
+            from db.schema import visible_column_names
+            reset_delete = ""
+            if "can_delete" in visible_column_names(conn, "user_menu_permissions"):
+                reset_delete = ("can_delete = CASE WHEN user_menu_permissions.is_active "
+                                "THEN user_menu_permissions.can_delete ELSE false END,")
+            cursor.execute(f"""
                 INSERT INTO user_menu_permissions
                     (login_id, menu_code, read_level, write_level, updated_at, is_active)
                 VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, true)
@@ -1566,6 +1568,8 @@ def register_permission_routes(app):
                 DO UPDATE SET
                     read_level = EXCLUDED.read_level,
                     write_level = EXCLUDED.write_level,
+                    {reset_delete}
+                    is_active = true,
                     updated_at = CURRENT_TIMESTAMP
             """, (login_id, menu_code, read_level, write_level))
 
@@ -1580,8 +1584,6 @@ def register_permission_routes(app):
             """, (reviewer_id, review_comment, request_id))
 
             conn.commit()
-            cursor.close()
-            conn.close()
 
             logger.info(f"Permission request approved: id={request_id}, user={login_id}, menu={menu_code}")
             return jsonify({
@@ -1597,12 +1599,17 @@ def register_permission_routes(app):
                 'error': '권한 승인 실패',
                 'message': str(e)
             }), 500
+        finally:
+            if conn is not None:
+                conn.close()
 
     @app.route('/api/permission-requests/<int:request_id>/reject', methods=['POST'])
+    @_admin_required
     def reject_permission_request(request_id):
         """권한 신청 거절"""
+        conn = None
         try:
-            data = request.json
+            data = request.get_json(silent=True) or {}
             reviewer_id = session.get('user_id')
             review_comment = data.get('comment', '')
 
@@ -1618,18 +1625,14 @@ def register_permission_routes(app):
             # 신청 상태 확인
             cursor.execute("""
                 SELECT status FROM permission_requests
-                WHERE id = %s AND is_active = true
+                WHERE id = %s AND is_active = true FOR UPDATE
             """, (request_id,))
 
             result = cursor.fetchone()
             if not result:
-                cursor.close()
-                conn.close()
                 return jsonify({'error': '신청을 찾을 수 없습니다'}), 404
 
             if result[0] != 'pending':
-                cursor.close()
-                conn.close()
                 return jsonify({'error': '이미 처리된 신청입니다'}), 400
 
             # 신청 거절
@@ -1643,8 +1646,6 @@ def register_permission_routes(app):
             """, (reviewer_id, review_comment, request_id))
 
             conn.commit()
-            cursor.close()
-            conn.close()
 
             logger.info(f"Permission request rejected: id={request_id}")
             return jsonify({
@@ -1660,6 +1661,9 @@ def register_permission_routes(app):
                 'error': '권한 거절 실패',
                 'message': str(e)
             }), 500
+        finally:
+            if conn is not None:
+                conn.close()
 
     @app.route('/api/permission-requests/<int:request_id>/cancel', methods=['POST'])
     def cancel_permission_request(request_id):
@@ -1678,7 +1682,7 @@ def register_permission_routes(app):
                 """
                 SELECT login_id, status
                 FROM permission_requests
-                WHERE id = %s
+                WHERE id = %s AND is_active = true FOR UPDATE
                 """,
                 (request_id,)
             )

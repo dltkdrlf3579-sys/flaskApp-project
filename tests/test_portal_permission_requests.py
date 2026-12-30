@@ -271,3 +271,92 @@ def test_admin_disabled_anonymous_and_failure(app, monkeypatch):
     with app.test_request_context("/"):
         assert scoped.get_permission_level("one", "leaf", MENU) == 0
         assert len(calls) == 2
+
+
+@pytest.fixture
+def pending(permissions):
+    with get_db_connection() as conn:
+        conn.execute("""
+            ALTER TABLE user_menu_permissions ADD COLUMN updated_at timestamp;
+            CREATE TABLE permission_requests(
+                id int primary key, login_id text, menu_code text, permission_type text,
+                status text, is_active boolean, reviewed_by text, reviewed_at timestamp,
+                review_comment text);
+            INSERT INTO permission_requests VALUES (1,'one','ACCIDENT_MGT','read','pending',true);
+            CREATE TABLE system_users(login_id text,company_id text);
+            INSERT INTO system_users VALUES ('one','C10');
+        """)
+
+
+def review(app, action, *, admin=True, levels=True):
+    c = app.test_client()
+    with c.session_transaction() as s:
+        s.update(user_id="reviewer" if admin else "one", admin_authenticated=admin, compid="C100")
+    data = {"comment": "test"}
+    if levels:
+        data["permissions"] = {"ACCIDENT_MGT": {"read_level": 2, "write_level": 0}}
+    return c.post(f"/api/permission-requests/1/{action}", json=data)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_reapproval_restores_read_without_resurrecting_delete(app, pending, legacy):
+    if legacy:
+        with get_db_connection() as conn:
+            conn.execute("ALTER TABLE user_menu_permissions DROP COLUMN can_delete")
+    for action in ["approve", "reject"]:
+        assert review(app, action, admin=False).status_code == 403
+    assert review(app, "approve").json["status"] == "success"
+    assert review(app, "approve").json["status"] == "skipped"
+    with app.test_request_context("/"):
+        assert scoped.get_permission_level("one", None, "ACCIDENT_MGT", allow_personal_only=True) == 2
+    with get_db_connection() as conn:
+        row = conn.execute("SELECT * FROM user_menu_permissions WHERE menu_code='ACCIDENT_MGT'").fetchone()
+        assert row["is_active"] and not row.get("can_delete")
+
+
+def test_permission_default_follows_applicant_not_reviewer(app, pending, monkeypatch):
+    monkeypatch.setattr(permission_api, "_load_request_default_levels", lambda: (
+        {"ACCIDENT_MGT": {"read": 3}}, {"ACCIDENT_MGT": {"read": 1}}))
+    assert review(app, "approve", levels=False).json["status"] == "success"
+    with get_db_connection() as conn:
+        assert conn.execute("SELECT read_level FROM user_menu_permissions WHERE menu_code='ACCIDENT_MGT'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("other", ["approve", "reject", "cancel"])
+def test_review_race_has_single_winner(app, pending, other):
+    ready = Barrier(2)
+    def worker(action):
+        ready.wait(timeout=10)
+        return review(app, action, admin=action != "cancel").json
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(worker, ["approve", other]))
+    assert sum(r.get("status") == "success" for r in results) == 1
+    with get_db_connection() as conn:
+        state = conn.execute("SELECT status FROM permission_requests").fetchone()[0]
+        granted = conn.execute("SELECT is_active FROM user_menu_permissions WHERE menu_code='ACCIDENT_MGT'").fetchone()[0]
+        assert state in ("approved", "rejected", "cancelled")
+        assert granted == (state == "approved")
+
+
+def test_denied_screen_request_uses_session_and_prevents_repeat(app, permissions):
+    with get_db_connection() as conn:
+        conn.execute("""
+            CREATE TABLE menu_names(menu_code text primary key, menu_name text);
+            CREATE TABLE permission_requests(
+                id serial primary key, login_id text, user_name text, deptid text, dept_name text,
+                menu_code text, menu_name text, permission_type text, reason text, status text);
+        """)
+    client = app.test_client()
+    request_data = {"menu_code": "ACCIDENT_MGT", "permission_type": "read_write",
+                    "reason": "request access for testing"}
+    url = "/api/permission-requests"
+    assert client.post(url, json=request_data).status_code == 401
+    with client.session_transaction() as sess:
+        sess.update(user_id="one", name="test", deptid="test", department="test")
+    assert client.post(url, json=dict(request_data, reason="short")).status_code == 400
+    assert client.post(url, json=request_data).json["status"] == "success"
+    assert client.post(url, json=request_data).json["status"] == "skipped"
+    with get_db_connection() as conn:
+        rows = conn.execute("SELECT * FROM permission_requests").fetchall()
+        assert len(rows) == 1 and rows[0]["login_id"] == "one"
+        assert rows[0]["permission_type"] == "read_write" and rows[0]["status"] == "pending"

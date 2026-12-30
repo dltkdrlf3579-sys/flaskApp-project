@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from contextlib import contextmanager
+from uuid import UUID, uuid4
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from flask import session
@@ -13,14 +13,17 @@ from werkzeug.datastructures import FileStorage
 
 from db_connection import get_db_connection
 from db.schema import visible_column_names
-from db.upsert import safe_upsert
+from db.upsert import insert_new, safe_upsert
+from id_generator import next_number
 from section_service import SectionConfigService
+from utils.pagination import Pagination
 from utils.sql_filters import sql_is_active_true, sql_is_deleted_false
 from upload_utils import validate_uploaded_files
 from timezone_config import get_korean_time
-from list_schema_utils import resolve_child_schema, deserialize_list_rows
+from list_schema_utils import resolve_child_schema
+from repositories.common.board_lists import BoardListDisplayMixin
 
-class AccidentRepository:
+class AccidentRepository(BoardListDisplayMixin):
     """Encapsulates database operations used by the accident controller."""
 
     scope_columns = {
@@ -174,9 +177,9 @@ class AccidentRepository:
         for column_name in ('created_by', 'updated_by'):
             if column_name in columns:
                 clauses.append(
-                    f"(COALESCE({prefix}{column_name}, '') = %s OR COALESCE({prefix}{column_name}, '') LIKE %s)"
+                    f"(COALESCE({prefix}{column_name}, '') = %s OR right({prefix}{column_name}, length(%s)) = %s)"
                 )
-                params.extend([login_id, f"%/{login_id}"])
+                params.extend([login_id, f"/{login_id}", f"/{login_id}"])
 
         if level >= 2:
             for column_name in ('created_by_dept_id', 'updated_by_dept_id'):
@@ -240,7 +243,7 @@ class AccidentRepository:
                 smart_apply_mappings,
             )
 
-            pagination_obj = self._build_pagination(page, per_page, total_count)
+            pagination_obj = Pagination(page, per_page, total_count)
 
             return {
                 'accidents': accidents,
@@ -306,7 +309,7 @@ class AccidentRepository:
     def fetch_register_context(self, is_popup: bool) -> Dict[str, Any]:
         with self.connection() as conn:
             dynamic_columns = self._fetch_dynamic_columns(conn)
-            self._prepare_register_columns(dynamic_columns)
+            self._prepare_register_columns(conn, dynamic_columns)
 
             basic_options = self._load_basic_options(conn)
             section_service = SectionConfigService('accident', self.db_path)
@@ -316,6 +319,7 @@ class AccidentRepository:
             today_date = get_korean_time().strftime('%Y-%m-%d')
 
             return {
+                'submission_id': uuid4().hex,
                 'dynamic_columns': dynamic_columns,
                 'sections': sections,
                 'section_columns': section_columns,
@@ -331,7 +335,12 @@ class AccidentRepository:
         data = request.form
         files: List[FileStorage] = request.files.getlist('files')
         actor_label = self._resolve_actor_label(data)
-        actor_label = self._resolve_actor_label(request.form)
+        submission_id = data.get('submission_id')
+        if submission_id:
+            try:
+                submission_id = UUID(submission_id).hex
+            except ValueError:
+                return {'success': False, 'message': '등록창을 다시 열어 주세요.'}, 400
 
         valid_files, validation_errors = validate_uploaded_files(files)
         if validation_errors:
@@ -343,6 +352,25 @@ class AccidentRepository:
 
             accident_number, payload, custom_data = self._prepare_save_payload(request, cursor)
             scope = self._current_scope_values()
+            # 번호 발급 잠금이 유지되는 동안 같은 등록창의 재전송만 구분한다.
+            # 기존 custom_data가 TEXT 또는 JSONB일 수 있으므로 후보만 읽어 키를 확인한다.
+            if submission_id:
+                cursor.execute("""
+                    SELECT accident_number, custom_data FROM accidents_cache
+                    WHERE created_by_login IS NOT DISTINCT FROM %s
+                      AND accident_number LIKE 'ACC%%'
+                      AND strpos(custom_data::text, %s) > 0
+                """, (scope['login_id'] or None, submission_id))
+                for row in cursor.fetchall():
+                    saved = self._submission_id(row['custom_data'])
+                    if saved == submission_id:
+                        number = row['accident_number']
+                        return {
+                            'success': False, 'accident_number': number,
+                            'message': f'이미 접수된 사고입니다. {number}의 본문과 첨부를 확인해 주세요.',
+                        }, 409
+                custom_data['_portal_submission_id'] = submission_id
+                payload['custom_data'] = json.dumps(custom_data, ensure_ascii=False)
             payload.update({
                 'created_by_login': scope['login_id'],
                 'created_by_dept_id': scope['dept_id'],
@@ -361,25 +389,11 @@ class AccidentRepository:
             except Exception:
                 logging.debug("[ACCIDENT] form logging skipped", exc_info=True)
 
-            safe_upsert(
-                conn,
-                'accidents_cache',
-                payload,
-                conflict_cols=['accident_number'],
-                update_cols=['accident_name', 'workplace', 'accident_grade', 'major_category', 'injury_form', 'injury_type', 'accident_date', 'created_at', 'updated_at', 'report_date', 'day_of_week', 'building', 'floor', 'location_category', 'location_detail', 'custom_data', 'created_by', 'updated_by', 'updated_by_login', 'updated_by_dept_id', 'updated_by_dept_name']
-            )
-
-            safe_upsert(
-                conn,
-                'accident_details',
-                {
-                    'accident_number': accident_number,
-                    'detailed_content': request.form.get('detailed_content', ''),
-                    'updated_at': None,
-                },
-                conflict_cols=['accident_number'],
-                update_cols=['detailed_content', 'updated_at'],
-            )
+            insert_new(conn, 'accidents_cache', payload)
+            insert_new(conn, 'accident_details', {
+                'accident_number': accident_number,
+                'detailed_content': request.form.get('detailed_content', ''),
+            })
 
             attachment_data = request.form.get('attachment_data', '[]')
             try:
@@ -518,6 +532,12 @@ class AccidentRepository:
             if not self._record_matches_scope(existing, 'write'):
                 return {'success': False, 'message': '해당 사고를 수정할 권한이 없습니다.'}, 403
 
+            custom_data.pop('_portal_submission_id', None)
+            saved_id = self._submission_id(existing.get('custom_data'))
+            if saved_id:
+                custom_data['_portal_submission_id'] = saved_id
+            payload['custom_data'] = json.dumps(custom_data, ensure_ascii=False)
+
             for key in ['accident_name', 'workplace', 'accident_grade', 'major_category', 'injury_form', 'injury_type',
                          'accident_date', 'report_date', 'day_of_week', 'building', 'floor', 'location_category', 'location_detail']:
                 if payload.get(key) in (None, '') and key in existing:
@@ -553,7 +573,7 @@ class AccidentRepository:
             attachment_service = AttachmentService('accident', self.db_path, conn)
 
             if deleted_ids:
-                attachment_service.delete(deleted_ids)
+                attachment_service.delete(deleted_ids, item_id=accident_number)
 
             for meta in attachment_meta:
                 attachment_id = None
@@ -567,7 +587,7 @@ class AccidentRepository:
                     if 'description' in meta:
                         fields['description'] = meta.get('description', '')
                     if fields:
-                        attachment_service.update_meta(attachment_id, fields)
+                        attachment_service.update_meta(attachment_id, fields, item_id=accident_number)
 
             new_meta_iter = iter([
                 meta for meta in attachment_meta
@@ -749,6 +769,33 @@ class AccidentRepository:
         per_page: int,
         table_columns: set[str],
     ) -> Tuple[int, List[Dict[str, Any]]]:
+        query, params, order_clause = self._accident_query(conn, filters, table_columns)
+        count_query = f"SELECT COUNT(*) FROM ({query}) AS total"
+        count_row = conn.execute(count_query, params).fetchone()
+        if count_row is None:
+            total_count = 0
+        else:
+            try:
+                total_count = int(count_row[0])
+            except Exception:
+                try:
+                    total_count = int(next(iter(count_row.values())))
+                except Exception:
+                    total_count = 0
+
+        query += f"{order_clause} LIMIT %s OFFSET %s"
+        offset = (page - 1) * per_page
+        data = conn.execute(query, (*params, per_page, offset)).fetchall()
+        accidents = [dict(row) for row in data]
+        return total_count, accidents
+
+    def export_rows(self, conn, filters, max_rows):
+        """Use the same permission, search and sort rules without a separate count."""
+        columns = self._ensure_scope_columns(conn)
+        query, params, order = self._accident_query(conn, filters, columns)
+        return conn.execute(query + order + " LIMIT %s", (*params, max_rows)).fetchall()
+
+    def _accident_query(self, conn, filters, table_columns):
         where_deleted = sql_is_deleted_false('s.is_deleted', conn)
         scope_sql, scope_params = self._build_scope_filter(table_columns, 'read', alias='s')
         query = f"SELECT s.* FROM accidents_cache s WHERE {where_deleted} AND {scope_sql}"
@@ -770,19 +817,6 @@ class AccidentRepository:
             query += " AND s.accident_grade LIKE %s"
             params.append(f"%{filters['accident_grade']}%")
 
-        count_query = f"SELECT COUNT(*) FROM ({query}) AS total"
-        count_row = conn.execute(count_query, params).fetchone()
-        if count_row is None:
-            total_count = 0
-        else:
-            try:
-                total_count = int(count_row[0])
-            except Exception:
-                try:
-                    total_count = int(next(iter(count_row.values())))
-                except Exception:
-                    total_count = 0
-
         if 'created_at' in table_columns:
             if getattr(conn, 'is_postgres', False):
                 order_clause = " ORDER BY s.created_at DESC NULLS LAST, s.accident_number DESC"
@@ -794,11 +828,7 @@ class AccidentRepository:
             else:
                 order_clause = " ORDER BY (s.report_date IS NULL), s.report_date DESC, s.accident_number DESC"
 
-        query += f"{order_clause} LIMIT %s OFFSET %s"
-        offset = (page - 1) * per_page
-        data = conn.execute(query, (*params, per_page, offset)).fetchall()
-        accidents = [dict(row) for row in data]
-        return total_count, accidents
+        return query, params, order_clause
 
     def _post_process_accidents(
         self,
@@ -889,40 +919,6 @@ class AccidentRepository:
         else:
             accident['display_created_at'] = accident.get('created_at', '-')
 
-    def _build_pagination(self, page: int, per_page: int, total_count: int):
-        class Pagination:
-            def __init__(self, page: int, per_page: int, total_count: int) -> None:
-                self.page = page
-                self.per_page = per_page
-                self.total_count = total_count
-                self.pages = math.ceil(total_count / per_page) if total_count > 0 else 1
-                self.has_prev = page > 1
-                self.prev_num = page - 1 if self.has_prev else None
-                self.has_next = page < self.pages
-                self.next_num = page + 1 if self.has_next else None
-
-            def iter_pages(self, window_size: int = 10):
-                start = ((self.page - 1) // window_size) * window_size + 1
-                end = min(start + window_size - 1, self.pages)
-                for num in range(start, end + 1):
-                    yield num
-
-            def get_window_info(self, window_size: int = 10):
-                start = ((self.page - 1) // window_size) * window_size + 1
-                end = min(start + window_size - 1, self.pages)
-                return {
-                    'start': start,
-                    'end': end,
-                    'has_prev_window': start > 1,
-                    'has_next_window': end < self.pages,
-                    'prev_window_start': max(1, start - window_size),
-                    'next_window_start': min(end + 1, self.pages),
-                }
-
-        import math
-
-        return Pagination(page, per_page, total_count)
-
     # ------------------------------------------------------------------
     # Detail helpers
 
@@ -1011,8 +1007,7 @@ class AccidentRepository:
         basic_fields = ['workplace', 'accident_grade', 'major_category', 'injury_form', 'injury_type', 'floor', 'location_category', 'building']
 
         basic_options = {}
-        for field in basic_fields:
-            codes = code_service.list(field)
+        for field, codes in code_service.list_many(basic_fields).items():
             if codes and 'option_code' in codes[0]:
                 codes = [{'code': c['option_code'], 'value': c['option_value']} for c in codes]
             basic_options[field] = codes
@@ -1081,7 +1076,7 @@ class AccidentRepository:
     # ------------------------------------------------------------------
     # Register helpers
 
-    def _prepare_register_columns(self, dynamic_columns: List[Dict[str, Any]]):
+    def _prepare_register_columns(self, conn, dynamic_columns: List[Dict[str, Any]]):
         for column in dynamic_columns:
             if column.get('column_span'):
                 try:
@@ -1089,9 +1084,14 @@ class AccidentRepository:
                 except Exception:
                     pass
 
-        for column in dynamic_columns:
-            if column.get('column_type') == 'dropdown':
-                column['dropdown_options_mapped'] = self._get_dropdown_options(column.get('column_key'))
+        from board_services import CodeService
+
+        dropdowns = [col for col in dynamic_columns if col.get('column_type') == 'dropdown']
+        grouped = CodeService('accident', self.db_path).popup_options(
+            (col.get('column_key') for col in dropdowns), connection=conn
+        )
+        for column in dropdowns:
+            column['dropdown_options_mapped'] = grouped.get(column.get('column_key'), [])
 
         dynamic_columns[:] = normalize_column_types(dynamic_columns)
 
@@ -1102,8 +1102,7 @@ class AccidentRepository:
         basic_fields = ['workplace', 'accident_grade', 'major_category', 'injury_form', 'injury_type', 'floor', 'location_category', 'building']
 
         basic_options = {}
-        for field in basic_fields:
-            codes = code_service.list(field)
+        for field, codes in code_service.list_many(basic_fields).items():
             if codes and 'option_code' in codes[0]:
                 codes = [{'code': c['option_code'], 'value': c['option_value']} for c in codes]
             basic_options[field] = codes
@@ -1171,117 +1170,22 @@ class AccidentRepository:
 
         return section_columns
 
-    def _get_dropdown_options(self, column_key: Optional[str]):
-        if not column_key:
-            return []
-
-        with self.connection() as conn:
-            cursor = conn.cursor()
-            rows = cursor.execute(
-                """
-                SELECT option_code, option_value
-                FROM dropdown_option_codes_v2
-                WHERE board_type = %s AND column_key = %s AND is_active = 1
-                ORDER BY display_order
-                """,
-                ('accident', column_key),
-            ).fetchall()
-
-        if not rows:
-            return []
-
-        if len(rows) == 1:
-            value = rows[0]['option_value']
-            if isinstance(value, str):
-                stripped = value.strip()
-                if stripped.startswith('[') and stripped.endswith(']'):
-                    try:
-                        array = json.loads(stripped)
-                        if isinstance(array, list):
-                            return [
-                                {
-                                    'code': f"{column_key.upper()}_{index + 1:03d}",
-                                    'value': str(item),
-                                }
-                                for index, item in enumerate(array)
-                            ]
-                    except Exception:
-                        logging.debug(
-                            "[ACCIDENT] dropdown array parse failed for %s",
-                            column_key,
-                        )
-
-        return [
-            {
-                'code': row['option_code'],
-                'value': row['option_value'],
-            }
-            for row in rows
-        ]
-
-    def _build_list_payloads(
-        self,
-        dynamic_columns: Iterable[Mapping[str, Any]],
-        custom_data: Optional[Mapping[str, Any]],
-    ) -> Dict[str, Any]:
-        if not isinstance(custom_data, Mapping):
-            return {}
-
-        payloads: Dict[str, Any] = {}
-        for column in dynamic_columns or []:
-            if not column or column.get('column_type') != 'list':
-                continue
-            key = column.get('column_key')
-            if not key:
-                continue
-
-            schema, generated = resolve_child_schema(column)
-            if schema is not None:
-                column['child_schema'] = schema
-            if generated:
-                column['_child_schema_generated'] = True
-
-            raw_value = custom_data.get(key)
-            info = deserialize_list_rows(column, column.get('child_schema'), raw_value)
-
-            payloads[key] = {
-                'raw': self._ensure_raw_json(raw_value),
-                'rows': info.get('rows', []),
-                'raw_list': info.get('raw', []),
-                'schema': column.get('child_schema'),
-                'preset': info.get('preset'),
-                'warnings': info.get('warnings', []),
-                'errors': info.get('errors', []),
-                'generated_schema': bool(column.get('_child_schema_generated')),
-            }
-
-        return payloads
-
     @staticmethod
-    def _ensure_raw_json(value: Any) -> str:
-        if value is None:
-            return '[]'
+    def _submission_id(value):
         if isinstance(value, str):
-            return value
-        try:
-            return json.dumps(value, ensure_ascii=False)
-        except (TypeError, ValueError):
-            return '[]'
-
-    @staticmethod
-    def _is_child_schema_renderer_enabled() -> bool:
-        flag = os.getenv('USE_CHILD_SCHEMA_RENDERER', '')
-        if flag:
-            return flag.lower() in {'1', 'true', 'y', 'yes'}
-        return True
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return None
+        return value.get('_portal_submission_id') if isinstance(value, dict) else None
 
     def _prepare_save_payload(self, request, cursor) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-        accident_number = ''
         custom_data_raw = request.form.get('custom_data', '{}')
         custom_data = json.loads(custom_data_raw) if isinstance(custom_data_raw, str) and custom_data_raw else custom_data_raw
         if not isinstance(custom_data, dict):
             custom_data = {}
 
+        custom_data.pop('_portal_submission_id', None)
         base_fields_raw = request.form.get('base_fields', '{}')
         try:
             base_fields = json.loads(base_fields_raw) if base_fields_raw else {}
@@ -1296,7 +1200,9 @@ class AccidentRepository:
                 value = base_fields.get(key, default)
             return value if value is not None else default
 
-        accident_number = _get_field('accident_number') or self._generate_accident_number(cursor)
+        accident_number = self._generate_accident_number(cursor)
+        if 'accident_number' in custom_data:
+            custom_data['accident_number'] = accident_number
 
         current_date = get_korean_time().strftime('%Y-%m-%d')
         actor_label = self._resolve_actor_label(request.form)
@@ -1327,26 +1233,8 @@ class AccidentRepository:
         return accident_number, payload, custom_data
 
     def _generate_accident_number(self, cursor) -> str:
-        base = get_korean_time().strftime('%y%m%d')
-        cursor.execute(
-            """
-            SELECT accident_number
-            FROM accidents_cache
-            WHERE accident_number LIKE %s
-            ORDER BY accident_number DESC
-            LIMIT 1
-            """,
-            (f'ACC{base}%',),
-        )
-        row = cursor.fetchone()
-        if row and row[0]:
-            try:
-                seq = int(str(row[0])[-2:]) + 1
-            except Exception:
-                seq = 1
-        else:
-            seq = 1
-        return f'ACC{base}{seq:02d}'
+        return next_number(cursor, "accidents_cache", "accident_number",
+                           get_korean_time().strftime("ACC%y%m%d"), 2)
 
 
 class DictAsAttr(dict):

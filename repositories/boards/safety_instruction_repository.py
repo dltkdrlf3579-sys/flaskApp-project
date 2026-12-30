@@ -5,23 +5,25 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import contextmanager
-import os
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from werkzeug.datastructures import FileStorage
 
 from db_connection import get_db_connection
-from db.schema import column_names
-from db.upsert import safe_upsert
+from repositories.common.board_edit import detail_content, board_columns, edit_post, require_columns
+from db.upsert import insert_new
+from repositories.common.board_submission import BoardSubmission, InvalidSubmission
+from id_generator import next_number
 from upload_utils import validate_uploaded_files
+from utils.pagination import Pagination
 from utils.sql_filters import sql_is_active_true, sql_is_deleted_false
 from column_utils import normalize_column_types
-from list_schema_utils import resolve_child_schema, deserialize_list_rows
+from repositories.common.board_lists import BoardListEditorMixin
 from section_service import SectionConfigService
 from timezone_config import get_korean_time
 
 
-class SafetyInstructionRepository:
+class SafetyInstructionRepository(BoardListEditorMixin):
     """Encapsulates database operations for safety instruction board."""
 
     def __init__(self, db_path: str) -> None:
@@ -73,18 +75,7 @@ class SafetyInstructionRepository:
     # Metadata helpers
 
     def _get_table_columns(self, conn, table_name: str) -> List[str]:
-        key = (table_name or '').lower()
-        if key in self._columns_cache:
-            return self._columns_cache[key]
-
-        try:
-            columns = column_names(conn, key)
-        except Exception:
-            columns = []
-
-        filtered = [col for col in columns if col]
-        self._columns_cache[key] = filtered
-        return filtered
+        return board_columns(conn, self._columns_cache, table_name, 'issue_number')
 
     def _deserialize_custom_data(self, value: Any) -> Dict[str, Any]:
         """Normalize stored custom_data into a plain dict."""
@@ -133,7 +124,7 @@ class SafetyInstructionRepository:
             except Exception as exc:
                 logging.error(f"[SAFETY INSTRUCTION] mapping error: {exc}")
 
-            pagination_obj = self._build_pagination(page, per_page, total_count)
+            pagination_obj = Pagination(page, per_page, total_count)
 
             return {
                 'safety_instructions': items,
@@ -217,16 +208,11 @@ class SafetyInstructionRepository:
         data = request.form
         files: List[FileStorage] = request.files.getlist('files')
         actor_label = self._resolve_actor_label(data)
-        actor_label = self._resolve_actor_label(data)
-        custom_data_raw = request.form.get('custom_data', '{}')
-
         try:
-            if isinstance(custom_data_raw, dict):
-                custom_data = dict(custom_data_raw)
-            else:
-                custom_data = json.loads(custom_data_raw) if custom_data_raw else {}
-        except Exception:
-            custom_data = {}
+            submission = BoardSubmission.parse(data, 'issue_number')
+        except InvalidSubmission as exc:
+            return {'success': False, 'message': str(exc)}, 400
+        custom_data = submission.fields
 
         valid_files, validation_errors = validate_uploaded_files(files)
         if validation_errors:
@@ -245,58 +231,20 @@ class SafetyInstructionRepository:
                     'errors': list_errors,
                 }, 400
 
-            payload = self._prepare_save_payload(request, custom_data_override=normalized_custom_data)
-            issue_number = payload['issue_number']
+            issue_number = next_number(conn.cursor(), "safety_instructions", "issue_number",
+                                       get_korean_time().strftime("%Y-%m-"), 2)
+            payload = self._prepare_save_payload(request, issue_number, normalized_custom_data)
 
             table_columns = set(self._get_table_columns(conn, 'safety_instructions'))
+            require_columns(table_columns, 'safety_instructions', 'issue_number', 'custom_data')
             filtered_payload = {
                 key: value for key, value in payload.items() if key in table_columns
             }
 
-            update_candidates = [
-                'issuer',
-                'issuer_department',
-                'classification',
-                'employment_type',
-                'primary_company',
-                'primary_business_number',
-                'subcontractor',
-                'subcontractor_business_number',
-                'disciplined_person',
-                'gbm',
-                'business_division',
-                'team',
-                'department',
-                'violation_date',
-                'discipline_date',
-                'discipline_department',
-                'discipline_type',
-                'accident_type',
-                'accident_grade',
-                'safety_violation_grade',
-                'violation_type',
-                'custom_data',
-                'updated_at',
-            ]
-            update_cols = [col for col in update_candidates if col in table_columns]
-            if 'custom_data' in table_columns and 'custom_data' not in update_cols:
-                update_cols.append('custom_data')
-            if 'updated_at' in table_columns and 'updated_at' not in update_cols:
-                update_cols.append('updated_at')
-
-            fallback_updates = [
-                col for col in ('custom_data', 'updated_at') if col in table_columns
-            ]
-
-            safe_upsert(
-                conn,
-                'safety_instructions',
-                filtered_payload,
-                conflict_cols=['issue_number'],
-                update_cols=update_cols or fallback_updates or list(filtered_payload.keys()),
-            )
+            insert_new(conn, 'safety_instructions', filtered_payload)
 
             detail_columns = set(self._get_table_columns(conn, 'safety_instruction_details'))
+            require_columns(detail_columns, 'safety_instruction_details', 'issue_number', 'detailed_content')
             detail_payload = {
                 'issue_number': issue_number,
                 'detailed_content': request.form.get('detailed_content', ''),
@@ -305,49 +253,13 @@ class SafetyInstructionRepository:
             detail_payload = {
                 key: value for key, value in detail_payload.items() if key in detail_columns
             }
-            detail_update_cols = [
-                col for col in ('detailed_content', 'updated_at') if col in detail_columns
-            ]
-
             if detail_payload:
-                fallback_detail_updates = [
-                    col for col in ('detailed_content', 'updated_at') if col in detail_columns
-                ]
+                insert_new(conn, 'safety_instruction_details', detail_payload)
 
-                safe_upsert(
-                    conn,
-                    'safety_instruction_details',
-                    detail_payload,
-                    conflict_cols=['issue_number'],
-                    update_cols=detail_update_cols or fallback_detail_updates or list(detail_payload.keys()),
-                )
-
-            attachment_data = request.form.get('attachment_data', '[]')
-            try:
-                attachment_meta = json.loads(attachment_data or '[]') if not isinstance(attachment_data, list) else attachment_data
-            except Exception:
-                attachment_meta = []
-            logging.info("[SAFETY_INSTRUCTION] attachment meta: %s", attachment_meta)
-
-            if valid_files:
-                from board_services import AttachmentService
-
-                attachment_service = AttachmentService('safety_instruction', self.db_path, conn)
-                uploaded_by = actor_label or request.form.get('user_id', 'system')
-
-                for index, file_info in enumerate(valid_files):
-                    file_obj: FileStorage = file_info['file']
-                    meta: Dict[str, Any] = {}
-                    if index < len(attachment_meta) and isinstance(attachment_meta[index], dict):
-                        meta['description'] = attachment_meta[index].get('description', '')
-                    meta.setdefault('uploaded_by', uploaded_by)
-                    logging.info(
-                        "[SAFETY_INSTRUCTION] saving attachment #%s description=%s",
-                        index,
-                        meta.get('description')
-                    )
-                    attachment_service.add(issue_number, file_obj, meta)
-
+            submission.save_attachments(
+                conn, self._db_path, 'safety_instruction', issue_number, valid_files,
+                actor_label or data.get('user_id'), editing=False,
+            )
             conn.commit()
 
         return {
@@ -361,45 +273,17 @@ class SafetyInstructionRepository:
         files: List[FileStorage] = request.files.getlist('files')
         actor_label = self._resolve_actor_label(data)
         issue_number = data.get('issue_number')
-        custom_data_raw = data.get('custom_data', '{}')
-        detailed_content = data.get('detailed_content', '')
-
+        if not issue_number:
+            return {'success': False, 'message': '발부번호가 필요합니다.'}, 400
         valid_files, validation_errors = validate_uploaded_files(files)
         if validation_errors:
             return {'success': False, 'message': validation_errors[0], 'errors': validation_errors}, 400
-
+        detailed_content = detail_content(data)
         try:
-            if isinstance(custom_data_raw, dict):
-                custom_data = custom_data_raw
-            else:
-                custom_data = json.loads(custom_data_raw) if custom_data_raw else {}
-        except Exception:
-            return {'success': False, 'message': '잘못된 데이터 형식입니다.'}, 400
-
-        if not issue_number:
-            return {'success': False, 'message': '발부번호가 필요합니다.'}, 400
-
-        attachment_meta_raw = data.get('attachment_data', '[]')
-        try:
-            attachment_meta = (
-                json.loads(attachment_meta_raw or '[]')
-                if not isinstance(attachment_meta_raw, list)
-                else attachment_meta_raw
-            )
-        except Exception:
-            attachment_meta = []
-        logging.info(
-            "[SAFETY_INSTRUCTION] update attachment meta: %s",
-            attachment_meta
-        )
-
-        deleted_attachments_raw = data.get('deleted_attachments', '[]')
-        try:
-            deleted_attachment_ids = [
-                int(item) for item in json.loads(deleted_attachments_raw or '[]')
-            ]
-        except Exception:
-            deleted_attachment_ids = []
+            submission = BoardSubmission.parse(data, 'issue_number')
+        except InvalidSubmission as exc:
+            return {'success': False, 'message': str(exc)}, 400
+        custom_data = submission.fields
 
         with self.connection() as conn:
             normalized_custom_data, list_errors = self._normalize_list_custom_data(conn, custom_data)
@@ -415,101 +299,21 @@ class SafetyInstructionRepository:
                 }, 400
             custom_data = normalized_custom_data
 
-            is_postgres = getattr(conn, 'is_postgres', False)
-            timestamp_expr = 'NOW()' if is_postgres else "datetime('now')"
+            if not edit_post(
+                conn, 'safety_instructions', self._get_table_columns(conn, 'safety_instructions'),
+                'issue_number', issue_number, custom_data,
+                actor_label or data.get('user_id', 'system'),
+                detail_table='safety_instruction_details',
+                detail_columns=self._get_table_columns(conn, 'safety_instruction_details'),
+                content=detailed_content,
+            ):
+                return {'success': False, 'message': '수정할 게시글을 찾을 수 없습니다.'}, 404
 
-            table_columns = set(self._get_table_columns(conn, 'safety_instructions'))
-            set_parts: List[str] = []
-            params: List[Any] = []
-
-            if 'custom_data' in table_columns:
-                set_parts.append('custom_data = %s')
-                params.append(json.dumps(custom_data, ensure_ascii=False))
-
-            updated_by = actor_label or request.form.get('user_id', 'system')
-            if 'updated_by' in table_columns:
-                set_parts.append('updated_by = %s')
-                params.append(updated_by)
-
-            if 'updated_at' in table_columns:
-                set_parts.append(f'updated_at = {timestamp_expr}')
-
-            detail_columns = set(self._get_table_columns(conn, 'safety_instruction_details'))
-            detail_set_parts: List[str] = []
-            detail_params: List[Any] = []
-
-            if 'detailed_content' in detail_columns:
-                detail_set_parts.append('detailed_content = %s')
-                detail_params.append(detailed_content)
-
-            if 'updated_at' in detail_columns:
-                detail_set_parts.append(f'updated_at = {timestamp_expr}')
-            from board_services import AttachmentService
-
-            cursor = None
-            try:
-                if set_parts:
-                    cursor = conn.cursor()
-                    params.append(issue_number)
-                    sql = f"UPDATE safety_instructions SET {', '.join(set_parts)} WHERE issue_number = %s"
-                    cursor.execute(sql, params)
-
-                if detail_set_parts:
-                    if cursor is None:
-                        cursor = conn.cursor()
-                    detail_params.append(issue_number)
-                    detail_sql = (
-                        f"UPDATE safety_instruction_details SET {', '.join(detail_set_parts)} "
-                        "WHERE issue_number = %s"
-                    )
-                    cursor.execute(detail_sql, detail_params)
-
-                attachment_service = AttachmentService('safety_instruction', self.db_path, conn)
-
-                if deleted_attachment_ids:
-                    attachment_service.delete(deleted_attachment_ids)
-
-                for meta in attachment_meta:
-                    try:
-                        attachment_id = int(meta.get('id')) if meta and meta.get('id') else None
-                    except Exception:
-                        attachment_id = None
-                    if attachment_id:
-                        fields: Dict[str, Any] = {}
-                        if 'description' in meta:
-                            fields['description'] = meta.get('description', '')
-                        if fields:
-                            logging.info(
-                                "[SAFETY_INSTRUCTION] update meta attachment_id=%s fields=%s",
-                                attachment_id,
-                                fields
-                            )
-                            attachment_service.update_meta(attachment_id, fields)
-
-                if valid_files:
-                    new_meta = [m for m in attachment_meta if isinstance(m, dict) and m.get('isNew')]
-                    uploaded_by = actor_label or data.get('user_id', 'system')
-                    for idx, file_info in enumerate(valid_files):
-                        file_obj: FileStorage = file_info['file']
-                        meta: Dict[str, Any] = {}
-                        if idx < len(new_meta):
-                            meta['description'] = new_meta[idx].get('description', '')
-                        meta.setdefault('uploaded_by', uploaded_by)
-                        logging.info(
-                            "[SAFETY_INSTRUCTION] add new attachment idx=%s desc=%s",
-                            idx,
-                            meta.get('description')
-                        )
-                        attachment_service.add(issue_number, file_obj, meta)
-
-                conn.commit()
-            finally:
-                if cursor is not None:
-                    try:
-                        cursor.close()
-                    except Exception:
-                        pass
-
+            submission.save_attachments(
+                conn, self._db_path, 'safety_instruction', issue_number, valid_files,
+                actor_label or data.get('user_id'), editing=True,
+            )
+            conn.commit()
         return {'success': True, 'message': '환경안전 지시서가 수정되었습니다.'}
 
     # ------------------------------------------------------------------
@@ -542,82 +346,7 @@ class SafetyInstructionRepository:
                 except Exception:
                     pass
 
-        list_columns: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            key = row.get('column_key')
-            if not key:
-                continue
-            schema, generated = resolve_child_schema(row)
-            if schema is not None:
-                row['child_schema'] = schema
-            if generated:
-                row['_child_schema_generated'] = True
-            list_columns[key] = row
-        return list_columns
-
-    def _normalize_list_custom_data(
-        self,
-        conn,
-        custom_data: Optional[Mapping[str, Any]],
-    ) -> Tuple[Dict[str, Any], List[str]]:
-        if not isinstance(custom_data, Mapping):
-            return {}, []
-
-        normalized: Dict[str, Any] = dict(custom_data)
-        errors: List[str] = []
-
-        list_columns = self._load_list_columns(conn)
-        if not list_columns:
-            return normalized, errors
-
-        for key, column in list_columns.items():
-            if key not in custom_data:
-                continue
-
-            label = column.get('column_name') or key
-            raw_value = custom_data.get(key)
-
-            if raw_value in (None, '', []):
-                normalized[key] = []
-                continue
-
-            if isinstance(raw_value, str):
-                stripped = raw_value.strip()
-                if not stripped:
-                    normalized[key] = []
-                    continue
-                try:
-                    parsed_value = json.loads(stripped)
-                except json.JSONDecodeError:
-                    errors.append(f"[{label}] JSON 형식이 올바르지 않습니다.")
-                    normalized[key] = []
-                    continue
-                raw_list = parsed_value
-            else:
-                raw_list = raw_value
-
-            if not isinstance(raw_list, list):
-                errors.append(f"[{label}] 리스트 형식의 데이터를 기대합니다.")
-                normalized[key] = []
-                continue
-
-            info = deserialize_list_rows(column, column.get('child_schema'), raw_list)
-
-            for warning in info.get('warnings') or []:
-                errors.append(f"[{label}] {warning}")
-
-            for row_error in info.get('errors') or []:
-                row_index = row_error.get('row')
-                messages = row_error.get('messages') or []
-                for message in messages:
-                    if row_index is None:
-                        errors.append(f"[{label}] {message}")
-                    else:
-                        errors.append(f"[{label}] 행 {row_index + 1}: {message}")
-
-            normalized[key] = info.get('rows', raw_list)
-
-        return normalized, errors
+        return self._list_columns_by_key(rows)
 
     def _attach_list_child_schemas(
         self,
@@ -642,62 +371,6 @@ class SafetyInstructionRepository:
                 column['child_schema'] = info['child_schema']
             if '_child_schema_generated' in info:
                 column['_child_schema_generated'] = info['_child_schema_generated']
-
-    @staticmethod
-    def _ensure_raw_json(value: Any) -> str:
-        if value is None:
-            return '[]'
-        if isinstance(value, str):
-            return value
-        try:
-            return json.dumps(value, ensure_ascii=False)
-        except (TypeError, ValueError):
-            return '[]'
-
-    def _build_list_payloads(
-        self,
-        dynamic_columns: Iterable[Mapping[str, Any]],
-        custom_data: Optional[Mapping[str, Any]],
-    ) -> Dict[str, Any]:
-        if not isinstance(custom_data, Mapping):
-            return {}
-
-        payloads: Dict[str, Any] = {}
-        for column in dynamic_columns or []:
-            if not column or column.get('column_type') != 'list':
-                continue
-            key = column.get('column_key')
-            if not key:
-                continue
-
-            schema, generated = resolve_child_schema(column)
-            if schema is not None:
-                column['child_schema'] = schema
-            if generated:
-                column['_child_schema_generated'] = True
-
-            raw_value = custom_data.get(key)
-            info = deserialize_list_rows(column, column.get('child_schema'), raw_value)
-
-            payloads[key] = {
-                'raw': self._ensure_raw_json(raw_value),
-                'rows': info.get('rows', []),
-                'raw_list': info.get('raw', []),
-                'schema': column.get('child_schema'),
-                'preset': info.get('preset'),
-                'warnings': info.get('warnings', []),
-                'errors': info.get('errors', []),
-                'generated_schema': bool(column.get('_child_schema_generated')),
-            }
-
-        return payloads
-
-    @staticmethod
-    def _is_child_schema_renderer_enabled() -> bool:
-        flag = os.getenv('USE_CHILD_SCHEMA_RENDERER', '')
-        if flag:
-            return flag.lower() in {'1', 'true', 'y', 'yes'}
-        return True
 
     def _load_sections(self, conn) -> List[Dict[str, Any]]:
         try:
@@ -842,40 +515,6 @@ class SafetyInstructionRepository:
 
         return items
 
-    def _build_pagination(self, page: int, per_page: int, total_count: int):
-        import math
-
-        class Pagination:
-            def __init__(self, page: int, per_page: int, total_count: int) -> None:
-                self.page = page
-                self.per_page = per_page
-                self.total_count = total_count
-                self.pages = math.ceil(total_count / per_page) if total_count > 0 else 1
-                self.has_prev = page > 1
-                self.prev_num = page - 1 if self.has_prev else None
-                self.has_next = page < self.pages
-                self.next_num = page + 1 if self.has_next else None
-
-            def iter_pages(self, window_size: int = 10):
-                start = ((self.page - 1) // window_size) * window_size + 1
-                end = min(start + window_size - 1, self.pages)
-                for num in range(start, end + 1):
-                    yield num
-
-            def get_window_info(self, window_size: int = 10):
-                start = ((self.page - 1) // window_size) * window_size + 1
-                end = min(start + window_size - 1, self.pages)
-                return {
-                    'start': start,
-                    'end': end,
-                    'has_prev_window': start > 1,
-                    'has_next_window': end < self.pages,
-                    'prev_window_start': max(1, start - window_size),
-                    'next_window_start': min(end + 1, self.pages),
-                }
-
-        return Pagination(page, per_page, total_count)
-
     def _load_instruction(self, conn, issue_number: str) -> Optional[Dict[str, Any]]:
         where_deleted = sql_is_deleted_false('is_deleted', conn)
         row = conn.execute(
@@ -934,14 +573,13 @@ class SafetyInstructionRepository:
         basic_fields = ['discipline_type', 'accident_type', 'accident_grade', 'safety_violation_grade']
 
         options = {}
-        for field in basic_fields:
-            codes = code_service.list(field)
+        for field, codes in code_service.list_many(basic_fields).items():
             if codes and 'option_code' in codes[0]:
                 codes = [{'code': c['option_code'], 'value': c['option_value']} for c in codes]
             options[field] = codes
         return options
 
-    def _prepare_save_payload(self, request, custom_data_override=None):
+    def _prepare_save_payload(self, request, issue_number, custom_data_override=None):
         form = request.form
         if custom_data_override is not None:
             custom_data = dict(custom_data_override)
@@ -952,7 +590,8 @@ class SafetyInstructionRepository:
             except Exception:
                 custom_data = {}
 
-        issue_number = custom_data.get('issue_number') or form.get('issue_number') or self._generate_issue_number()
+        if 'issue_number' in custom_data:
+            custom_data['issue_number'] = issue_number
 
         def pick(*keys, default=''):
             for key in keys:
@@ -1001,39 +640,3 @@ class SafetyInstructionRepository:
             payload['updated_by'] = actor_label
 
         return payload
-
-    def _generate_issue_number(self) -> str:
-        today = get_korean_time()
-        prefix = today.strftime('%Y-%m-')
-
-        try:
-            with self.connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT issue_number
-                    FROM safety_instructions
-                    WHERE issue_number LIKE %s
-                    ORDER BY issue_number DESC
-                    LIMIT 1
-                    """,
-                    (f"{prefix}%",),
-                )
-                row = cursor.fetchone()
-        except Exception:
-            row = None
-
-        next_seq = 1
-        if row:
-            try:
-                last_number = row[0] if not isinstance(row, dict) else row.get('issue_number')
-            except Exception:
-                last_number = None
-            if isinstance(last_number, str):
-                try:
-                    suffix = last_number.rsplit('-', 1)[-1]
-                    next_seq = int(suffix) + 1
-                except Exception:
-                    next_seq = 1
-
-        return f"{prefix}{next_seq:02d}"

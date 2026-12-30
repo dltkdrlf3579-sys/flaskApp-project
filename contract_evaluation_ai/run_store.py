@@ -1,6 +1,8 @@
 """Immutable inputs for evaluation runs and ownership checks for worker writes."""
 from __future__ import annotations
 
+import sys
+from concurrent.futures import thread as futures_thread
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from hashlib import sha256
@@ -79,7 +81,15 @@ def run_claim(job_id, claim_id, stop=None):
         _active_claim.reset(token)
 
 
+def shutting_down():
+    # CPython closes the executor queue before sys.is_finalizing() becomes
+    # true. Nested submits during that window can look like reader failures.
+    return sys.is_finalizing() or getattr(futures_thread, "_shutdown", False)
+
+
 def check_cancelled():
+    if shutting_down():
+        raise RunOwnershipLost("포털 종료로 중단된 평가는 다음 실행 시 이어서 처리합니다.")
     progress = _current_file.get()
     if progress is not None and progress.expired.is_set():
         raise RunOwnershipLost("진행이 멈춘 첨부의 이전 작업을 중단했습니다.")
@@ -389,7 +399,12 @@ def _record_request(conn, evaluation_id, request_key, job_id):
 def load_run_inputs(job_id, evaluation_id):
     with worker_connection() as conn:
         snapshot = conn.execute(
-            """SELECT s.evaluation, s.settings, j.created_at::date::text AS assessment_date FROM contract_evaluation_run_settings s
+            """SELECT s.evaluation, s.settings, j.created_at::date::text AS assessment_date,
+                      ARRAY(SELECT r.item_id FROM contract_evaluation_item_results r
+                            WHERE r.job_id = j.id AND r.evaluation_id = j.evaluation_id
+                              AND ((r.status = 'scored' AND r.score IS NOT NULL)
+                                   OR r.status = 'not_applicable')) AS saved_items
+               FROM contract_evaluation_run_settings s
                JOIN contract_evaluation_jobs j ON j.id = s.job_id
                WHERE s.job_id = %s AND j.evaluation_id = %s""",
             (job_id, evaluation_id),
@@ -411,7 +426,11 @@ def load_run_inputs(job_id, evaluation_id):
                WHERE i.job_id = %s ORDER BY i.attachment_id""",
             (evaluation_id, job_id),
         ).fetchall()
-        return dict(snapshot["evaluation"], assessment_date=snapshot["assessment_date"]), [row_to_dict(row) for row in attachments], snapshot["settings"]
+        # The saved list belongs to this job only. Never mutate the
+        # immutable submission or reuse another job's scores for regrading.
+        settings = dict(snapshot["settings"], saved_items=snapshot["saved_items"])
+        return (dict(snapshot["evaluation"], assessment_date=snapshot["assessment_date"]),
+                [row_to_dict(row) for row in attachments], settings)
 
 
 def finish_run(job_id, evaluation_id, status, error=None):

@@ -563,7 +563,8 @@ def _extract(item, records, client, settings, byte_limit, metadata, facts, issue
                 # Preserve a seal seen by the image reader even when a later
                 # text pass quotes only the missing handwritten signature.
                 for line in row["text"].splitlines():
-                    if worksheet.executive_approval(worksheet.compact(line)):
+                    if worksheet.executive_approval(worksheet.compact(line),
+                                                    mail=row["unit_key"].startswith("mail-")):
                         fact, = _validated_facts({"facts": [{"source": "0", "quote": line}]},
                                                  [row], risk_links=False)
                         worksheet.observations("EHS-04", {"met": []}, fact)

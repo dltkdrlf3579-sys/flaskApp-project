@@ -59,34 +59,75 @@
         child.focus();
     });
 
+    let version = 'initial';
+    let sequence = 0;
+    let stopped = false;
+
+    function schedule(delay) {
+        clearTimeout(timer);
+        timer = setTimeout(refresh, document.hidden ? 30000 : delay);
+    }
+
+    function updateActivity(html) {
+        const area = panel().querySelector('[data-grading-progress]');
+        if (!area) {
+            version = 'initial';
+            throw new Error();
+        }
+        const previous = area.querySelector('details');
+        const open = previous?.open;
+        const focused = previous?.querySelector('summary') === document.activeElement;
+        area.innerHTML = html;
+        const current = area.querySelector('details');
+        if (current && open) current.open = true;
+        if (focused) current?.querySelector('summary')?.focus({preventScroll: true});
+    }
+
     async function refresh() {
         clearTimeout(timer);
+        const current = ++sequence;
         try {
-            const response = await fetch(config.panelUrl, {cache: 'no-store'});
+            const response = await fetch(config.panelUrl, {
+                cache: 'no-store', headers: {'X-Grading-Version': version}
+            });
+            if (current !== sequence) return;
             if ([401, 403, 404].includes(response.status) || response.redirected) {
+                stopped = true;
                 announce('평가 결과 조회 권한과 로그인 상태를 확인해 주세요.');
                 return;
             }
             if (!response.ok) throw new Error();
             const result = await response.json();
-            replacePanel(result.html);
-            requestKey = result.grading_key;
-            for (const file of result.files) {
-                const status = document.querySelector('[data-existing-id="' + file.id + '"] .assessment-status');
-                if (status) {
-                    status.textContent = file.status;
-                    status.title = file.note || '';
+            if (current !== sequence) return;
+            if (typeof result.activity === 'string') {
+                updateActivity(result.activity);
+            } else {
+                replacePanel(result.html);
+                requestKey = result.grading_key;
+                for (const file of result.files) {
+                    const status = document.querySelector('[data-existing-id="' + file.id + '"] .assessment-status');
+                    if (status) {
+                        status.textContent = file.status;
+                        status.title = file.note || '';
+                    }
                 }
             }
+            version = result.version || 'initial';
             announce('');
-            if (panel().dataset.active === '1') timer = setTimeout(refresh, 2500);
+            if (panel().dataset.active === '1') schedule(2500);
         } catch (_) {
+            if (current !== sequence) return;
             announce('진행 상태를 다시 불러오는 중입니다.');
-            timer = setTimeout(refresh, 5000);
+            schedule(5000);
         }
     }
 
-    if (panel().dataset.active === '1') timer = setTimeout(refresh, 1500);
+    document.addEventListener('visibilitychange', () => {
+        if (stopped || panel().dataset.active !== '1') return;
+        if (document.hidden) schedule(30000);
+        else refresh();
+    });
+    if (panel().dataset.active === '1') schedule(1500);
     if (!dialog) return;
 
     const control = id => document.getElementById('grading-' + id);

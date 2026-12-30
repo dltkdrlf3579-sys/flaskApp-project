@@ -14,7 +14,7 @@ from xml.etree import ElementTree
 
 from PIL import Image
 
-from .settings import ALLOWED_EXTENSIONS, PROJECT_ROOT
+from .settings import ALLOWED_EXTENSIONS, MAIL_EXTENSIONS, PROJECT_ROOT
 from .run_store import RunOwnershipLost, file_progress
 
 
@@ -42,6 +42,12 @@ def _validate_file_contents(source: Path, extension: str, *, defer_pdf=False) ->
         raise SavedAttachmentUnreadable(f"지원하지 않는 첨부 확장자: {extension}")
     with source.open("rb") as stream:
         head = stream.read(1024)
+    if extension in MAIL_EXTENSIONS:
+        # Probe only the MIME headers. Parse the saved message once, on a cache miss.
+        from .mail_evidence import has_mail_headers
+        if not has_mail_headers(head):
+            raise SavedAttachmentUnreadable("메일 또는 웹 보관본의 MIME 헤더를 확인할 수 없습니다. 원본 형식으로 다시 저장해 주세요.")
+        return extension
     if head.startswith(b"PK\x03\x04"):
         try:
             package = ZipFile(source)

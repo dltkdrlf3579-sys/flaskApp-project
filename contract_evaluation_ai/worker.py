@@ -13,11 +13,12 @@ from .pipeline import run_contract_evaluation_job
 from .pending_uploads import (cleanup_deleted_evaluations, cleanup_pending_uploads,
                               cleanup_removed_attachments, cleanup_requested, recheck_deleted_batch)
 from .run_notifications import notification_loop
-from .run_store import RunOwnershipLost, create_run, finish_run, run_claim
+from .run_store import RunOwnershipLost, create_run, finish_run, run_claim, shutting_down
 from .settings import load_contract_ai_config, positive_int, storage_settings
 from .worker_log import configure_worker_log
 
 
+_HEARTBEAT_SECONDS = 15
 _worker_lock = threading.Lock()
 _worker_thread: threading.Thread | None = None
 _notification_thread: threading.Thread | None = None
@@ -121,7 +122,7 @@ def _dispatch_jobs(worker_mode, pool, stop=None):
     last_limits = None
     active = set()
     stop = stop or threading.Event()
-    while not stop.is_set():
+    while not stop.is_set() and not shutting_down():
         try:
             config = load_contract_ai_config()
             if config.get("CONTRACT_EVALUATION_AI", "worker_mode", fallback="embedded").strip().lower() != worker_mode:
@@ -146,7 +147,7 @@ def _dispatch_jobs(worker_mode, pool, stop=None):
             if len(active) >= limit:
                 wait(active, timeout=5, return_when=FIRST_COMPLETED)
                 continue
-            if stop.is_set():
+            if stop.is_set() or shutting_down():
                 break
             job = _claim_next_job(limit)
             if job:
@@ -154,6 +155,8 @@ def _dispatch_jobs(worker_mode, pool, stop=None):
             else:
                 stop.wait(positive_int(config, "CONTRACT_EVALUATION_AI", "poll_seconds", 2))
         except Exception:
+            if shutting_down():
+                return
             logging.exception("계약평가 워커 처리 오류")
             stop.wait(5)
 
@@ -224,13 +227,14 @@ def _execute_claim(job):
     finally:
         # The lease must be closed before retrying even on cancellation,
         # an early return or a failure to save a result.
-        try:
-            settings = storage_settings(load_contract_ai_config())
-            cleanup_deleted_evaluations(settings, [job["evaluation_id"]])
-            cleanup_removed_attachments(settings, job["evaluation_id"])
-        except Exception:
-            cleanup_requested.set()
-            logging.exception("계약평가 종료 후 정리 실패, 자동 재시도 예정")
+        if not shutting_down():
+            try:
+                settings = storage_settings(load_contract_ai_config())
+                cleanup_deleted_evaluations(settings, [job["evaluation_id"]])
+                cleanup_removed_attachments(settings, job["evaluation_id"])
+            except Exception:
+                cleanup_requested.set()
+                logging.exception("계약평가 종료 후 정리 실패, 자동 재시도 예정")
 
 
 def _with_file_lease(job):
@@ -269,6 +273,9 @@ def _process_claim(job):
             except RunOwnershipLost:
                 raise
             except Exception as exc:
+                if shutting_down():
+                    logging.info("계약평가 종료 중단 job=%s, 다음 실행 시 자동 복구", job_id)
+                    return
                 logging.exception("계약평가 회차 실패: %s", job_id)
                 finish_run(job_id, evaluation_id, "failed", error=str(exc))
     finally:
@@ -276,7 +283,10 @@ def _process_claim(job):
 
 
 def _renew_claim(job_id, claim_id, stop):
-    while not stop.wait(15):
+    while not stop.wait(_HEARTBEAT_SECONDS):
+        if shutting_down():
+            stop.set()
+            return
         try:
             with worker_connection() as conn:
                 changed = conn.execute(
@@ -294,13 +304,31 @@ def _renew_claim(job_id, claim_id, stop):
 def _recover_stale_jobs(config):
     stale_minutes = positive_int(config, "CONTRACT_EVALUATION_AI", "stale_job_minutes", 30)
     with worker_connection() as conn:
-        cursor = conn.execute(
-            """UPDATE contract_evaluation_jobs SET status = 'queued', stage = 'queued',
-                      worker_id = NULL, heartbeat_at = NULL, updated_at = CURRENT_TIMESTAMP,
-                      progress_message = '작업을 다시 대기열에 등록했습니다.'
-               WHERE status = 'running'
-                 AND COALESCE(heartbeat_at, updated_at) < CURRENT_TIMESTAMP - %s * INTERVAL '1 minute'""",
-            (stale_minutes,),
-        )
-        if cursor.rowcount:
-            logging.info("중단된 계약평가 회차 %d개를 대기열에 등록했습니다.", cursor.rowcount)
+        # Allow a newly claimed job to acquire its session lease and send
+        # its first heartbeat (15s). Older rows without a claim use the
+        # configured stale interval. Lock rows before testing the lease.
+        candidates = conn.execute(
+            """SELECT j.id, j.evaluation_id FROM contract_evaluation_jobs j
+               JOIN contract_evaluations e ON e.evaluation_id = j.evaluation_id
+               WHERE j.status = 'running' AND e.is_deleted = 0
+                 AND ((j.worker_id IS NOT NULL AND j.heartbeat_at < CURRENT_TIMESTAMP - %s * INTERVAL '1 second')
+                      OR COALESCE(j.heartbeat_at, j.updated_at) < CURRENT_TIMESTAMP - %s * INTERVAL '1 minute')
+               ORDER BY j.id FOR UPDATE OF j, e SKIP LOCKED""",
+            (_HEARTBEAT_SECONDS + 5, stale_minutes),
+        ).fetchall()
+        for job in candidates:
+            # _with_file_lease holds the matching shared lock for the entire
+            # job. PostgreSQL releases it even when Windows kills the process.
+            if not conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('ce-files:' || %s, 0)) AS free",
+                (job["evaluation_id"],),
+            ).fetchone()["free"]:
+                continue
+            conn.execute(
+                """UPDATE contract_evaluation_jobs SET status='queued', stage='queued',
+                          worker_id=NULL, heartbeat_at=NULL, updated_at=CURRENT_TIMESTAMP,
+                          progress_message='중단된 평가를 이어서 처리하기 위해 대기 중입니다.'
+                   WHERE id=%s AND status='running'""", (job["id"],))
+            conn.execute("UPDATE contract_evaluations SET status='queued' WHERE evaluation_id=%s",
+                         (job["evaluation_id"],))
+            logging.info("계약평가 자동 복구 대기 job=%s", job["id"])

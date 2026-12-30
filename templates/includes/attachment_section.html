@@ -23,7 +23,7 @@
             <div class="table-body" id="attachments-tbody">
                 {% if attachments %}
                     {% for attachment in attachments %}
-                    <div class="table-row" data-id="{{ attachment.id }}" data-board="{{ board_type }}">
+                    <div class="table-row" data-id="{{ attachment.id }}" data-file-bytes="{{ attachment.file_size }}" data-board="{{ board_type }}">
                         <div class="col-no">{{ loop.index }}</div>
                         <div class="col-file">
                             <span class="file-icon">📄</span>
@@ -246,10 +246,11 @@ function handleFileUpload(files) {
         noDataRow.remove();
     }
     
-    Array.from(files).forEach((file, index) => {
+    Array.from(files).forEach(file => {
         const newRow = document.createElement('div');
         newRow.className = 'table-row';
         newRow.dataset.isNew = 'true';
+        newRow.dataset.fileBytes = String(file.size);
         
         const rowCount = document.querySelectorAll('#attachments-tbody .table-row:not(.no-data)').length + 1;
         const fileSize = `(${(file.size / 1024).toFixed(2)} KB)`;
@@ -258,17 +259,18 @@ function handleFileUpload(files) {
             <div class="col-no">${rowCount}</div>
             <div class="col-file">
                 <span class="file-icon">📄</span>
-                <span class="file-link">${file.name}</span>
+                <span class="file-link"></span>
                 <span class="file-size">${fileSize}</span>
             </div>
             <div class="col-desc">
                 <input type="text" class="attachment-desc" placeholder="설명을 입력하세요">
             </div>
             <div class="col-action">
-                <button class="btn-delete" onclick="removeNewFile(this, ${pendingFiles.length})" title="취소">🗑️</button>
+                <button class="btn-delete" onclick="removeNewFile(this)" title="취소">🗑️</button>
             </div>
         `;
         
+        newRow.querySelector('.file-link').textContent = file.name;
         tbody.appendChild(newRow);
         pendingFiles.push(file);
     });
@@ -288,29 +290,27 @@ function markFileForDeletion(button) {
             deletedAttachments.push(parseInt(attachmentId));
         }
 
-        row.remove();
-        updateRowNumbers();
-        updateFileCount();
-
-        // 파일이 모두 삭제된 경우
-        const tbody = document.getElementById('attachments-tbody');
-        if (tbody.children.length === 0) {
-            tbody.innerHTML = '<div class="table-row no-data" id="no-data-row"><div class="col-full">등록된 첨부파일이 없습니다.</div></div>';
-        }
+        removeAttachmentRow(row);
 
         // 두 번째 알림: 저장 버튼을 눌러야 최종 삭제됨을 안내
         alert('삭제 처리되었습니다.\n\n최종적으로 삭제를 완료하려면 "수정완료" 또는 "등록완료" 버튼을 클릭해주세요.');
     }
 }
 
-function removeNewFile(button, fileIndex) {
+function removeNewFile(button) {
     const row = button.closest('.table-row');
-    pendingFiles.splice(fileIndex, 1);
+    const index = Array.from(row.parentElement.querySelectorAll('[data-is-new="true"]')).indexOf(row);
+    if (index < 0) return;
+    pendingFiles.splice(index, 1);
+    removeAttachmentRow(row);
+}
+
+function removeAttachmentRow(row) {
+    const tbody = row.parentElement;
     row.remove();
     updateRowNumbers();
     updateFileCount();
-    
-    const tbody = document.getElementById('attachments-tbody');
+    updateFileSize();
     if (tbody.children.length === 0) {
         tbody.innerHTML = '<div class="table-row no-data" id="no-data-row"><div class="col-full">등록된 첨부파일이 없습니다.</div></div>';
     }
@@ -332,30 +332,11 @@ function updateRowNumbers() {
 }
 
 function updateFileSize() {
-    const rows = document.querySelectorAll('#attachments-tbody .table-row:not(.no-data)');
-    let totalSize = 0;
-    
-    // 기존 파일 크기 계산
-    rows.forEach(row => {
-        const sizeText = row.querySelector('.file-size')?.textContent || '(0 KB)';
-        const sizeMatch = sizeText.match(/\(([\d.]+)\s*KB\)/);
-        if (sizeMatch) {
-            totalSize += parseFloat(sizeMatch[1]) * 1024; // KB to bytes
-        }
-    });
-    
-    // 새로 추가된 파일 크기
-    pendingFiles.forEach(file => {
-        totalSize += file.size;
-    });
-    
-    // MB로 변환
-    const totalSizeMB = (totalSize / (1024 * 1024)).toFixed(2);
-    
-    // UI 업데이트
+    const rows = document.querySelectorAll('#attachments-tbody .table-row[data-file-bytes]');
+    const total = Array.from(rows).reduce((sum, row) => sum + Number(row.dataset.fileBytes || 0), 0);
     const sizeElement = document.getElementById('file-size');
     if (sizeElement) {
-        sizeElement.textContent = totalSizeMB;
+        sizeElement.textContent = (total / (1024 * 1024)).toFixed(2);
     }
 }
 

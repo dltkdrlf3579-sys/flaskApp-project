@@ -212,11 +212,11 @@ class SearchPopupService:
                 if module_path not in sys.path:
                     sys.path.insert(0, module_path)
             
-            # IQADB_CONNECT310 임포트
-            from IQADB_CONNECT310 import iqaconn
+            # IQADB_CONNECT3 임포트
+            from IQADB_CONNECT3 import iqadb1
             
             # DB 연결
-            self.external_conn = iqaconn()
+            self.external_conn = iqadb1()
             return self.external_conn
             
         except ImportError as e:

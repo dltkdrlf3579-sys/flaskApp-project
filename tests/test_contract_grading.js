@@ -39,6 +39,7 @@ with app.test_request_context("/"):
         pages[mode] = render_template("contract-evaluation-register.html", **args,
             is_popup=True, grading_choices=[item], draft_scope="demo", save_request_key="a",
             max_upload_size_mb=10, allowed_extensions=["pdf"])
+        pages["activity"] = render_template("includes/contract_evaluation_activity.html", active=True, **args)
         for stage in ("running", "completed"):
             args["job"]["status"] = stage
             pages[mode + stage] = render_template("includes/contract_evaluation_results.html", **args)
@@ -200,8 +201,12 @@ test('grading polls preserve details and evidence opens without replacing the ev
                     return route.fulfill({path: path.join(root, url.pathname)});
                 }
                 if (url.searchParams.get('panel') === 'grading') {
-                    const html = pages[mode + (++poll === 2 ? 'completed' : 'running')];
-                    return route.fulfill({json: {html, grading_key: 'test', files: []}});
+                    poll++;
+                    if (poll === 2 && route.request().headers()['x-grading-version'] === 'v1') {
+                        return route.fulfill({json: {version: 'v1', activity: pages.activity.replace('125.5', '123.5')}});
+                    }
+                    const html = pages[mode + (poll >= 3 ? 'completed' : 'running')];
+                    return route.fulfill({json: {html, version: 'v1', grading_key: 'test', files: []}});
                 }
                 if (url.pathname === '/form') return route.fulfill({contentType: 'text/html', body: pages[mode]});
                 if (url.pathname.startsWith('/static/')) return route.abort();
@@ -214,13 +219,19 @@ test('grading polls preserve details and evidence opens without replacing the ev
             const policy = page.locator('[data-detail-key="EHS-02:evidence"]');
             const previous = await evidence.elementHandle();
             const activity = page.locator('[data-detail-key="calls-1"]');
-            assert.match(await page.locator('.grading-activity').innerText(), /7 \/ 80/);
+            const metrics = await page.locator('.grading-activity').innerText();
+            assert.match(metrics, /이 글 AI 동시 호출 7건/);
+            assert.match(metrics, /설정 한도 80건/);
             await activity.locator('summary').click();
             await evidence.locator('summary').click();
             await policy.locator('summary').click();
             await previous.waitForElementState('hidden');
             assert(await activity.evaluate(e => e.open));
             assert.match(await activity.innerText(), /125\.5초/);
+            const retained = await evidence.elementHandle();
+            await page.waitForFunction(() => document.querySelector('.grading-activity').innerText.includes('123.5'));
+            assert(await retained.evaluate(el => el.isConnected));
+            assert(await activity.evaluate(e => e.open));
             assert(await evidence.evaluate(e => e.open));
             assert.match(await evidence.innerText(), /Review/);
             assert(await policy.evaluate(e => e.open));

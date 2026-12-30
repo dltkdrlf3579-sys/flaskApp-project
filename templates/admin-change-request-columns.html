@@ -363,6 +363,7 @@
     </div>
 </div>
 
+<script src="{{ url_for('static', filename='js/Sortable.min.js') }}"></script>
 <script>
 let columns = [];
 let pendingColumns = []; // 모든 변경사항을 담는 단순 배열
@@ -423,8 +424,11 @@ let editingId = null;
             loadColumns();
         };
         
+        const columnApi = {{ url_for('get_change_request_columns')|tojson }};
+        const codesApi = {{ url_for('get_change_request_dropdown_codes')|tojson }};
+
         function loadColumns() {
-            fetch('/api/change-request-columns')  // ⭐ API 엔드포인트 변경
+            fetch(columnApi)
                 .then(response => response.json())
                 .then(data => {
                     // 모든 컬럼을 표시 (비활성 포함)
@@ -558,6 +562,7 @@ let editingId = null;
             });
             
             // Sortable 초기화
+            if (typeof Sortable === 'undefined' || Sortable.get(container)) return;
             new Sortable(container, {
                 animation: 150,
                 ghostClass: 'dragging',
@@ -1192,13 +1197,13 @@ let editingId = null;
                     if (column._toDelete && !column._isNew) {
                         // 기존 컬럼 삭제 처리
                         console.log('삭제 처리 중:', column.id, column.column_name);
-                        const response = await fetch(`/api/change-request-columns/${column.id}`, {  // ⭐ API 엔드포인트 변경
+                        const response = await fetch(`${columnApi}/${column.id}`, {
                             method: 'DELETE'
                         });
                         const result = await response.json();
                         console.log('삭제 응답:', result);
                         
-                        if (response.ok) {
+                        if (response.ok && result.success) {
                             successCount++;
                             console.log('삭제 성공:', column.id, column.column_name);
                         } else {
@@ -1220,12 +1225,12 @@ let editingId = null;
                             table_name: column._tableName || null
                         };
                         console.log('추가 처리 중:', data);
-                        const response = await fetch('/api/change-request-columns', {  // ⭐ API 엔드포인트 변경
+                        const response = await fetch(columnApi, {
                             method: 'POST',
                             headers: {'Content-Type': 'application/json'},
                             body: JSON.stringify(data)
                         });
-                        if (response.ok) {
+                        if (response.ok && (await response.json()).success) {
                             successCount++;
                         } else {
                             errorCount++;
@@ -1246,12 +1251,12 @@ let editingId = null;
                             table_name: column._tableName || null
                         };
                         console.log('수정 처리 중:', column.id, data);
-                        const response = await fetch(`/api/change-request-columns/${column.id}`, {  // ⭐ API 엔드포인트 변경
+                        const response = await fetch(`${columnApi}/${column.id}`, {
                             method: 'PUT',
                             headers: {'Content-Type': 'application/json'},
                             body: JSON.stringify(data)
                         });
-                        if (response.ok) {
+                        if (response.ok && (await response.json()).success) {
                             successCount++;
                         } else {
                             errorCount++;
@@ -1296,8 +1301,7 @@ let editingId = null;
         // 드롭다운 옵션 미리보기 로드
         async function loadOptionPreview(columnKey) {
             try {
-            const boardType = 'change_request';
-            const response = await fetch(`/api/${boardType}/dropdown-codes?column_key=${encodeURIComponent(columnKey)}`);
+            const response = await fetch(`${codesApi}?column_key=${encodeURIComponent(columnKey)}`);
                 const data = await response.json();
                 
                 if (data.success && data.codes && data.codes.length > 0) {

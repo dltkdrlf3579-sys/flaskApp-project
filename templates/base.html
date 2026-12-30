@@ -72,6 +72,7 @@
             white-space: nowrap;
         }
     </style>
+    {% block head %}{% endblock %}
 </head>
 <body>
     <!-- 상단 네비게이션 (DCInside 유사 스타일) -->
@@ -295,6 +296,7 @@
     <script src="https://cdn.ckeditor.com/ckeditor5/41.0.0/classic/ckeditor.js"></script>
     {% endif %}
     {{ portal_body }}
+    {% block board_editor %}{% endblock %}
     
     {% if request.endpoint != 'index' %}
     </div>

@@ -71,6 +71,22 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     partial_run = "selected_ids" in settings and len(settings["selected_ids"]) < len(items)
     if "selected_ids" in settings:
         items = [item for item in items if item["item_id"] in settings["selected_ids"]]
+    # Preserve the original selection for routing and evidence coverage.
+    # Only the unfinished coordinators should be dispatched again.
+    saved = set(settings.get("saved_items", ()))
+    pending_items = [item for item in items if item["item_id"] not in saved]
+    resumed = completed_items = len(items) - len(pending_items)
+    mode = settings["execution_mode"]
+    review = mode != "internal" or settings.get("retained_needs_review", False)
+    if resumed:
+        logging.info("계약평가 이어서 처리 job=%s 저장=%d 남음=%d", job_id, resumed, len(pending_items))
+        _update_progress(job_id, evaluation_id, "scoring", resumed, len(items),
+                         f"평가 자동 복구 · {resumed}/{len(items)}개 결과 유지")
+        if not pending_items:
+            # The previous process committed its last item, but not finish_run.
+            status = "review_required" if review else "completed"
+            finish_run(job_id, evaluation_id, status)
+            return status
     extractor = create_text_extractor(config)
     extractor.reserve_run_call = image_call_reserver(job_id)
     client = create_llm_client(config)
@@ -84,12 +100,13 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
     reused = 0
     total = len(attachments)
     limit = positive_int(config, "CONTRACT_LLM", "max_input_bytes", 16000)
-    _update_progress(job_id, evaluation_id, "classifying", 0, total, "파일명으로 체크시트 후보 항목을 찾고 있습니다.")
+    if not resumed:
+        _update_progress(job_id, evaluation_id, "classifying", 0, total, "파일명으로 체크시트 후보 항목을 찾고 있습니다.")
     started = monotonic()
     hints = {str(a["id"]): sorted(filename_ids(a["file_name"])) for a in attachments}
     selective = settings["execution_mode"] == "internal" and client.mode == "internal"
-    completed_items = 0
     timing = RequestTimes(concurrency, file_workers, len(items))
+    timing.add("completed", resumed)
     timing.job_id = job_id
     if selective:
         extractor.item_first = True
@@ -200,17 +217,15 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
                      job_id, attachment["id"], monotonic()-file_started, doc.get("reused"), doc.get("sampled"))
         return doc
 
-    mode = settings["execution_mode"]
-    review = mode != "internal" or settings.get("retained_needs_review", False)
     scope_prompt = settings["classification_prompt"].partition("## 법적 대상 여부 선판정")[2].partition("## 근거 단위 대조")[0].strip()
-    needs_form = selective and any(i["item_id"] in ITEM_ROWS or i.get("risk_rows") for i in items)
+    needs_form = selective and any(i["item_id"] in ITEM_ROWS or i.get("risk_rows") for i in pending_items)
 
     def declaration():
         forms = bank.get(bank.form_files())
         docs = [d for d in forms.values() if d]
         try:
-            wanted = {row for i in items for row in ITEM_ROWS.get(i["item_id"], ())}
-            if any(i.get("risk_rows") for i in items):
+            wanted = {row for i in pending_items for row in ITEM_ROWS.get(i["item_id"], ())}
+            if any(i.get("risk_rows") for i in pending_items):
                 wanted.add(5)
             with trace_scope(phase="declaration"):
                 rows = read_declaration(docs, client, scope_prompt, limit, metadata,
@@ -364,7 +379,7 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         bank = DocumentBank(attachments, files, process_file, names, selective=selective,
                             retry_count=retry_count, retry_pool=retry_pool,
                             idle_seconds=idle_seconds, on_stall=on_stall if selective else None)
-        overlaps = bank.overlap_candidates(i["item_id"] for i in items)
+        overlaps = bank.overlap_candidates(i["item_id"] for i in pending_items)
 
         def recheck():
             return dispatch(lookup, recheck_filenames, client, bank.files, overlaps,
@@ -373,19 +388,20 @@ def run_contract_evaluation_job(job_id: int, evaluation_id: str) -> str:
         form_task = dispatch(lookup, declaration) if needs_form else None
         if not selective:
             bank.get(list(bank.files))
-        for index, result in _completed_tasks(items, max(1, len(items)) if selective else concurrency, score):
+        workers = max(1, len(pending_items)) if selective else concurrency
+        for index, result in _completed_tasks(pending_items, workers, score):
             review |= result["status"] == "review_required"
             _save_item_result(job_id, evaluation_id, result)
             timing.add("completed")
             with progress_lock:
                 completed_items += 1
                 _update_progress(job_id, evaluation_id, "scoring", completed_items, len(items),
-                                 f"{items[index]['item_name']} 평가 완료 · 첨부 {total}개 중 {len(bank.pending)}개 요청"
+                                 f"{pending_items[index]['item_name']} 평가 완료 · 첨부 {total}개 중 {len(bank.pending)}개 요청"
                                  f" · 처리 {completed}개(재사용 {reused}개)")
             logging.info("계약평가 job=%s item=%s elapsed=%.2fs status=%s",
                          job_id, result["item_id"], monotonic()-started, result["status"])
     prepared = bank.ready()
-    usable = any(d and d["extracted_char_count"] for d in prepared.values()) or (
+    usable = bool(resumed) or any(d and d["extracted_char_count"] for d in prepared.values()) or (
         selective and len(prepared) < total)
     # File warnings stay on the attachment. Only unresolved items need a
     # review action once the requested scores have all been calculated.

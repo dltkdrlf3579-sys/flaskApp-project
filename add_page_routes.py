@@ -135,6 +135,15 @@ _full_process_controller = FullProcessController(
 )
 
 
+EXPORT_CONTROLLERS = {
+    "follow_sop": _follow_sop_controller,
+    "subcontract_approval": _subcontract_approval_controller,
+    "subcontract_report": _subcontract_report_controller,
+    "safe_workplace": _safe_workplace_controller,
+    "full_process": _full_process_controller,
+}
+
+
 # ============= Follow SOP 페이지 라우트 =============
 @follow_sop_bp.route("/follow-sop", endpoint="follow_sop_route")
 def follow_sop_route():

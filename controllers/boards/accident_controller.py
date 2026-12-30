@@ -18,6 +18,9 @@ class AccidentController(BoardController):
         template_context = self._build_template_context(**context)
         return render_template(self.config.list_template, **template_context)
 
+    def export_rows(self, request, conn, max_rows):
+        return self.repository.export_rows(conn, self._extract_filters(request), max_rows)
+
     def detail_view(self, request, accident_id):
         context = self.repository.fetch_detail_context(accident_id, request.args.get('popup') == '1')
         if context and context.get('_permission_denied'):

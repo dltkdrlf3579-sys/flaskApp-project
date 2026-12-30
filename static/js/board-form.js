@@ -77,24 +77,7 @@
     const skipReadonly = options && options.skipReadonly;
     const data = {};
 
-    const parseListValue = (raw) => {
-      if (!raw) {
-        return [];
-      }
-      if (Array.isArray(raw)) {
-        return raw;
-      }
-      if (typeof raw === 'string') {
-        try {
-          const parsed = JSON.parse(raw);
-          return Array.isArray(parsed) ? parsed : [];
-        } catch (err) {
-          console.warn('[board-form] failed to parse list raw value', err);
-          return [];
-        }
-      }
-      return [];
-    };
+    const strict = options && options.strict;
 
     const rebuildListRows = (fieldKey) => {
       const selector = `[data-field-type="list_child"][data-list-key="${fieldKey}"]`;
@@ -119,103 +102,79 @@
         }
         row[key] = input.value;
       });
-    const sortedIndexes = Array.from(rowsByIndex.keys()).sort((a, b) => a - b);
-    return sortedIndexes.map((index) => rowsByIndex.get(index));
-  };
-
-  const isNoneString = (value) => typeof value === 'string' && value.trim().toLowerCase() === 'none';
-
-  const sanitizeScalar = (value) => (isNoneString(value) ? '' : value);
-
-  const sanitizeListRows = (rows) => {
-    if (!Array.isArray(rows)) {
-      return rows;
-    }
-    return rows.map((row) => {
-      if (!row || typeof row !== 'object') {
-        return row;
-      }
-      const clone = Array.isArray(row) ? row.slice() : { ...row };
-      Object.keys(clone).forEach((key) => {
-        const current = clone[key];
-        if (isNoneString(current)) {
-          clone[key] = '';
-        }
-      });
-      return clone;
-    });
-  };
-
-  const syncListFieldInputs = () => {
-    const results = {};
-    const registry = window.__LIST_FIELD_STATE__ || {};
-
-      const hiddenInputs = document.querySelectorAll('[data-field-type="list"]');
-      hiddenInputs.forEach((input) => {
-        const fieldKey = input.dataset.field;
-        if (!fieldKey) {
-          return;
-        }
-
-        let rows = null;
-
-        const regEntry = registry[fieldKey];
-        if (regEntry && typeof regEntry.getRows === 'function') {
-          try {
-            rows = regEntry.getRows();
-          } catch (err) {
-            console.warn('[board-form] list registry sync failed', fieldKey, err);
-          }
-        }
-
-        if (!Array.isArray(rows)) {
-          const getterName = `${input.id}_getListRows`;
-          if (typeof window[getterName] === 'function') {
-            try {
-              rows = window[getterName]();
-            } catch (err) {
-              console.warn('[board-form] list getter sync failed', getterName, err);
-            }
-          }
-        }
-
-        if (!Array.isArray(rows) || !rows.length) {
-          const globalDataName = `${fieldKey}_data`;
-          if (Array.isArray(window[globalDataName])) {
-            rows = window[globalDataName].map((row) => ({ ...row }));
-          }
-        }
-
-        if (!Array.isArray(rows) || !rows.length) {
-          rows = parseListValue(input.value);
-        }
-
-        if (!Array.isArray(rows) || !rows.length) {
-          const rebuilt = rebuildListRows(fieldKey);
-          if (rebuilt.length) {
-            rows = rebuilt;
-          }
-        }
-
-        if (!Array.isArray(rows)) {
-          rows = [];
-        }
-
-        rows = sanitizeListRows(rows);
-
-        try {
-          input.value = JSON.stringify(rows);
-        } catch (err) {
-          console.warn('[board-form] failed to sync list hidden input', fieldKey, err);
-        }
-
-        results[fieldKey] = rows;
-      });
-
-      return results;
+      const sortedIndexes = Array.from(rowsByIndex.keys()).sort((a, b) => a - b);
+      return sortedIndexes.map((index) => rowsByIndex.get(index));
     };
 
-    const syncedListState = syncListFieldInputs();
+    const isNoneString = (value) => typeof value === 'string' && value.trim().toLowerCase() === 'none';
+
+    const sanitizeScalar = (value) => (isNoneString(value) ? '' : value);
+
+    const sanitizeListRows = (rows) => {
+      if (!Array.isArray(rows)) {
+        return rows;
+      }
+      return rows.map((row) => {
+        if (!row || typeof row !== 'object') {
+          return row;
+        }
+        const clone = Array.isArray(row) ? row.slice() : { ...row };
+        Object.keys(clone).forEach((key) => {
+          const current = clone[key];
+          if (isNoneString(current)) {
+            clone[key] = '';
+          }
+        });
+        return clone;
+      });
+    };
+
+    const readArray = raw => {
+      if (!raw) return [];
+      if (Array.isArray(raw)) return raw;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      } catch (error) {
+        if (strict) throw error;
+        return [];
+      }
+      if (strict) throw new TypeError('Expected an array field');
+      return [];
+    };
+
+    // Read a live list once. An intentionally emptied list takes precedence
+    // over the original hidden input, even when older rows are still there.
+    const readList = (input, key) => {
+      const state = (global.__LIST_FIELD_STATE__ || {})[key];
+      const getter = global[input.id + '_getListRows'];
+      const sources = [];
+      if (state && typeof state.getRows === 'function') sources.push(() => state.getRows());
+      if (typeof getter === 'function') sources.push(() => getter.call(global));
+
+      let rows;
+      for (const get of sources) {
+        try {
+          rows = get();
+          if (Array.isArray(rows)) break;
+          if (strict) throw new TypeError('List state unavailable');
+        } catch (error) {
+          if (strict) throw error;
+        }
+      }
+      if (!Array.isArray(rows) || (!strict && !rows.length)) {
+        const legacy = global[key + '_data'];
+        rows = Array.isArray(legacy) && legacy.length ? legacy : readArray(input.value);
+        if (!rows.length) rows = rebuildListRows(key);
+      }
+      rows = sanitizeListRows(rows);
+      try {
+        input.value = JSON.stringify(rows);
+      } catch (error) {
+        if (strict) throw error;
+      }
+      return rows;
+    };
 
     sections.forEach(section => {
       const selector = `[data-section="${section.section_key}"]`;
@@ -243,80 +202,12 @@
         }
 
         if (fieldType === 'dropdown_multi_hidden') {
-          const raw = input.value || '';
-          if (!raw) {
-            data[fieldKey] = [];
-            return;
-          }
-          try {
-            const parsed = JSON.parse(raw);
-            data[fieldKey] = Array.isArray(parsed) ? parsed : [];
-          } catch (e) {
-            data[fieldKey] = [];
-          }
+          data[fieldKey] = readArray(input.value);
           return;
         }
 
         if (fieldType === 'list') {
-          let rows = null;
-          const registry = window.__LIST_FIELD_STATE__;
-          if (registry && registry[fieldKey] && typeof registry[fieldKey].getRows === 'function') {
-            try {
-              rows = registry[fieldKey].getRows();
-            } catch (err) {
-              console.warn('[board-form] list registry getter failed', fieldKey, err);
-            }
-          }
-
-          if (!Array.isArray(rows)) {
-            const getterName = `${input.id}_getListRows`;
-            if (typeof window[getterName] === 'function') {
-              try {
-                rows = window[getterName]();
-              } catch (err) {
-                console.warn('[board-form] list getter failed', getterName, err);
-              }
-            }
-          }
-
-          if (!Array.isArray(rows) && syncedListState[fieldKey]) {
-            rows = syncedListState[fieldKey];
-          }
-
-          if (!Array.isArray(rows) || !rows.length) {
-            rows = parseListValue(input.value);
-          }
-
-          if (!Array.isArray(rows) || !rows.length) {
-            const rebuilt = rebuildListRows(fieldKey);
-            if (rebuilt.length) {
-              rows = rebuilt;
-            }
-          }
-
-          if (Array.isArray(rows)) {
-            rows = sanitizeListRows(rows);
-            try {
-              input.value = JSON.stringify(rows);
-            } catch (err) {
-              console.warn('[board-form] failed to serialize list rows for', fieldKey, err);
-            }
-            data[fieldKey] = rows;
-            return;
-          }
-
-          const hiddenParsed = sanitizeListRows(parseListValue(input.value));
-          if (hiddenParsed.length) {
-            data[fieldKey] = hiddenParsed;
-            try {
-              input.value = JSON.stringify(hiddenParsed);
-            } catch (err) {
-              console.warn('[board-form] failed to normalize hidden list value', fieldKey, err);
-            }
-            return;
-          }
-
-          data[fieldKey] = [];
+          data[fieldKey] = readList(input, fieldKey);
           return;
         }
 

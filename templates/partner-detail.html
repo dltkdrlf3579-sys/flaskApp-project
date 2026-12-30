@@ -1,19 +1,10 @@
-{% if is_popup %}
-{% extends "popup-base.html" %}
-{% else %}
-{% extends "base.html" %}
-{% endif %}
+{% extends "board-form-base.html" %}
 
 {% from 'includes/board_form/save_controls.html' import render_save_button %}
 
-{% block head %}
-    {{ super() }}
-    {% include 'includes/board_form_scripts.html' %}
-{% endblock %}
-
 {% block title %}상세 기준정보{% endblock %}
 {% block popup_title %}{{ partner.company_name }} - 상세정보{% endblock %}
-{% block content %}
+{% block board_content %}
 
 {% if not is_popup %}
 <div class="page-header">
@@ -730,134 +721,6 @@ function toggleSection(sectionId) {
     }
 }
 
-function handleFileUpload(files) {
-    const tbody = document.getElementById('attachments-tbody');
-    const noDataRow = document.getElementById('no-data-row');
-    
-    if (noDataRow) {
-        noDataRow.remove();
-    }
-    
-    Array.from(files).forEach((file, index) => {
-        const fileSize = (file.size / 1024).toFixed(2);
-        const newRow = document.createElement('div');
-        newRow.className = 'table-row';
-        newRow.dataset.isNew = 'true';
-        
-        const rowCount = document.querySelectorAll('#attachments-tbody .table-row:not(.no-data)').length + 1;
-        
-        newRow.innerHTML = `
-            <div class="col-no">${rowCount}</div>
-            <div class="col-file">
-                <span class="file-icon">📄</span>
-                <span class="file-link">${file.name}</span>
-                <span class="file-size">(${fileSize} KB)</span>
-            </div>
-            <div class="col-desc">
-                <input type="text" placeholder="설명을 입력하세요" class="attachment-desc">
-            </div>
-            <div class="col-action">
-                <button class="btn-delete" onclick="deleteAttachment(this)">삭제</button>
-            </div>
-        `;
-        
-        tbody.appendChild(newRow);
-        pendingFiles.push(file);
-    });
-    
-    updateFileCount();
-}
-
-function deleteAttachment(btn) {
-    const row = btn.closest('.table-row');
-    const attachmentId = row.dataset.id;
-    
-    if (attachmentId) {
-        deletedAttachments.push(attachmentId);
-    }
-    
-    row.remove();
-    updateFileCount();
-    updateRowNumbers();
-    
-    // 파일이 모두 삭제된 경우 "등록된 첨부파일이 없습니다" 표시
-    const tbody = document.getElementById('attachments-tbody');
-    if (tbody.children.length === 0) {
-        tbody.innerHTML = '<div class="table-row no-data" id="no-data-row"><div class="col-full">등록된 첨부파일이 없습니다.</div></div>';
-    }
-}
-
-function updateFileCount() {
-    const rows = document.querySelectorAll('#attachments-tbody .table-row:not(.no-data)');
-    document.getElementById('file-count').textContent = rows.length;
-}
-
-function updateRowNumbers() {
-    const rows = document.querySelectorAll('#attachments-tbody .table-row:not(.no-data)');
-    rows.forEach((row, index) => {
-        const noCell = row.querySelector('.col-no');
-        noCell.textContent = index + 1;
-    });
-}
-
-function saveChanges_OLD_REMOVE() {
-    // textarea에서 데이터 수집
-    const detailedContent = document.getElementById('detailed-content').value;
-    const businessNumber = '{{ partner.business_number }}';
-    console.log('Saving for business number:', businessNumber);
-    console.log('Content length:', detailedContent.length);
-    
-    // 첨부파일 데이터 수집
-    const attachments = [];
-    const rows = document.querySelectorAll('#attachments-tbody .table-row:not(.no-data)');
-    
-    rows.forEach(row => {
-        const desc = row.querySelector('.attachment-desc').value;
-        const id = row.dataset.id;
-        
-        attachments.push({
-            id: id || null,
-            description: desc,
-            isNew: row.dataset.isNew === 'true'
-        });
-    });
-    
-    // FormData 생성
-    const formData = new FormData();
-    formData.append('business_number', businessNumber);
-    formData.append('detailed_content', detailedContent);
-    formData.append('deleted_attachments', JSON.stringify(deletedAttachments));
-    formData.append('attachment_data', JSON.stringify(attachments));
-    
-    // 새 파일들 추가
-    pendingFiles.forEach((file, index) => {
-        console.log(`Adding file ${index}: ${file.name}`);
-        formData.append('files', file);
-    });
-    
-    console.log('Sending data to server...');
-    
-    // 서버로 전송
-    fetch('/update-partner', {
-        method: 'POST',
-        body: formData
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            alert('수정이 완료되었습니다.');
-            // 팝업이므로 단순히 새로고침 - 부모 창은 영향받지 않음
-            location.reload();
-        } else {
-            alert('수정 중 오류가 발생했습니다: ' + data.message);
-        }
-    })
-    .catch(error => {
-        console.error('Error:', error);
-        alert('수정 중 오류가 발생했습니다.');
-    });
-}
-
 // ==================== 간단한 contentEditable 에디터 ====================
 
 // 이미지 클립보드 붙여넣기 및 엑셀 표 처리
@@ -1045,13 +908,5 @@ function saveChanges() {
     });
 }
 </script>
-
-<!-- 공통 첨부파일 스크립트와 스타일 import -->
-{% from 'includes/attachment_section.html' import attachment_scripts, attachment_styles %}
-{{ attachment_styles() }}
-{{ attachment_scripts() }}
-
-<!-- CKEditor 스크립트 -->
-<script src="/static/js/ckeditor-simple.js"></script>
 
 {% endblock %}

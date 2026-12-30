@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-import math
+from utils.pagination import Pagination
 from typing import Any, Dict, Iterable, Mapping
 
 from flask import jsonify, render_template
@@ -50,7 +50,7 @@ class DynamicBoardController(BoardController):
                 self.repository.db_path,
             )
 
-        pagination = self._build_pagination(page, per_page, total_count)
+        pagination = Pagination(page, per_page, total_count)
 
         template_args = {
             self.config.list_context_key: items,
@@ -274,35 +274,3 @@ class DynamicBoardController(BoardController):
             except Exception:
                 logging.error("[%s] custom_data parse error", self.config.board_type.upper(), exc_info=True)
         return {}
-
-    def _build_pagination(self, page: int, per_page: int, total_count: int):
-        class Pagination:
-            def __init__(self, page: int, per_page: int, total_count: int) -> None:
-                self.page = page
-                self.per_page = per_page
-                self.total_count = total_count
-                self.pages = math.ceil(total_count / per_page) if total_count > 0 else 1
-                self.has_prev = page > 1
-                self.prev_num = page - 1 if self.has_prev else None
-                self.has_next = page < self.pages
-                self.next_num = page + 1 if self.has_next else None
-
-            def iter_pages(self, window_size: int = 10):
-                start = ((self.page - 1) // window_size) * window_size + 1
-                end = min(start + window_size - 1, self.pages)
-                for num in range(start, end + 1):
-                    yield num
-
-            def get_window_info(self, window_size: int = 10):
-                start = ((self.page - 1) // window_size) * window_size + 1
-                end = min(start + window_size - 1, self.pages)
-                return {
-                    "start": start,
-                    "end": end,
-                    "has_prev_window": start > 1,
-                    "has_next_window": end < self.pages,
-                    "prev_window_start": max(1, start - window_size),
-                    "next_window_start": min(end + 1, self.pages),
-                }
-
-        return Pagination(page, per_page, total_count)

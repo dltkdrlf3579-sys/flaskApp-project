@@ -1,19 +1,58 @@
 import os
 import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta, date
 import pytz
 from pathlib import Path
-import shutil
 import json
 from flask import Flask, render_template, request, jsonify, send_file, session, redirect, url_for, send_from_directory, abort
 import configparser
 import hmac
 from timezone_config import KST, get_korean_time, get_korean_time_str
 from config.menu import MENU_CONFIG
+from db.master_sync import DailyMasterSync
+
+
+def _configure_portal_logging():
+    root = logging.getLogger()
+    base = Path(__file__).resolve().parent
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(base / 'config.ini', encoding='utf-8')
+    level = config.get('LOGGING', 'LOG_LEVEL', fallback='INFO').strip().upper()
+    root.setLevel(level)
+    formatter = logging.Formatter(
+        '%(asctime)s KST %(levelname)s [%(threadName)s] %(filename)s:%(lineno)d %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+    formatter.converter = lambda timestamp: datetime.fromtimestamp(timestamp, KST).timetuple()
+    consoles = [handler for handler in root.handlers if type(handler) is logging.StreamHandler]
+    if not consoles:
+        console = logging.StreamHandler()
+        root.addHandler(console)
+        consoles.append(console)
+    for console in consoles:
+        console.setFormatter(formatter)
+    path = (base / config.get('LOGGING', 'LOG_FILE', fallback='app.log')).resolve()
+    if any(isinstance(handler, logging.FileHandler) and Path(handler.baseFilename) == path
+           for handler in root.handlers):
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding='utf-8')
+    except OSError:
+        logging.exception("Cannot open portal log: %s", path)
+        return
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+    logging.info("Portal log initialized: %s", path)
+
+
+_configure_portal_logging()
+
 from database_config import db_config, partner_manager
 import re
 import base64
-import math
+from utils.pagination import Pagination
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from decimal import Decimal, InvalidOperation
@@ -44,6 +83,7 @@ from audit_logger import record_audit_log, record_board_action, record_menu_view
 from notification_service import get_notification_service, NotificationError
 from permission_api import register_permission_routes
 from add_page_routes import (
+    EXPORT_CONTROLLERS,
     follow_sop_bp,
     full_process_bp,
     safe_workplace_bp,
@@ -80,41 +120,10 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 
 
-def generate_manual_accident_number(cursor):
-    """수기입력 사고번호 자동 생성 (ACCYYMMDD00 형식)
-
-    기준 테이블: accidents_cache (SOT)
-    """
-    today = get_korean_time()
-    date_part = today.strftime('%y%m%d')  # 240822
-    pattern = f'ACC{date_part}%'
-    # accidents_cache에서 최신 번호 조회
-    try:
-        cursor.execute(
-            """
-            SELECT accident_number 
-            FROM accidents_cache 
-            WHERE accident_number LIKE %s
-            ORDER BY accident_number DESC
-            LIMIT 1
-            """,
-            (pattern,)
-        )
-        last = cursor.fetchone()
-    except Exception:
-        last = None
-    if last:
-        last_num = last[0] if not isinstance(last, dict) else last['accident_number']
-    else:
-        last_num = None
-    if last_num and str(last_num).startswith('ACC'):
-        try:
-            seq = int(str(last_num)[-2:]) + 1
-        except Exception:
-            seq = 1
-    else:
-        seq = 1
-    return f'ACC{date_part}{seq:02d}'
+def generate_manual_accident_number(cursor, date=None):
+    from id_generator import next_number
+    prefix = (date or get_korean_time()).strftime("ACC%y%m%d")
+    return next_number(cursor, "accidents_cache", "accident_number", prefix, 2)
 
 app = Flask(__name__, static_folder='static')
 app.register_blueprint(follow_sop_bp)
@@ -454,16 +463,6 @@ def convert_dropdown_code(column_key, code):
         return DROPDOWN_MAPPINGS[column_key].get(code, code)
     return code
 
-# 로깅 설정
-logging.basicConfig(
-    level=getattr(logging, db_config.config.get('LOGGING', 'LOG_LEVEL')),
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(db_config.config.get('LOGGING', 'LOG_FILE')),
-        logging.StreamHandler()
-    ]
-)
-
 # Flask 템플릿 자동 리로드 설정
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
@@ -581,102 +580,6 @@ def init_db():
     if db_config.config.getboolean('DEFAULT', 'SEED_DUMMY', fallback=False):
         logging.warning("[INIT] SEED_DUMMY 옵션은 Postgres 환경에서 지원되지 않아 건너뜁니다.")
 
-    if db_config.external_db_enabled:
-        logging.info("외부 DB 동기화 시작...")
-        try:
-            from database_config import maybe_daily_sync
-            maybe_daily_sync(force=False)  # 하루에 한 번만 동기화
-        except Exception as e:
-            logging.error(f"외부 DB 동기화 실패: {e}")
-    else:
-        logging.info("EXTERNAL_DB_ENABLED=False - 외부 동기화를 건너뜁니다")
-
-
-def sync_all_master_data():
-    """모든 마스터 데이터 동기화 함수 (스케줄러용)"""
-    logging.info("=" * 50)
-    logging.info(f"스케줄 동기화 시작: {get_korean_time_str()}")
-    logging.info("=" * 50)
-    
-    try:
-        # 외부 DB 활성화 확인
-        external_db_enabled = partner_manager.config.getboolean('DATABASE', 'EXTERNAL_DB_ENABLED', fallback=False)
-        
-        if not external_db_enabled:
-            logging.info("외부 DB가 비활성화되어 있어 동기화를 건너뜁니다.")
-            return
-        
-        # 각 데이터 동기화
-        sync_results = {
-            '협력사': False,
-            '사고': False,
-            '임직원': False,
-            '부서': False,
-            '건물': False,
-            '협력사 근로자': False
-        }
-        
-        # 1. 협력사 데이터 동기화
-        try:
-            logging.info("협력사 데이터 동기화 중...")
-            sync_results['협력사'] = partner_manager.sync_partners_from_external_db()
-        except Exception as e:
-            logging.error(f"협력사 동기화 오류: {e}")
-        
-        # 2. 사고 데이터 동기화
-        try:
-            if partner_manager.config.has_option('SQL_QUERIES', 'ACCIDENTS_QUERY'):
-                logging.info("사고 데이터 동기화 중...")
-                sync_results['사고'] = partner_manager.sync_accidents_from_external_db()
-        except Exception as e:
-            logging.error(f"사고 동기화 오류: {e}")
-        
-        # 3. 임직원 데이터 동기화
-        try:
-            if partner_manager.config.has_option('LOCAL_DATA_QUERIES', 'EMPLOYEE_QUERY'):
-                logging.info("임직원 데이터 동기화 중...")
-                sync_results['임직원'] = partner_manager.sync_employees_from_external_db()
-            else:
-                logging.info("LOCAL_DATA_QUERIES.EMPLOYEE_QUERY 없음 - 임직원 동기화 건너뜀")
-        except Exception as e:
-            logging.error(f"임직원 동기화 오류: {e}")
-        
-        # 4. 부서 데이터 동기화
-        try:
-            if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'DEPARTMENT_QUERY'):
-                logging.info("부서 데이터 동기화 중...")
-                sync_results['부서'] = partner_manager.sync_departments_from_external_db()
-        except Exception as e:
-            logging.error(f"부서 동기화 오류: {e}")
-        
-        # 5. 건물 데이터 동기화
-        try:
-            if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'BUILDING_QUERY'):
-                logging.info("건물 데이터 동기화 중...")
-                sync_results['건물'] = partner_manager.sync_buildings_from_external_db()
-        except Exception as e:
-            logging.error(f"건물 동기화 오류: {e}")
-        
-        # 6. 협력사 근로자 데이터 동기화
-        try:
-            if partner_manager.config.has_option('MASTER_DATA_QUERIES', 'CONTRACTOR_QUERY'):
-                logging.info("협력사 근로자 데이터 동기화 중...")
-                sync_results['협력사 근로자'] = partner_manager.sync_contractors_from_external_db()
-        except Exception as e:
-            logging.error(f"협력사 근로자 동기화 오류: {e}")
-        
-        # 결과 로깅
-        logging.info("=" * 50)
-        logging.info("동기화 결과:")
-        for name, result in sync_results.items():
-            status = "✅ 성공" if result else "❌ 실패"
-            logging.info(f"  {name}: {status}")
-        logging.info("=" * 50)
-        logging.info(f"스케줄 동기화 완료: {get_korean_time_str()}")
-        logging.info("=" * 50)
-        
-    except Exception as e:
-        logging.error(f"스케줄 동기화 중 전체 오류: {e}")
 
 def init_sample_data():
     """외부 DB 없을 때 샘플 데이터 생성"""
@@ -821,7 +724,7 @@ def init_sample_data():
 from flask import current_app
 
 boot_sync_done = False
-_master_sync_lock = threading.Lock()
+_daily_master_sync = DailyMasterSync()
 _background_master_sync_started = False
 _background_master_sync_thread = None
 _permission_master_sync_lock = threading.Lock()
@@ -829,68 +732,37 @@ _background_permission_master_sync_started = False
 _background_permission_master_sync_thread = None
 _permission_master_last_sync_date = None
 
-def boot_sync_once():
-    """
-    첫 요청에서 코어 스키마만 보장한다.
-    데이터 동기화는 사용자를 기다리게 하지 않도록 백그라운드 스케줄러가 담당한다.
-    INITIAL_SYNC_ON_FIRST_REQUEST=true인 경우에만 명시적으로 첫 요청 동기화를 수행한다.
-    """
-    global boot_sync_done
-    if boot_sync_done:
-        return
-    boot_sync_done = True
+_boot_lock = threading.Lock()
 
+
+def _initial_data_sync():
+    from database_config import maybe_daily_sync_master, maybe_one_time_sync_content
     try:
-        # 0) 항상 코어 스키마 보장 (pages 등 기본 테이블 생성)
-        #    WSGI로 실행 시 __main__ 블록이 호출되지 않아 Postgres에서
-        #    pages 등 기본 테이블이 없어지는 문제가 발생할 수 있음.
-        #    idempotent하므로 안전하게 1회 실행한다.
+        _daily_master_sync.run(maybe_daily_sync_master)
+        initial = db_config.config.getboolean("DATABASE", "INITIAL_SYNC_ON_FIRST_REQUEST", fallback=False)
+        if initial and db_config.config.getboolean("DATABASE", "CONTENT_DATA_ONCE", fallback=True):
+            maybe_one_time_sync_content(force=False)
+        elif db_config.config.has_option("MASTER_DATA_QUERIES", "SAFETY_INSTRUCTIONS_QUERY"):
+            maybe_one_time_sync_content(force=False, safety_only=True)
+    except Exception:
+        logging.exception("[BOOT] Background data refresh failed")
+
+
+def boot_sync_once():
+    """Do not mark initialization complete until the required steps have succeeded."""
+    global boot_sync_done
+    with _boot_lock:
+        if boot_sync_done:
+            return
         try:
             init_db()
             start_contract_evaluation_worker()
-        except Exception as _e:
-            try:
-                current_app.logger.error(f"[BOOT] init_db failed: {_e}")
-            except Exception:
-                pass
+            if db_config.external_db_enabled:
+                threading.Thread(target=_initial_data_sync, name="portal-initial-sync", daemon=True).start()
+            boot_sync_done = True
+        except Exception:
+            logging.exception("[BOOT] Initialization failed. Retrying on next request.")
 
-        from database_config import maybe_daily_sync_master, maybe_one_time_sync_content, db_config
-
-        ext_on = db_config.config.getboolean('DATABASE', 'EXTERNAL_DB_ENABLED', fallback=False)
-        init_on = db_config.config.getboolean('DATABASE', 'INITIAL_SYNC_ON_FIRST_REQUEST', fallback=False)
-        daily_on = db_config.config.getboolean('DATABASE', 'MASTER_DATA_DAILY', fallback=False)
-        current_app.logger.info(
-            f"[BOOT] EXTERNAL_DB_ENABLED={ext_on}, "
-            f"INITIAL_SYNC_ON_FIRST_REQUEST={init_on}, "
-            f"MASTER_DATA_DAILY={daily_on}"
-        )
-
-        # 필수 키 점검(빠르게 조기 경보)
-        req_master = ['PARTNERS_QUERY','ACCIDENTS_QUERY','DEPARTMENT_QUERY','BUILDING_QUERY','CONTRACTOR_QUERY']
-        missing_master = [k for k in req_master if not db_config.config.has_option('MASTER_DATA_QUERIES', k)]
-        if missing_master:
-            current_app.logger.warning(f"[BOOT] MASTER_DATA_QUERIES missing keys: {missing_master}")
-        if not db_config.config.has_option('LOCAL_DATA_QUERIES', 'EMPLOYEE_QUERY'):
-            current_app.logger.warning("[BOOT] LOCAL_DATA_QUERIES missing key: EMPLOYEE_QUERY")
-
-        # 컨텐츠 쿼리는 옵션(있으면 사용)
-        if not db_config.config.has_section('CONTENT_DATA_QUERIES'):
-            current_app.logger.info("[BOOT] CONTENT_DATA_QUERIES section not found (skip content one-time sync)")
-
-        if ext_on and init_on:
-            current_app.logger.info("[BOOT] Initial master sync check...")
-            maybe_daily_sync_master(force=False)
-            current_app.logger.info("[BOOT] Initial master sync done/kept")
-
-            # 2) 컨텐츠: 최초 1회만
-            if db_config.config.getboolean('DATABASE', 'CONTENT_DATA_ONCE', fallback=True):
-                current_app.logger.info("[BOOT] Content one-time sync check...")
-                maybe_one_time_sync_content(force=False)  # 최초 1회만
-                current_app.logger.info("[BOOT] Content one-time sync done/kept")
-        else:
-            current_app.logger.info("[BOOT] Initial sync skipped (INITIAL_SYNC_ON_FIRST_REQUEST off or external off)")
-    except Exception as e:
-        current_app.logger.error(f"[BOOT] Initial sync error: {e}")
 
 
 def _get_master_sync_schedule_config():
@@ -927,11 +799,8 @@ def _run_background_master_sync_loop():
                 time.sleep(max(60, check_minutes * 60))
                 continue
 
-            with _master_sync_lock:
-                logging.info("[MASTER SYNC] Scheduled daily sync check started.")
-                from database_config import maybe_daily_sync_master
-                maybe_daily_sync_master(force=False)
-                logging.info("[MASTER SYNC] Scheduled daily sync check finished.")
+            from database_config import maybe_daily_sync_master
+            _daily_master_sync.run(maybe_daily_sync_master)
 
             time.sleep(max(60, check_minutes * 60))
         except Exception as exc:
@@ -1065,8 +934,7 @@ def start_background_permission_master_sync_scheduler():
 # Flask 2.3+ 호환 방식으로 첫 요청 훅 등록
 @app.before_request
 def check_first_request():
-    if not hasattr(app, '_first_request_done'):
-        app._first_request_done = True
+    if not boot_sync_done and request.endpoint != 'static':
         boot_sync_once()
 
 
@@ -1388,6 +1256,7 @@ def index():
         'mode': dashboard_mode,
         'image': fallback_image,
         'show_loader': True,
+        'audience': 'team' if is_team_dashboard_user else 'general',
     }
     return render_template("index.html", menu=MENU_CONFIG, dashboard_config=dashboard_config)
 
@@ -1539,72 +1408,11 @@ def _table_exists(conn, table_name: str) -> bool:
     return table_exists(conn, table_name)
 
 
-def _extract_request_number_value(row: Any) -> Optional[str]:
-    if row is None:
-        return None
-    if isinstance(row, dict):
-        return row.get('request_number') or next(iter(row.values()), None)
-    try:
-        return row['request_number']
-    except Exception:
-        pass
-    if isinstance(row, (list, tuple)):
-        return row[0]
-    return row
-
-
-def generate_change_request_number(conn) -> str:
-    """Generate a sequential request number in CRYYMMNNN format."""
-    prefix = f"CR{get_korean_time().strftime('%y%m')}"
-    like_pattern = f"{prefix}%"
-    max_seq = 0
-
-    def extract_sequence(value: Optional[str]) -> Optional[int]:
-        if not value:
-            return None
-        match = re.match(rf"^{re.escape(prefix)}(\d{{3}})$", str(value).strip())
-        return int(match.group(1)) if match else None
-
-    def update_from_table(table_name: str) -> None:
-        nonlocal max_seq
-        if not _table_exists(conn, table_name):
-            return
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                f"""
-                SELECT request_number
-                FROM {table_name}
-                WHERE request_number LIKE %s
-                ORDER BY request_number DESC
-                LIMIT 50
-                """,
-                (like_pattern,),
-            )
-            for row in cursor.fetchall():
-                seq = extract_sequence(_extract_request_number_value(row))
-                if seq is not None and seq > max_seq:
-                    max_seq = seq
-        except Exception as exc:
-            logging.debug(
-                "generate_change_request_number: lookup failed for %s: %s",
-                table_name,
-                exc,
-            )
-        finally:
-            try:
-                cursor.close()
-            except Exception:
-                pass
-
-    update_from_table('partner_change_requests')
-    update_from_table('change_requests_cache')
-    update_from_table('change_requests')
-
-    next_seq = max_seq + 1
-    if next_seq > 999:
-        next_seq = 1
-    return f"{prefix}{next_seq:03d}"
+def generate_change_request_number(conn, *, preview=False) -> str:
+    from id_generator import next_number
+    prefix = get_korean_time().strftime("CR%y%m")
+    return next_number(conn.cursor(), "partner_change_requests", "request_number", prefix, 3,
+                       other_tables=("change_requests_cache", "change_requests"), preview=preview)
 
 
 def partner_standards():
@@ -1682,35 +1490,6 @@ def partner_standards():
             {'key': 'hazard_work_flag', 'name': '위험작업 여부', 'type': 'text', 'table_display': True},
             {'key': 'permanent_workers', 'name': '상시근로자 수', 'type': 'number', 'table_display': True},
         ]
-
-    class Pagination:
-        def __init__(self, page_num: int, per_page_num: int, total: int) -> None:
-            self.page = page_num
-            self.per_page = per_page_num
-            self.total_count = total
-            self.pages = math.ceil(total / per_page_num) if total > 0 else 1
-            self.has_prev = page_num > 1
-            self.prev_num = page_num - 1 if self.has_prev else None
-            self.has_next = page_num < self.pages
-            self.next_num = page_num + 1 if self.has_next else None
-
-        def iter_pages(self, window_size: int = 10):
-            start = ((self.page - 1) // window_size) * window_size + 1
-            end = min(start + window_size - 1, self.pages)
-            for num in range(start, end + 1):
-                yield num
-
-        def get_window_info(self, window_size: int = 10):
-            start = ((self.page - 1) // window_size) * window_size + 1
-            end = min(start + window_size - 1, self.pages)
-            return {
-                'start': start,
-                'end': end,
-                'has_prev_window': start > 1,
-                'has_next_window': end < self.pages,
-                'prev_window_start': max(1, start - window_size),
-                'next_window_start': min(end + 1, self.pages),
-            }
 
     pagination = Pagination(page, per_page, total_count)
 
@@ -1834,35 +1613,6 @@ def partner_change_request():
     finally:
         if conn:
             conn.close()
-
-    class Pagination:
-        def __init__(self, page_num: int, per_page_num: int, total: int) -> None:
-            self.page = page_num
-            self.per_page = per_page_num
-            self.total_count = total
-            self.pages = math.ceil(total / per_page_num) if total > 0 else 1
-            self.has_prev = page_num > 1
-            self.prev_num = page_num - 1 if self.has_prev else None
-            self.has_next = page_num < self.pages
-            self.next_num = page_num + 1 if self.has_next else None
-
-        def iter_pages(self, window_size: int = 10):
-            start = ((self.page - 1) // window_size) * window_size + 1
-            end = min(start + window_size - 1, self.pages)
-            for num in range(start, end + 1):
-                yield num
-
-        def get_window_info(self, window_size: int = 10):
-            start = ((self.page - 1) // window_size) * window_size + 1
-            end = min(start + window_size - 1, self.pages)
-            return {
-                'start': start,
-                'end': end,
-                'has_prev_window': start > 1,
-                'has_next_window': end < self.pages,
-                'prev_window_start': max(1, start - window_size),
-                'next_window_start': min(end + 1, self.pages),
-            }
 
     pagination = Pagination(page, per_page, total_count)
 
@@ -2187,12 +1937,6 @@ def register_change_request():
         conn = get_db_connection(DB_PATH, timeout=30.0)
         cursor = conn.cursor()
 
-        provided_number = data.get('request_number')
-        if provided_number and re.match(r"^CR\d{7}$", str(provided_number).strip()):
-            request_number = str(provided_number).strip()
-        else:
-            request_number = generate_change_request_number(conn)
-
         cursor.execute(
             """
             CREATE TABLE IF NOT EXISTS partner_change_requests (
@@ -2230,6 +1974,8 @@ def register_change_request():
             except Exception as exc:
                 logging.debug("partner_change_requests add column %s skipped: %s", col_name, exc)
 
+        request_number = generate_change_request_number(conn)
+        data['request_number'] = request_number
         data['status'] = 'requested'
         cursor.execute(
             """
@@ -2288,9 +2034,6 @@ def register_change_request():
             """
             INSERT INTO change_request_details (request_number, detailed_content)
             VALUES (%s, %s)
-            ON CONFLICT (request_number)
-            DO UPDATE SET detailed_content = EXCLUDED.detailed_content,
-                          updated_at = CURRENT_TIMESTAMP
             """,
             (request_number, detailed_content),
         )
@@ -2476,7 +2219,7 @@ def update_change_request():
 
         attachment_service = AttachmentService('change_request', DB_PATH, conn)
         if deleted_attachments:
-            attachment_service.delete(deleted_attachments)
+            attachment_service.delete(deleted_attachments, item_id=actual_request_number)
 
         for item in attachment_meta:
             attachment_id = item.get('id')
@@ -2487,6 +2230,7 @@ def update_change_request():
                         'description': item.get('description', ''),
                         'uploaded_by': session.get('user_id', 'user'),
                     },
+                    item_id=actual_request_number,
                 )
 
         if files:
@@ -2573,7 +2317,6 @@ def partner_accident_route():
 def partner_accident():
     """협력사 사고 목록 페이지"""
     from common_mapping import smart_apply_mappings
-    import math
     
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 10, type=int)
@@ -2758,40 +2501,6 @@ def partner_accident():
         accidents = smart_apply_mappings(accidents, 'accident', dynamic_columns, DB_PATH)
     
     # 페이지네이션 객체 생성
-    import math
-    class Pagination:
-        def __init__(self, page, per_page, total_count):
-            self.page = page
-            self.per_page = per_page
-            self.total_count = total_count
-            self.pages = math.ceil(total_count / per_page) if total_count > 0 else 1
-            self.has_prev = page > 1
-            self.prev_num = page - 1 if self.has_prev else None
-            self.has_next = page < self.pages
-            self.next_num = page + 1 if self.has_next else None
-        
-        def iter_pages(self, window_size=10):
-            start = ((self.page - 1) // window_size) * window_size + 1
-            end = min(start + window_size - 1, self.pages)
-            for num in range(start, end + 1):
-                yield num
-        
-        def get_window_info(self, window_size=10):
-            start = ((self.page - 1) // window_size) * window_size + 1
-            end = min(start + window_size - 1, self.pages)
-            has_prev_window = start > 1
-            has_next_window = end < self.pages
-            prev_window_start = max(1, start - window_size)
-            next_window_start = min(end + 1, self.pages)
-            return {
-                'start': start,
-                'end': end,
-                'has_prev_window': has_prev_window,
-                'has_next_window': has_next_window,
-                'prev_window_start': prev_window_start,
-                'next_window_start': next_window_start
-            }
-    
     pagination = Pagination(page, per_page, total_count)
     
     return render_template('partner-accident.html',
@@ -2919,16 +2628,10 @@ def update_partner():
         
         for i, file in enumerate(files):
             if file and file.filename and i < len(new_attachments):
-                # 파일명에 타임스탬프 추가하여 중복 방지
-                import time
+                from attachment_storage import discard, save_upload
                 original_filename = sanitize_filename(file.filename, fallback_prefix='upload')
-                timestamp = str(int(time.time()))
-                name, ext = os.path.splitext(original_filename)
-                unique_filename = f"{name}_{timestamp}{ext}"
-                file_path = os.path.join(upload_folder, unique_filename)
-
-                print(f"Saving file: {original_filename} as {unique_filename}")
-                file.save(file_path)
+                file_path = save_upload(upload_folder, original_filename, file)
+                conn.on_transaction_end(rolled_back=lambda path=file_path: discard(path))
 
                 attachment_info = new_attachments[i]
                 cursor.execute("""
@@ -2984,503 +2687,6 @@ def update_partner():
         from flask import jsonify
         logging.error(f"업데이트 중 오류 발생: {str(e)}")
         return jsonify({"success": False, "message": str(e)}), 500
-
-# Legacy update function retained for reference (no longer routed)
-def _legacy_update_accident():
-    """사고 정보 업데이트"""
-    conn = None
-    try:
-        # json already imported globally
-        
-        accident_number = request.form.get('accident_number')
-        
-        # K 사고도 수정 가능하되, 기본정보는 업데이트하지 않고 custom_data/첨부만 반영
-        
-        detailed_content = request.form.get('detailed_content', '')
-        custom_data = request.form.get('custom_data', '{}')  # Phase 2: 동적 컬럼 데이터
-        base_fields = request.form.get('base_fields', '{}')  # ACC 사고일 때 기본정보
-        
-        # 상세내용 디버깅
-        # detailed_content만 사용하도록 통일
-        final_content = detailed_content
-        
-        # 안전하게 JSON 파싱
-        try:
-            deleted_attachments = pyjson.loads(request.form.get('deleted_attachments', '[]'))
-        except:
-            deleted_attachments = []
-        
-        try:
-            attachment_data_raw = request.form.get('attachment_data', '[]')
-            if isinstance(attachment_data_raw, str):
-                attachment_data = pyjson.loads(attachment_data_raw)
-            else:
-                attachment_data = attachment_data_raw
-            # 리스트가 아닌 경우 빈 리스트로
-            if not isinstance(attachment_data, list):
-                attachment_data = []
-        except Exception as e:
-            logging.warning(f"attachment_data 파싱 실패: {e}")
-            attachment_data = []
-        files = request.files.getlist('files')
-        
-        print(f"=== UPDATE_ACCIDENT FULL DEBUG START ===")
-        print(f"Accident Number: {accident_number}")
-        print(f"Custom Data received: {custom_data}")
-        print(f"Custom Data type: {type(custom_data)}")
-        print(f"Detailed Content received: '{detailed_content}'")
-        print(f"Detailed Content length: {len(detailed_content) if detailed_content else 0}")
-
-        print(f"Request form keys: {list(request.form.keys())}")
-        print(f"Attachment data received: {attachment_data}")
-        print(f"Files received: {len(files)} files")
-        
-        # 모든 form 데이터 출력
-        print(f"=== ALL FORM DATA ===")
-        for key in request.form.keys():
-            value = request.form.get(key)
-            if key == 'custom_data':
-                print(f"  {key}: {value[:100]}... (length: {len(value)})")
-            else:
-                print(f"  {key}: '{value}'")
-        
-        # custom_data 파싱
-        if isinstance(custom_data, str):
-            try:
-                custom_data = pyjson.loads(custom_data)
-                print(f"Custom Data parsed: {custom_data}")
-                print(f"Custom Data keys: {list(custom_data.keys())}")
-                if 'injured_person' in custom_data:
-                    injured_person = custom_data['injured_person']
-                    print(f"injured_person type: {type(injured_person)}, value: {injured_person}")
-            except Exception as e:
-                print(f"Custom Data parsing failed: {e}")
-                custom_data = {}
-        
-        # 리스트 필드 정규화 (이중 JSON 인코딩 방지)
-        for key, value in custom_data.items():
-            if isinstance(value, str) and value.startswith('[') and value.endswith(']'):
-                try:
-                    # 이미 JSON 문자열인 리스트 필드를 배열로 변환
-                    custom_data[key] = pyjson.loads(value)
-                    print(f"List field {key} normalized from string to array")
-                except:
-                    pass
-        
-        print(f"Files count: {len(files)}")
-        print(f"Attachment data: {attachment_data}")
-        
-        print(f"Connecting to database: {DB_PATH}")
-        conn = get_db_connection(timeout=30.0)
-        cursor = conn.cursor()
-        
-        # 사고번호가 없으면 자동 생성 (수기입력용)
-        if not accident_number:
-            accident_number = generate_manual_accident_number(cursor)
-            logging.info(f"자동 생성된 사고번호: {accident_number}")
-        
-        # 사고 형식 검증 (K로 시작하는 외부시스템 사고 또는 ACC로 시작하는 수기입력 사고)
-        if not (accident_number.startswith('K') or accident_number.startswith('ACC')):
-            from flask import jsonify
-            return jsonify({"success": False, "message": "잘못된 사고번호 형식입니다."})
-        
-        logging.info(f"업데이트 대상 사고: {accident_number}")
-        
-        # 기본정보 업데이트 정책
-        # - K사고: 기본정보 미수정 (custom_data/첨부만 반영)
-        # - ACC사고: 기본정보 수정 허용하되, 빈값('' 또는 None)은 덮어쓰지 않음
-        is_direct_entry = accident_number.startswith('ACC')
-        if is_direct_entry and base_fields != '{}':
-            try:
-                base_data = pyjson.loads(base_fields)
-                logging.info(f"ACC 사고 기본정보 업데이트 요청: {base_data}")
-
-                # 허용된 필드만 업데이트 (SQL injection 방지)
-                allowed_fields = [
-                    'accident_name', 'accident_date', 'workplace', 'accident_grade',
-                    'major_category', 'injury_form', 'injury_type', 'building', 'floor',
-                    'location_category', 'location_detail', 'created_at', 'day_of_week'
-                ]
-
-                def _is_empty(v):
-                    try:
-                        if v is None:
-                            return True
-                        if isinstance(v, str) and v.strip() == '':
-                            return True
-                        return False
-                    except Exception:
-                        return False
-
-                # 업데이트할 필드와 값 준비 (빈값은 스킵)
-                update_fields = []
-                update_values = []
-                for field in allowed_fields:
-                    if field in base_data:
-                        value = base_data[field]
-                        if _is_empty(value):
-                            # 빈값은 기존 데이터를 덮어쓰지 않음
-                            continue
-                        update_fields.append(f"{field} = %s")
-                        update_values.append(value)
-
-                if update_fields:
-                    update_values.append(accident_number)  # WHERE 절용
-                    update_query = f"""
-                        UPDATE accidents_cache 
-                        SET {', '.join(update_fields)}
-                        WHERE accident_number = %s
-                    """
-                    cursor.execute(update_query, update_values)
-                    logging.info(f"ACC 사고 기본정보 업데이트 완료: {len(update_fields)}개 필드")
-                else:
-                    logging.info("ACC 사고 기본정보 변경 없음(모든 값이 빈값/미포함)")
-            except Exception as e:
-                logging.error(f"ACC 사고 기본정보 업데이트 중 오류: {e}")
-        
-        # 먼저 해당 사고가 accidents_cache에 있는지 확인
-        cursor.execute("SELECT id FROM accidents_cache WHERE accident_number = %s", (accident_number,))
-        accident_row = cursor.fetchone()
-        
-        if accident_row:
-            # 기존 custom_data를 먼저 가져와서 병합
-            cursor.execute("SELECT custom_data FROM accidents_cache WHERE accident_number = %s", (accident_number,))
-            existing_row = cursor.fetchone()
-            existing_custom_data = {}
-            
-            if existing_row and existing_row[0]:
-                if isinstance(existing_row[0], dict):
-                    # PostgreSQL JSONB - 깊은 복사로 안전하게 처리
-                    existing_custom_data = pyjson.loads(pyjson.dumps(existing_row[0]))
-                elif isinstance(existing_row[0], str):
-                    # SQLite JSON 문자열
-                    try:
-                        existing_custom_data = pyjson.loads(existing_row[0])
-                    except:
-                        existing_custom_data = {}
-            
-            
-            # 특별히 injured_person은 덮어쓰지 않고 보존
-            if 'injured_person' in existing_custom_data and 'injured_person' not in custom_data:
-                # injured_person이 새 데이터에 없으면 기존 것 보존
-                pass
-            elif 'injured_person' in custom_data:
-                # injured_person이 새 데이터에 있으면 그것 사용
-                pass
-            
-            # K사고 보호 및 안전 병합 규칙
-            # - K사고: IQADB(원본) 기본 필드는 custom_data로 덮지 않음
-            # - 공통: 빈값('' 또는 None)은 기존 값을 덮지 않음
-            protected_keys_for_k = {
-                'accident_number','accident_name','workplace','accident_grade','major_category',
-                'injury_form','injury_type','building','floor','location_category','location_detail',
-                'accident_date','created_at','report_date','day_of_week',
-                # 확장: 책임회사/번호(원본 보호)
-                'responsible_company1','responsible_company1_no','responsible_company2','responsible_company2_no'
-            }
-
-            # 주의: 화면 렌더 단계에서 안전 병합을 적용하므로 custom_data 키를 삭제하지 않는다
-
-            def _is_empty_value(v):
-                try:
-                    if v is None:
-                        return True
-                    if isinstance(v, str) and v.strip() == '':
-                        return True
-                    return False
-                except Exception:
-                    return False
-
-            # 안전한 병합: 리스트 타입 필드는 병합 처리
-            def is_list_field(field_value):
-                """리스트 필드인지 확인"""
-                if isinstance(field_value, list):
-                    return True
-                if isinstance(field_value, str) and field_value.strip():
-                    return field_value.startswith('[') and field_value.endswith(']')
-                return False
-
-            # 사용자 편집 가능한 섹션 키를 조회하여 '덮어쓰기 허용' 집합 구성
-            additional_keys = set()
-            try:
-                _tab_rows = cursor.execute(
-                    "SELECT column_key, tab FROM accident_column_config"
-                ).fetchall()
-                # 시스템 보호 탭 vs 사용자 편집 가능 탭 구분
-                protected_tabs = {'basic_info', 'accident_info', 'location_info'}
-
-                for _r in _tab_rows:
-                    try:
-                        k = _r['column_key'] if hasattr(_r, 'keys') else _r[0]
-                        t = _r['tab'] if hasattr(_r, 'keys') else (_r[1] if len(_r) > 1 else None)
-                    except Exception:
-                        k, t = None, None
-                    # 시스템 보호 탭이 아닌 모든 탭의 컬럼을 덮어쓰기 허용
-                    if k and t and t not in protected_tabs:
-                        additional_keys.add(k)
-            except Exception:
-                pass
-
-            # 명시적 우선 키(요청된 필드들): 추가정보와 동일하게 덮어쓰기 허용
-            override_always = {
-                'company_1cha','company_1cha_bizno',
-                'accident_company','accident_company_bizno',
-                'accident_time'
-            }
-            overwrite_keys = additional_keys | override_always
-            
-            for key, value in custom_data.items():
-                # 리스트 필드 병합 우선 처리
-                if is_list_field(value) or is_list_field(existing_custom_data.get(key)):
-                    
-                    # 기존 데이터 파싱
-                    existing_list = existing_custom_data.get(key, [])
-                    if isinstance(existing_list, str) and existing_list.strip():
-                        try:
-                            existing_list = pyjson.loads(existing_list)
-                        except:
-                            existing_list = []
-                    if not isinstance(existing_list, list):
-                        existing_list = []
-                    
-                    # 새 데이터 파싱
-                    new_list = []
-                    if isinstance(value, list):
-                        new_list = value
-                    elif isinstance(value, str) and value.strip():
-                        if value.startswith('[') and value.endswith(']'):
-                            try:
-                                new_list = pyjson.loads(value)
-                                if not isinstance(new_list, list):
-                                    new_list = []
-                            except:
-                                new_list = []
-                    
-                    
-                    # 추가정보/오버라이드 키는 우선 대체하되, 완전 빈 배열이면 기존값 보존
-                    if key in overwrite_keys:
-                        if len(new_list) == 0 and len(existing_list) > 0:
-                            existing_custom_data[key] = existing_list
-                        else:
-                            existing_custom_data[key] = new_list
-                    # 그 외: 프론트에서 전체 배열을 보냈다면 그대로 사용, 아니면 병합
-                    elif len(new_list) > 0 and len(existing_list) > 0:
-                        # 새로운 데이터에 기존 데이터의 첫 번째 항목이 포함되어 있다면 전체 교체로 간주
-                        first_existing_id = existing_list[0].get('id', '') if existing_list and isinstance(existing_list[0], dict) else ''
-                        has_existing_data = any(
-                            isinstance(item, dict) and item.get('id') == first_existing_id 
-                            for item in new_list
-                        ) if first_existing_id else False
-                        
-                        if has_existing_data:
-                            # 전체 데이터를 보냈으므로 그대로 사용
-                            existing_custom_data[key] = new_list
-                        else:
-                            # 새 항목만 추가하므로 병합 처리
-                            merged_list = list(existing_list)
-                            existing_ids = {item.get('id', '') for item in existing_list if isinstance(item, dict)}
-                            
-                            for new_item in new_list:
-                                if isinstance(new_item, dict) and new_item.get('id') not in existing_ids:
-                                    merged_list.append(new_item)
-                                    existing_ids.add(new_item.get('id'))
-                            
-                            existing_custom_data[key] = merged_list
-                    else:
-                        # 하나가 비어있으면 비어있지 않은 것을 사용 (일반 키)
-                        existing_custom_data[key] = new_list if len(new_list) > 0 else existing_list
-                else:
-                    # 일반 필드
-                    # 값이 비어있으면 공통적으로 보존
-                    if _is_empty_value(value):
-                        continue
-                    existing_custom_data[key] = value
-            
-            # detailed_content를 custom_data에 항상 반영(빈 문자열 포함)
-            existing_custom_data['detailed_content'] = final_content
-            logging.info(f"detailed_content를 custom_data에 반영: {len(final_content) if final_content else 0}자")
-
-            # Details 테이블 저장
-            try:
-                from db.upsert import safe_upsert as _su
-                _su(conn, 'accident_details', {
-                    'accident_number': accident_number,
-                    'detailed_content': final_content,
-                    'updated_at': None
-                })
-                logging.info("[ACC] details upsert applied")
-            except Exception as _e_det:
-                logging.warning(f"[ACC] details upsert warning: {_e_det}")
-            
-            # custom_data 업데이트 (JSONB 캐스팅 제거)
-            cursor.execute("""
-                UPDATE accidents_cache 
-                SET custom_data = %s
-                WHERE accident_number = %s
-            """, (existing_custom_data, accident_number))
-            logging.info(f"custom_data 업데이트 완료: {accident_number}")
-        else:
-            # custom_data를 JSON 문자열로 변환
-            if not isinstance(custom_data, str):
-                custom_data_str = pyjson.dumps(custom_data)
-            else:
-                custom_data_str = custom_data
-            
-            # detailed_content를 custom_data에 항상 반영(빈 문자열 포함)
-            custom_data_dict = pyjson.loads(custom_data_str) if isinstance(custom_data_str, str) else (custom_data_str or {})
-            if not isinstance(custom_data_dict, dict):
-                custom_data_dict = {}
-            custom_data_dict['detailed_content'] = final_content
-            custom_data_str = pyjson.dumps(custom_data_dict)
-            
-            # FormData에서 직접 받은 필드들 사용 (하드코딩 제거)
-            # 새 레코드 생성 (업체 정보는 선택적)
-            # 비공식/직접등록 사고
-            korean_date = get_korean_time().strftime('%Y-%m-%d')
-            cursor.execute("""
-                INSERT INTO accidents_cache (
-                    accident_number, accident_name, custom_data, accident_date,
-                    workplace, accident_grade, major_category, injury_form, 
-                    injury_type, created_at
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            """, (
-                accident_number, 
-                request.form.get('accident_name', f"사고_{accident_number}"),
-                custom_data_str, 
-                request.form.get('accident_date', korean_date) or None,
-                request.form.get('workplace', ''),
-                request.form.get('accident_grade', ''),
-                request.form.get('major_category', ''),
-                request.form.get('injury_form', ''),
-                request.form.get('injury_type', ''),
-                korean_date
-            ))
-            logging.info(f"새 사고 레코드 생성 (직접등록) 및 동적 컬럼 데이터 저장: {accident_number}")
-        
-        # 2. 사고 첨부파일 처리 - item_id 사용
-        
-        # 3. 삭제된 첨부파일 처리
-        for attachment_id in deleted_attachments:
-            cursor.execute("DELETE FROM accident_attachments WHERE id = %s", (attachment_id,))
-        
-        # 4. 기존 첨부파일 정보 업데이트
-        for attachment in attachment_data:
-            # attachment가 딕셔너리인지 확인
-            if isinstance(attachment, dict):
-                print(f"[ATTACH DEBUG] 처리할 첨부파일: {attachment}")
-                
-                # 기존 첨부파일 업데이트 (id가 있는 경우)
-                if attachment.get('id') and not attachment.get('isNew'):
-                    print(f"[ATTACH DEBUG] 기존 첨부파일 업데이트: ID={attachment['id']}")
-                    cursor.execute("""
-                        UPDATE accident_attachments 
-                        SET description = %s 
-                        WHERE id = %s
-                    """, (attachment.get('description', ''), attachment['id']))
-                
-                # id가 None이지만 isNew가 False인 경우 - 기존 파일인데 ID가 없는 상황
-                elif attachment.get('id') is None and not attachment.get('isNew', True):
-                    print(f"[ATTACH DEBUG] ID가 None인 기존 첨부파일 - accident_number로 찾아서 업데이트")
-                    # 이 사고에 속한 첨부파일 중에서 description을 업데이트
-                    cursor.execute("""
-                        SELECT id FROM accident_attachments 
-                        WHERE accident_number = %s 
-                        ORDER BY id ASC
-                    """, (accident_number,))
-                    existing_ids = [row[0] for row in cursor.fetchall()]
-                    print(f"[ATTACH DEBUG] 기존 첨부파일 IDs: {existing_ids}")
-                    
-                    if existing_ids:
-                        # 첫 번째 첨부파일의 description을 업데이트 (간단한 매칭)
-                        cursor.execute("""
-                            UPDATE accident_attachments 
-                            SET description = %s 
-                            WHERE id = %s
-                        """, (attachment.get('description', ''), existing_ids[0]))
-                        print(f"[ATTACH DEBUG] 첨부파일 {existing_ids[0]}의 설명을 '{attachment.get('description', '')}' 로 업데이트")
-            else:
-                logging.warning(f"attachment가 딕셔너리가 아님: {type(attachment)}")
-        
-        # 5. 새 파일 업로드 처리
-        import os
-        upload_folder = os.path.join(os.getcwd(), 'uploads')
-        if not os.path.exists(upload_folder):
-            os.makedirs(upload_folder)
-            
-        # 새 파일들과 새 첨부파일 데이터 매칭
-        new_attachments = [a for a in attachment_data if isinstance(a, dict) and a.get('isNew')]
-        print(f"New attachments: {new_attachments}")
-        
-        for i, file in enumerate(files):
-            if file and file.filename and i < len(new_attachments):
-                # 파일명에 타임스탬프 추가하여 중복 방지
-                import time
-                original_filename = sanitize_filename(file.filename, fallback_prefix='upload')
-                timestamp = str(int(time.time()))
-                name, ext = os.path.splitext(original_filename)
-                unique_filename = f"{name}_{timestamp}{ext}"
-                file_path = os.path.join(upload_folder, unique_filename)
-
-                print(f"Saving file: {original_filename} as {unique_filename}")
-                file.save(file_path)
-
-                attachment_info = new_attachments[i]
-                cursor.execute("""
-                    INSERT INTO accident_attachments 
-                    (accident_number, file_name, file_path, file_size, description)
-                    VALUES (%s, %s, %s, %s, %s)
-                """, (
-                    accident_number,
-                    original_filename,
-                    file_path,
-                    os.path.getsize(file_path),
-                    attachment_info.get('description', '')
-                ))
-                logging.info(f"첨부파일 추가: {original_filename} - {attachment_info.get('description', '')}")
-        
-        # 커밋 전 확인
-        check_result = cursor.execute("SELECT COUNT(*) FROM accident_attachments WHERE accident_number = %s", (accident_number,)).fetchone()
-        logging.info(f"커밋 전 {accident_number} 사고 첨부파일 개수: {check_result[0]}개")
-        
-        try:
-            conn.commit()
-            logging.info("데이터베이스 커밋 성공")
-            
-            # 커밋 후 다시 확인
-            check_result2 = cursor.execute("SELECT COUNT(*) FROM accident_attachments WHERE accident_number = %s", (accident_number,)).fetchone()
-            logging.info(f"커밋 후 {accident_number} 사고 첨부파일 개수: {check_result2[0]}개")
-            
-            conn.close()
-            
-            # 새로운 연결로 다시 확인
-            logging.info("새 연결로 데이터 지속성 확인...")
-            verify_conn = get_db_connection()
-            verify_result = verify_conn.execute("SELECT COUNT(*) FROM accident_attachments WHERE accident_number = %s", (accident_number,)).fetchone()
-            logging.info(f"새 연결 확인: {accident_number} 사고 첨부파일 개수: {verify_result[0]}개")
-            verify_conn.close()
-            
-            from flask import jsonify
-            return jsonify({"success": True})
-        except Exception as commit_error:
-            print(f"Commit failed: {commit_error}")
-            conn.rollback()
-            conn.close()
-            from flask import jsonify
-            return jsonify({"success": False, "message": f"Commit failed: {str(commit_error)}"})
-        
-    except Exception as e:
-        if conn:
-            try:
-                conn.rollback()
-                conn.close()
-            except:
-                pass
-        from flask import jsonify
-        logging.error(f"사고 업데이트 중 오류 발생: {str(e)}")
-        return jsonify({"success": False, "message": str(e)}), 500
-
-
 
 @app.route("/update-accident", methods=["POST"])
 def update_accident():
@@ -3759,6 +2965,9 @@ def get_partner_attachments(business_number):
 @app.route("/api/auto-upload-partner-files", methods=['POST'])
 def auto_upload_partner_files():
     """협력사 사업자번호에 대한 HTML 파일 자동 생성 및 업로드"""
+    from attachment_storage import copy_source, discard, remove_unreferenced
+    staged = []
+    commit_started = False
     conn = None
     cursor = None
     try:
@@ -3769,7 +2978,7 @@ def auto_upload_partner_files():
 
         if not business_number:
             return jsonify({"error": "business_number is required"}), 400
-        if not file_paths:
+        if not isinstance(file_paths, list) or not file_paths:
             return jsonify({"error": "file_paths is required"}), 400
 
         # 협력사 정보 확인
@@ -3783,8 +2992,6 @@ def auto_upload_partner_files():
 
         uploaded_files = []
         skipped = []  # 업로드 실패한 파일 추적
-        conn = get_db_connection()
-        cursor = conn.cursor()
 
         from timezone_config import get_korean_time, get_korean_time_str
 
@@ -3809,117 +3016,61 @@ def auto_upload_partner_files():
         elif display_input:
             display_single = re.sub(r'[<>:"/\|?*%]', '_', str(display_input)).strip()
 
-        # 기존 파일 삭제 ( 동일 description )
-        deleted_count = 0
-        try:
-            existing_files = cursor.execute(
-                """
-                SELECT file_path FROM partner_attachments
-                WHERE business_number = %s AND description = %s
-                """,
-                (business_number, description_value)
-            ).fetchall()
-
-            for file_row in existing_files:
-                old_file_path = Path(file_row['file_path'])
-                if old_file_path.exists():
-                    try:
-                        old_file_path.unlink()
-                        logging.info(f"Deleted old file: {old_file_path}")
-                    except Exception as exc:
-                        logging.warning(f"Failed to delete old file {old_file_path}: {exc}")
-
-            cursor.execute(
-                """
-                DELETE FROM partner_attachments
-                WHERE business_number = %s AND description = %s
-                """,
-                (business_number, description_value)
-            )
-            conn.commit()
-            deleted_count = len(existing_files)
-        except Exception as exc:
-            logging.error(f"Error deleting old files: {exc}")
-            conn.rollback()
-            deleted_count = 0
-
-        for idx, file_path in enumerate(file_paths):
+        # 모든 원본을 확보한 뒤 동일 협력사·설명의 자료를 한 번에 교체한다.
+        for idx, raw_path in enumerate(file_paths):
             try:
-                file_path = Path(file_path).expanduser().resolve()
-                if not file_path.exists():
-                    logging.warning(f"File not found: {file_path}")
-                    skipped.append(str(file_path))
-                    continue
-
-                original_name = file_path.name
-                safe_name = re.sub(r'[<>:"/\|?*%]', '_', original_name) if original_name else "file"
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                new_filename = f"{business_number}_{timestamp}_{safe_name}"
-                dest_path = upload_folder / new_filename
-
-                shutil.copy2(file_path, dest_path)
-
+                source = Path(raw_path).expanduser().resolve()
+                if not source.is_file():
+                    raise FileNotFoundError(str(source))
+                dest = Path(copy_source(upload_folder, source))
+                staged.append(dest)
                 if display_list:
-                    try:
-                        idx = file_paths.index(str(file_path))
-                    except ValueError:
-                        idx = 0
-                    base_candidate = display_list[idx] if idx < len(display_list) else display_list[-1]
-                elif display_single:
-                    base_candidate = display_single
+                    label = display_list[min(idx, len(display_list) - 1)]
                 else:
-                    base_candidate = description_value
-
-                base_candidate = re.sub(r'[<>:"/\|?*%]', '_', str(base_candidate)).strip() or description_value
-
-                original_ext = Path(base_candidate).suffix
-                fallback_ext = Path(safe_name).suffix or '.html'
-                ext = original_ext or fallback_ext
-
-                if original_ext and base_candidate.lower().endswith(original_ext.lower()):
-                    base_without_ext = base_candidate[:-len(original_ext)]
-                else:
-                    base_without_ext = base_candidate
-
-                base_without_ext = base_without_ext.rstrip('.') or description_value
-                display_name = f"{base_without_ext}{ext}"
-
-                cursor.execute(
-                    """
-                    INSERT INTO partner_attachments
-                    (business_number, file_name, file_path, file_size, upload_date, description)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        business_number,
-                        display_name,
-                        str(dest_path),
-                        dest_path.stat().st_size,
-                        get_korean_time_str(),
-                        description_value,
-                    ),
-                )
-
+                    label = display_single
+                label = (label or description_value).rstrip('.') or description_value
+                display_name = label if Path(label).suffix else label + (source.suffix or '.html')
                 uploaded_files.append({
-                    "original_path": str(file_path),
-                    "uploaded_filename": new_filename,
+                    "original_path": str(source),
+                    "uploaded_filename": dest.name,
                     "display_name": display_name,
-                    "file_size": dest_path.stat().st_size,
+                    "file_size": dest.stat().st_size,
                 })
+            except (OSError, TypeError, ValueError):
+                logging.warning("협력사 자동 자료 복사 실패 (순번 %s)", idx + 1, exc_info=True)
+                skipped.append(str(raw_path))
 
-                logging.info(f"File uploaded: {file_path.name} → {new_filename}")
+        if skipped:
+            return jsonify(success=False, business_number=business_number, description=description_value,
+                           uploaded_files=[], skipped=skipped, deleted_count=0, total_uploaded=0,
+                           total_skipped=len(skipped), message="자료 교체에 실패하여 이전 자료를 유지했습니다."), 400
 
-            except Exception as exc:
-                logging.error(f"Error processing file {file_path}: {exc}")
-                skipped.append(str(file_path))
-                continue
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                       (f"partner-files:{business_number}:{description_value}",))
+        cursor.execute("""
+            DELETE FROM partner_attachments WHERE business_number = %s AND description = %s
+            RETURNING file_path
+        """, (business_number, description_value))
+        previous = [row['file_path'] for row in cursor.fetchall()]
+        deleted_count = len(previous)
+        for dest, info in zip(staged, uploaded_files):
+            cursor.execute("""
+                INSERT INTO partner_attachments
+                    (business_number, file_name, file_path, file_size, upload_date, description)
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (business_number, info["display_name"], str(dest), info["file_size"],
+                  get_korean_time_str(), description_value))
 
+        # 커밋 응답이 유실되면 실제 확정 여부가 불명확하므로 새 파일도 보존한다.
+        commit_started = True
         conn.commit()
-
-        status = 200 if uploaded_files and not skipped else (207 if uploaded_files and skipped else 400)
+        remove_unreferenced(conn, 'partner_attachments', upload_folder, previous,
+                            (info["original_path"] for info in uploaded_files))
 
         return jsonify({
-            "success": bool(uploaded_files),
+            "success": True,
             "business_number": business_number,
             "description": description_value,
             "uploaded_files": uploaded_files,
@@ -3928,21 +3079,20 @@ def auto_upload_partner_files():
             "total_uploaded": len(uploaded_files),
             "total_skipped": len(skipped),
             "message": f"기존 {deleted_count}개 파일 삭제 후 {len(uploaded_files)}개 새 파일 업로드"
-        }), status
+        }), 200
 
     except Exception as exc:
-        logging.error(f"Error in auto_upload_partner_files: {exc}")
-        return jsonify({"error": str(exc)}), 500
+        logging.exception("협력사 자동 자료 교체 실패")
+        if conn:
+            conn.rollback()
+        return jsonify({"success": False, "error": str(exc)}), 500
 
     finally:
-        try:
-            cursor.close()
-        except Exception:
-            pass
-        try:
+        if not commit_started:
+            for path in staged:
+                discard(path)
+        if conn is not None:
             conn.close()
-        except Exception:
-            pass
 
 
 @app.route("/api/accident-columns", methods=["GET"])
@@ -4069,13 +3219,18 @@ def admin_sync_now():
         if not sync_type:
             sync_type = request.form.get('type') or request.args.get('type') or 'all'
         
-        if sync_type == 'master' or sync_type == 'all':
-            maybe_daily_sync_master(force=True)
-        
-        if sync_type == 'content' or sync_type == 'all':
-            maybe_one_time_sync_content(force=True)
-            
-        return jsonify({'success': True, 'message': f'Sync completed ({sync_type})'})
+        if sync_type not in ('master', 'content', 'all'):
+            return jsonify(success=False, message='Unknown sync type'), 400
+        outcomes = {}
+        if sync_type in ('master', 'all'):
+            outcomes['master'] = _daily_master_sync.run(maybe_daily_sync_master, force=True)
+            if outcomes['master'].get('busy'):
+                return jsonify(success=False, message='Master sync already running'), 409
+        if sync_type in ('content', 'all'):
+            outcomes['content'] = maybe_one_time_sync_content(force=True)
+        ok = all(item['success'] for item in outcomes.values())
+        return jsonify(success=ok, results=outcomes,
+                       message='Sync completed' if ok else 'Some sync targets failed'), 200 if ok else 503
     except Exception as e:
         logging.error(f"Manual sync failed: {e}")
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -5339,7 +4494,7 @@ def change_request_register():
     conn = None
     try:
         conn = get_db_connection()
-        request_number = generate_change_request_number(conn)
+        request_number = generate_change_request_number(conn, preview=True)
         
         # 동적 컬럼 설정 가져오기 (딕셔너리로 직접 조회)
         _wa = sql_is_active_true('is_active', conn)
@@ -5370,7 +4525,7 @@ def change_request_register():
         
     except Exception as e:
         logging.error(f"요청번호 생성 중 오류: {e}")
-        request_number = f"{base_number}01"  # 오류 시 기본값
+        request_number = ''
         dynamic_columns = []
     finally:
         if conn:
@@ -6909,18 +6064,14 @@ def reorder_accident_sections():
 @app.route("/api/accident-export")
 def export_accidents_excel():
     """사고 데이터 엑셀 다운로드"""
+    guard = enforce_permission('ACCIDENT_MGT', 'view', response_type='json')
+    if guard:
+        return guard
+    conn = None
     try:
-        import openpyxl
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill
-        import io
+        from controllers.board_exports import workbook_sheet, download_sheet
 
         max_rows = _get_export_row_limit()
-
-        company_name = request.args.get('company_name', '')
-        business_number = request.args.get('business_number', '')
-        accident_date_start = request.args.get('accident_date_start', '')
-        accident_date_end = request.args.get('accident_date_end', '')
 
         conn = get_db_connection()
 
@@ -6961,55 +6112,18 @@ def export_accidents_excel():
         else:
             dynamic_columns = dynamic_columns_all
 
-        query = f"""
-            SELECT * FROM accidents_cache
-            WHERE {sql_is_deleted_false('is_deleted', conn)}
-        """
-        params = []
-
-        if accident_date_start:
-            query += " AND accident_date >= %s"
-            params.append(accident_date_start)
-        if accident_date_end:
-            query += " AND accident_date <= %s"
-            params.append(accident_date_end)
-
-        query += " ORDER BY created_at DESC, accident_number DESC LIMIT %s"
-        params.append(max_rows)
-
-        accidents = conn.execute(query, params).fetchall()
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "사고 현황"
-
-        header_font = Font(bold=True, color="FFFFFF")
-        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-        header_align = Alignment(horizontal="center", vertical="center")
+        accidents = _accident_controller.export_rows(request, conn, max_rows)
+        conn.close()
+        conn = None
 
         headers = ['사고번호', '등록일', '사고명']
         skip_keys = {'accident_number', 'created_at', 'accident_name'}
         custom_columns = [col for col in dynamic_columns if col.get('column_key') not in skip_keys]
         headers.extend([col['column_name'] for col in custom_columns])
 
-        for col_idx, header in enumerate(headers, 1):
-            cell = ws.cell(row=1, column=col_idx, value=header)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-
-        def get_display_value(column_key, code_value):
-            if not code_value or code_value == '':
-                return ''
-            try:
-                options = get_dropdown_options_for_display('accident', column_key)
-                if options:
-                    for option in options:
-                        if option['code'] == code_value:
-                            return option['value']
-                return code_value
-            except Exception:
-                return code_value
+        ws = workbook_sheet("사고 현황", headers)
+        from common_mapping import export_mapper
+        get_display_value = export_mapper("accident", custom_columns, DB_PATH)
 
         def format_date(date_value):
             if not date_value:
@@ -7051,18 +6165,12 @@ def export_accidents_excel():
                 key = col['column_key']
                 value = custom.get(key, rec.get(key, ''))
 
-                if isinstance(value, list):
-                    if col.get('column_type') == 'list':
-                        try:
-                            value = pyjson.dumps(value, ensure_ascii=False) if value else ''
-                        except Exception:
-                            value = ''
-                    else:
-                        value = ''
-                elif isinstance(value, dict):
+                if isinstance(value, dict):
                     value = value.get('name') or str(value)
-                elif col.get('column_type') == 'dropdown' and value:
+                elif col.get('column_type') == 'dropdown':
                     value = get_display_value(key, value)
+                elif isinstance(value, list):
+                    value = pyjson.dumps(value, ensure_ascii=False) if col.get('column_type') == 'list' and value else ''
                 elif col.get('column_type') in ['date', 'datetime'] and value:
                     value = format_date(value)
 
@@ -7071,32 +6179,7 @@ def export_accidents_excel():
 
                 ws.cell(row=row_idx, column=start_col + offset, value=value)
 
-        for column in ws.columns:
-            max_length = 0
-            column_letter = column[0].column_letter
-            for cell in column:
-                try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(str(cell.value))
-                except Exception:
-                    pass
-            adjusted_width = min(max_length + 2, 50)
-            ws.column_dimensions[column_letter].width = adjusted_width
-
-        output = io.BytesIO()
-        wb.save(output)
-        output.seek(0)
-
-        conn.close()
-
-        filename = f"accident_list_{get_korean_time().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-        return send_file(
-            output,
-            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            as_attachment=True,
-            download_name=filename
-        )
+        return download_sheet(ws, "accident_list")
 
     except Exception as e:
         logging.error(f"엑셀 다운로드 중 오류: {e}")
@@ -7104,15 +6187,15 @@ def export_accidents_excel():
         logging.error(traceback.format_exc())
         return jsonify({"success": False, "message": str(e)}), 500
 
+    finally:
+        if conn is not None:
+            conn.close()
+
 # ===== 엑셀 임포트 API =====
 @app.route('/api/accident-import', methods=['POST'])
 def import_accidents():
     try:
         import openpyxl
-        # json already imported globally
-        from datetime import datetime
-        import re
-        
         # 파일 확인
         if 'file' not in request.files:
             return jsonify({"success": False, "message": "파일이 없습니다."}), 400
@@ -7124,1176 +6207,79 @@ def import_accidents():
         if not file.filename.lower().endswith(('.xlsx', '.xls')):
             return jsonify({"success": False, "message": "엑셀 파일만 업로드 가능합니다."}), 400
         
-        # 옵션 확인
-        skip_duplicates = request.form.get('skip_duplicates') == 'on'
-        validate_data = request.form.get('validate_data') == 'on'
-        
-        # 엑셀 파일 읽기
-        wb = openpyxl.load_workbook(file, data_only=True)
-        ws = wb.active
-        
-        # DB 연결
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        
-        # accident_column_config 테이블 확인
-        if not table_exists(conn, 'accident_column_config'):
-            # 테이블이 없으면 빈 리스트로 처리
-            dynamic_columns = []
-            logging.info("accident_columns 테이블이 없어서 동적 컬럼 없이 처리합니다.")
-        else:
-            # 동적 컬럼 조회
-            _wa = sql_is_active_true('is_active', conn)
-            _wd = sql_is_deleted_false('is_deleted', conn)
-            cursor.execute(f"""
-                SELECT column_key, column_name, column_type, dropdown_options
-                FROM accident_column_config 
-                WHERE {_wa} AND {_wd}
-                ORDER BY column_order
-            """)
-            dynamic_columns = cursor.fetchall()
-        
-        # 헤더 매핑 (한글 헤더명 -> DB 컬럼명)
-        # 주의: 사고번호는 자동 생성하므로 매핑에서 제외
-        header_mapping = {
-            '사고명': 'accident_name', 
-            '재해날짜': 'accident_date',
-            '시간': 'accident_time',
-            '사고등급': 'accident_level',
-            '사고분류': 'accident_classification',
-            '재해유형': 'disaster_type',
-            '재해형태': 'disaster_form',
-            '사업장': 'workplace',
-            '건물': 'building',
-            '층': 'floor',
-            '세부위치': 'location_detail',
-            '요일': 'day_of_week',
-            '처리상태': 'processing_status',
-            '조치사항': 'measures',
-            '재발방지대책': 'prevention_measures',
-            '담당부서': 'department',
-            '담당자': 'manager',
-            '완료예정일': 'completion_date',
-            '원인분석': 'cause_analysis',
-            '첨부문서': 'attachment',
-            '발생위치': 'occurrence_location'
+        from repositories.boards.accident_import import import_rows
+        from contextlib import closing
+        actor = {
+            "created_by_login": session.get("user_id") or session.get("loginid"),
+            "created_by_dept_id": session.get("deptid") or session.get("dept_id"),
+            "created_by_dept_name": session.get("deptname") or session.get("dept_name"),
         }
-        
-        # 동적 컬럼 매핑 추가
-        for col in dynamic_columns:
-            header_mapping[col['column_name']] = col['column_key']
-        
-        # 첫 번째 행에서 헤더 읽기
-        headers = []
-        for cell in ws[1]:
-            headers.append(cell.value if cell.value else '')
-        
-        success_count = 0
-        error_count = 0
-        errors = []
-        
-        # 헤더 정보 로그
-        logging.info(f"엑셀 헤더: {headers}")
-        logging.info(f"헤더 매핑: {header_mapping}")
-        
-        # 데이터 행 처리 (2행부터)
-        for row_idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), 2):
-            try:
-                # 빈 행 건너뛰기
-                if not any(row):
-                    continue
-                
-                logging.info(f"처리 중인 행 {row_idx}: {row}")
-                
-                # 데이터 매핑
-                data = {}
-                custom_data = {}
-                
-                for col_idx, cell_value in enumerate(row):
-                    if col_idx >= len(headers):
-                        break
-                        
-                    header = headers[col_idx]
-                    if not header or not cell_value:
-                        continue
-                        
-                    # 문자열로 변환
-                    str_value = str(cell_value).strip()
-                    if not str_value:
-                        continue
-                    
-                    # 헤더 매핑
-                    if header in header_mapping:
-                        db_column = header_mapping[header]
-                        
-                        # 기본 컬럼인지 동적 컬럼인지 확인 (accident_number는 자동 생성하므로 제외)
-                        if db_column in ['accident_name', 'accident_date', 'accident_time', 
-                                       'accident_level', 'accident_classification', 'disaster_type', 'disaster_form',
-                                       'workplace', 'building', 'floor', 'location_detail', 'day_of_week',
-                                       'processing_status', 'measures', 
-                                       'prevention_measures', 'department', 'manager', 'completion_date',
-                                       'cause_analysis', 'attachment', 'occurrence_location']:
-                            data[db_column] = str_value
-                        else:
-                            # 동적 컬럼
-                            custom_data[db_column] = str_value
-                
-                # 사고번호는 항상 자동 생성 (사용자 입력 무시)
-                if data.get('accident_date'):
-                    # 재해날짜를 기준으로 ACCYYMMDD 형식으로 생성
-                    try:
-                        accident_date = data['accident_date']
-                        if isinstance(accident_date, str):
-                            # 날짜 문자열을 파싱
-                            for fmt in ['%Y-%m-%d', '%Y/%m/%d', '%Y.%m.%d']:
-                                try:
-                                    dt = datetime.strptime(accident_date, fmt)
-                                    break
-                                except ValueError:
-                                    continue
-                            else:
-                                # 파싱 실패시 현재 날짜 사용
-                                dt = get_korean_time()
-                        else:
-                            dt = datetime.now()
-                        
-                        # ACCYYMMDD 기본 형식으로 생성
-                        base_number = dt.strftime('ACC%y%m%d')
-                        
-                        # 같은 날짜에 이미 있는 사고 수 확인 (cache 기준)
-                        cursor.execute("""
-                            SELECT COUNT(*) FROM accidents_cache 
-                            WHERE accident_number LIKE %s
-                        """, (base_number + '%',))
-                        count = cursor.fetchone()[0]
-                        
-                        # 일련번호 추가 (01, 02, 03...)
-                        sequence = str(count + 1).zfill(2)
-                        data['accident_number'] = base_number + sequence
-                        
-                    except Exception as e:
-                        # 오류 발생시 기본 자동 생성 방식 사용
-                        data['accident_number'] = generate_manual_accident_number(cursor)
-                else:
-                    # 재해날짜가 없으면 기본 자동 생성 방식 사용
-                    data['accident_number'] = generate_manual_accident_number(cursor)
-                
-                # 중복 확인 (cache 기준)
-                if skip_duplicates and data.get('accident_number'):
-                    try:
-                        cursor.execute("SELECT COUNT(*) FROM accidents_cache WHERE accident_number = %s", (data['accident_number'],))
-                        if (cursor.fetchone() or [0])[0] > 0:
-                            continue
-                    except Exception:
-                        pass
-                
-                # 날짜 형식 처리 - 간단화
-                if data.get('accident_date'):
-                    date_str = str(data['accident_date']).strip()
-                    if date_str and date_str != 'None':
-                        data['accident_date'] = date_str
-                    else:
-                        # 날짜가 없으면 오늘 날짜로 설정
-                        data['accident_date'] = get_korean_time().strftime('%Y-%m-%d')
-                
-                logging.info(f"매핑된 데이터: {data}")
-                logging.info(f"동적 컬럼 데이터: {custom_data}")
-                
-                # 최소 필수 데이터 확인
-                if not data.get('accident_number'):
-                    logging.error(f"행 {row_idx}: 사고번호가 생성되지 않음")
-                    continue
-                
-                # DB 저장 - SOT: accidents_cache
-                try:
-                    # 표준 키 정규화
-                    accident_grade = data.pop('accident_level', None)
-                    major_category = data.pop('accident_classification', None)
-                    injury_type = data.pop('disaster_type', None)
-                    injury_form = data.pop('disaster_form', None)
-
-                    top = {
-                        'accident_number': data.get('accident_number'),
-                        'accident_name': data.get('accident_name', ''),
-                        'workplace': data.get('workplace', ''),
-                        'accident_grade': accident_grade or data.get('accident_grade', ''),
-                        'major_category': major_category or data.get('major_category', ''),
-                        'injury_form': injury_form or data.get('injury_form', ''),
-                        'injury_type': injury_type or data.get('injury_type', ''),
-                        'accident_date': data.get('accident_date', get_korean_time().strftime('%Y-%m-%d')),
-                        'day_of_week': data.get('day_of_week', ''),
-                        'report_date': data.get('accident_date', get_korean_time().strftime('%Y-%m-%d')),
-                        'created_at': get_korean_time().strftime('%Y-%m-%d'),
-                        'building': data.get('building', ''),
-                        'floor': data.get('floor', ''),
-                        'location_category': data.get('location_category', ''),
-                        'location_detail': data.get('location_detail', ''),
-                    }
-
-                    # 나머지 키는 custom_data에 병합
-                    extra = {k: v for k, v in data.items() if k not in top}
-                    # 기존 dynamic custom_data와 합치기
-                    full_custom = {}
-                    full_custom.update(extra)
-                    full_custom.update(custom_data)
-
-                    cursor.execute(
-                        """
-                        INSERT INTO accidents_cache (
-                            accident_number,
-                            accident_name,
-                            workplace,
-                            accident_grade,
-                            major_category,
-                            injury_form,
-                            injury_type,
-                            accident_date,
-                            day_of_week,
-                            report_date,
-                            created_at,
-                            building,
-                            floor,
-                            location_category,
-                            location_detail,
-                            custom_data
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                        """,
-                        (
-                            top['accident_number'],
-                            top['accident_name'],
-                            top['workplace'],
-                            top['accident_grade'],
-                            top['major_category'],
-                            top['injury_form'],
-                            top['injury_type'],
-                            top['accident_date'],
-                            top['day_of_week'],
-                            top['report_date'],
-                            top['created_at'],
-                            top['building'],
-                            top['floor'],
-                            top['location_category'],
-                            top['location_detail'],
-                            full_custom,
-                        )
-                    )
-
-                except Exception as sql_error:
-                    logging.error(f"accidents_cache INSERT 오류: {sql_error}")
-                    raise sql_error
-                
-                success_count += 1
-                
-            except Exception as e:
-                error_count += 1
-                errors.append(f"행 {row_idx}: {str(e)}")
-                continue
-        
-        conn.commit()
-        conn.close()
-        
-        result = {
-            "success": True,
-            "success_count": success_count,
-            "error_count": error_count
-        }
-        
-        if errors:
-            result["errors"] = errors[:10]  # 최대 10개 오류만 반환
-            
+        with closing(openpyxl.load_workbook(file, data_only=True, read_only=True)) as wb:
+            with get_db_connection() as conn:
+                result = import_rows(conn, wb.active, request.form, actor)
         return jsonify(result)
-        
-    except Exception as e:
-        logging.error(f"엑셀 임포트 중 오류: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
-        return jsonify({"success": False, "message": str(e)}), 500
+    except ValueError as exc:
+        return jsonify(success=False, message=str(exc)), 400
+    except Exception:
+        logging.exception("사고 엑셀 등록 실패")
+        return jsonify(success=False, message="엑셀 등록 내역을 확인해 주세요."), 500
+
 
 # ===== Follow SOP 엑셀 다운로드 API =====
+@app.route('/api/subcontract-approval/export')
+def export_subcontract_approval_excel():
+    return export_follow_sop_excel("subcontract_approval")
+
+
+@app.route('/api/subcontract-report/export')
+def export_subcontract_report_excel():
+    return export_follow_sop_excel("subcontract_report")
+
+
+@app.route('/api/follow-sop/export')
 @app.route('/api/follow-sop-export')
-def export_follow_sop_excel():
-    """Follow SOP 데이터 엑셀 다운로드"""
-    try:
-        import openpyxl
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill
-        import io
-
-        max_rows = _get_export_row_limit()
-
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        section_sql = f"""
-            SELECT section_key, section_name, section_order
-            FROM follow_sop_sections
-            WHERE {sql_is_active_true('is_active', conn)}
-              AND {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY section_order
-        """
-        try:
-            cursor.execute(section_sql)
-            sections = [dict(row) for row in cursor.fetchall()]
-        except Exception:
-            sections = []
-
-        where_c_active = sql_is_active_true('is_active', conn)
-        where_c_notdel = sql_is_deleted_false('is_deleted', conn)
-        cursor.execute(f"""
-            SELECT * FROM follow_sop_column_config
-            WHERE {where_c_active}
-              AND {where_c_notdel}
-            ORDER BY column_order
-        """)
-        dynamic_columns_all = [dict(row) for row in cursor.fetchall()]
-
-        dynamic_columns = []
-        if sections:
-            for section in sections:
-                section_columns = [col for col in dynamic_columns_all if col.get('tab') == section['section_key']]
-                dynamic_columns.extend(section_columns)
-            no_section_columns = [
-                col for col in dynamic_columns_all
-                if not col.get('tab') or not any(s['section_key'] == col.get('tab') for s in sections)
-            ]
-            dynamic_columns.extend(no_section_columns)
-        else:
-            dynamic_columns = dynamic_columns_all
-
-        data_sql = f"""
-            SELECT * FROM follow_sop
-            WHERE {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY created_at DESC
-            LIMIT %s
-        """
-        cursor.execute(data_sql, [max_rows])
-        data = [dict(row) for row in cursor.fetchall()]
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Follow SOP"
-
-        header_font = Font(bold=True, color="FFFFFF")
-        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-        header_align = Alignment(horizontal="center", vertical="center")
-
-        col_idx = 1
-        basic_headers = ['점검번호', '등록일', '작성자']
-        for header in basic_headers:
-            cell = ws.cell(row=1, column=col_idx, value=header)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-            col_idx += 1
-
-        def _expand_scoring_columns(_cols):
-            out = []
-            import json as _json
-            for c in _cols:
-                if c.get('column_type') == 'scoring':
-                    sc = c.get('scoring_config')
-                    if sc and isinstance(sc, str):
-                        try:
-                            sc = _json.loads(sc)
-                        except Exception:
-                            sc = {}
-                    items = (sc or {}).get('items') or []
-                    for it in items:
-                        iid = it.get('id')
-                        label = it.get('label') or iid
-                        if not iid:
-                            continue
-                        out.append({
-                            'column_key': f"{c['column_key']}__{iid}",
-                            'column_name': f"{c.get('column_name', c.get('column_key'))} - {label}",
-                            'column_type': 'number',
-                            '_virtual': 1,
-                            '_source_scoring_key': c['column_key'],
-                            '_source_item_id': iid
-                        })
-                else:
-                    out.append(dict(c))
-            return out
-
-        dyn_cols_list = [dict(x) for x in dynamic_columns]
-        expanded_columns = _expand_scoring_columns(dyn_cols_list)
-
-        import json as _json
-        scoring_cols = [dict(c) for c in dyn_cols_list if dict(c).get('column_type') == 'scoring']
-
-        for col in expanded_columns:
-            cell = ws.cell(row=1, column=col_idx, value=col['column_name'])
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-            col_idx += 1
-
-        def _map_value(col, value):
-            if isinstance(value, dict):
-                return value.get('name') or str(value)
-            if col.get('column_type') == 'list' and isinstance(value, list):
-                if not value:
-                    return ''
-                try:
-                    return json.dumps(value, ensure_ascii=False)
-                except Exception:
-                    return str(value)
-            if col.get('column_type') == 'dropdown' and value:
-                opts = get_dropdown_options_for_display('follow_sop', col['column_key'])
-                if opts:
-                    for opt in opts:
-                        if opt['code'] == value:
-                            return opt['value']
-            return value
-
-        for row_idx, row in enumerate(data, 2):
-            row_dict = dict(row)
-            col_idx = 1
-
-            ws.cell(row=row_idx, column=col_idx, value=row_dict.get('work_req_no', ''))
-            col_idx += 1
-            ws.cell(row=row_idx, column=col_idx, value=row_dict.get('created_at', ''))
-            col_idx += 1
-            ws.cell(row=row_idx, column=col_idx, value=row_dict.get('created_by', ''))
-            col_idx += 1
-
-            custom_data = row_dict.get('custom_data', {})
-            if not isinstance(custom_data, dict):
-                try:
-                    custom_data = _json.loads(custom_data) if custom_data else {}
-                except Exception:
-                    custom_data = {}
-
-            for col in expanded_columns:
-                if col.get('_virtual') == 1:
-                    src = col.get('_source_scoring_key')
-                    iid = col.get('_source_item_id')
-                    group_obj = custom_data.get(src, {})
-                    if isinstance(group_obj, str):
-                        try:
-                            group_obj = _json.loads(group_obj)
-                        except Exception:
-                            group_obj = {}
-                    v = 0
-                    if isinstance(group_obj, dict):
-                        v = group_obj.get(iid, 0)
-                    ws.cell(row=row_idx, column=col_idx, value=v)
-                else:
-                    if col.get('column_type') == 'score_total':
-                        try:
-                            conf = col.get('scoring_config')
-                            if conf and isinstance(conf, str):
-                                try:
-                                    conf = _json.loads(conf)
-                                except Exception:
-                                    conf = {}
-                            base = (conf or {}).get('base_score', 100)
-                            include_keys = (conf or {}).get('include_keys') or []
-                            total_key = (conf or {}).get('total_key') or 'default'
-                            total = base
-                            if include_keys:
-                                for key in include_keys:
-                                    sc_col = next((c for c in scoring_cols if c.get('column_key') == key), None)
-                                    if not sc_col:
-                                        continue
-                                    sconf = sc_col.get('scoring_config')
-                                    if sconf and isinstance(sconf, str):
-                                        try:
-                                            sconf = _json.loads(sconf)
-                                        except Exception:
-                                            sconf = {}
-                                    if ((sconf or {}).get('total_key') or 'default') != total_key:
-                                        continue
-                                    items_cfg = (sconf or {}).get('items') or []
-                                    group_obj = custom_data.get(sc_col.get('column_key'), {})
-                                    if isinstance(group_obj, str):
-                                        try:
-                                            group_obj = _json.loads(group_obj)
-                                        except Exception:
-                                            group_obj = {}
-                                    for it in items_cfg:
-                                        iid = it.get('id')
-                                        delta = float(it.get('per_unit_delta') or 0)
-                                        cnt = 0
-                                        if isinstance(group_obj, dict) and iid in group_obj:
-                                            try:
-                                                cnt = int(group_obj.get(iid) or 0)
-                                            except Exception:
-                                                cnt = 0
-                                        total += cnt * delta
-                            ws.cell(row=row_idx, column=col_idx, value=total)
-                        except Exception:
-                            ws.cell(row=row_idx, column=col_idx, value='')
-                    else:
-                        v = custom_data.get(col['column_key'], '')
-                        ws.cell(row=row_idx, column=col_idx, value=_map_value(col, v))
-                col_idx += 1
-
-        for column in ws.columns:
-            max_length = 0
-            column_letter = column[0].column_letter
-            for cell in column:
-                try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(str(cell.value))
-                except Exception:
-                    pass
-            adjusted_width = min((max_length + 2) * 1.2, 50)
-            ws.column_dimensions[column_letter].width = adjusted_width
-
-        output = io.BytesIO()
-        wb.save(output)
-        output.seek(0)
-
-        filename = f"follow_sop_{get_korean_time().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-        conn.close()
-
-        return send_file(
-            output,
-            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            as_attachment=True,
-            download_name=filename
-        )
-
-    except Exception as e:
-        import traceback
-        logging.error(f"Follow SOP 엑셀 다운로드 중 오류: {e}")
-        logging.error(traceback.format_exc())
-        if conn:
-            conn.close()
-        return jsonify({"success": False, "message": str(e)}), 500
+def export_follow_sop_excel(board="follow_sop"):
+    from controllers.board_exports import export_dynamic_board
+    return export_dynamic_board(
+        EXPORT_CONTROLLERS[board], request, _get_export_row_limit(), DB_PATH, enforce_permission
+    )
 
 # ===== Safe Workplace 엑셀 다운로드 API =====
 @app.route('/api/safe-workplace-export')
 def export_safe_workplace_excel():
-    """Safe Workplace 데이터 엑셀 다운로드"""
-    try:
-        import openpyxl
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill
-        import io
-
-        max_rows = _get_export_row_limit()
-
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        section_sql = f"""
-            SELECT section_key, section_name, section_order
-            FROM safe_workplace_sections
-            WHERE {sql_is_active_true('is_active', conn)}
-              AND {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY section_order
-        """
-        try:
-            cursor.execute(section_sql)
-            sections = [dict(row) for row in cursor.fetchall()]
-        except Exception:
-            sections = []
-
-        where_c_active = sql_is_active_true('is_active', conn)
-        where_c_notdel = sql_is_deleted_false('is_deleted', conn)
-        cursor.execute(f"""
-            SELECT * FROM safe_workplace_column_config
-            WHERE {where_c_active}
-              AND {where_c_notdel}
-            ORDER BY column_order
-        """)
-        dynamic_columns_all = [dict(row) for row in cursor.fetchall()]
-
-        dynamic_columns = []
-        if sections:
-            for section in sections:
-                section_columns = [col for col in dynamic_columns_all if col.get('tab') == section['section_key']]
-                dynamic_columns.extend(section_columns)
-            no_section_columns = [
-                col for col in dynamic_columns_all
-                if not col.get('tab') or not any(s['section_key'] == col.get('tab') for s in sections)
-            ]
-            dynamic_columns.extend(no_section_columns)
-        else:
-            dynamic_columns = dynamic_columns_all
-
-        import json as _json
-
-        def _expand_scoring_columns(_cols):
-            expanded = []
-            for c in _cols:
-                if c.get('column_type') == 'scoring':
-                    sc = c.get('scoring_config')
-                    if sc and isinstance(sc, str):
-                        try:
-                            sc = _json.loads(sc)
-                        except Exception:
-                            sc = {}
-                    items = (sc or {}).get('items') or []
-                    for it in items:
-                        iid = it.get('id')
-                        label = it.get('label') or iid
-                        if not iid:
-                            continue
-                        expanded.append({
-                            'column_key': f"{c['column_key']}__{iid}",
-                            'column_name': f"{c.get('column_name', c.get('column_key'))} - {label}",
-                            'column_type': 'number',
-                            '_virtual': 1,
-                            '_source_scoring_key': c['column_key'],
-                            '_source_item_id': iid,
-                        })
-                else:
-                    expanded.append(dict(c))
-            return expanded
-
-        dyn_cols_list = [dict(x) for x in dynamic_columns]
-        expanded_columns = _expand_scoring_columns(dyn_cols_list)
-        scoring_cols = [dict(c) for c in dyn_cols_list if dict(c).get('column_type') == 'scoring']
-
-        data_sql = f"""
-            SELECT * FROM safe_workplace
-            WHERE {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY created_at DESC
-            LIMIT %s
-        """
-        cursor.execute(data_sql, [max_rows])
-        data = [dict(row) for row in cursor.fetchall()]
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Safe Workplace"
-
-        header_font = Font(bold=True, color="FFFFFF")
-        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-        header_align = Alignment(horizontal="center", vertical="center")
-
-        headers = ['점검번호', '등록일', '작성자'] + [col['column_name'] for col in expanded_columns]
-        for col_idx, header in enumerate(headers, 1):
-            cell = ws.cell(row=1, column=col_idx, value=header)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-
-        dropdown_cache: Dict[str, Optional[List[Dict[str, Any]]]] = {}
-
-        def _map_dropdown_value(column_key: str, raw_value: Any) -> Any:
-            if raw_value in (None, ''):
-                return ''
-            opts = dropdown_cache.get(column_key)
-            if opts is None:
-                opts = get_dropdown_options_for_display('safe_workplace', column_key)
-                dropdown_cache[column_key] = opts
-            if opts:
-                for opt in opts:
-                    if opt.get('code') == raw_value:
-                        return opt.get('value', raw_value)
-            return raw_value
-
-        def _map_value(col: Dict[str, Any], value: Any) -> Any:
-            if isinstance(value, dict):
-                return value.get('name') or str(value)
-            if isinstance(value, list):
-                if not value:
-                    return ''
-                if col.get('column_type') == 'dropdown':
-                    mapped_list = [_map_dropdown_value(col['column_key'], item) for item in value]
-                    return ', '.join(str(item) for item in mapped_list if item not in (None, ''))
-                try:
-                    return json.dumps(value, ensure_ascii=False)
-                except Exception:
-                    return str(value)
-            if col.get('column_type') == 'dropdown' and value not in (None, ''):
-                return _map_dropdown_value(col['column_key'], value)
-            return value if value is not None else ''
-
-        for row_idx, row in enumerate(data, 2):
-            row_dict = dict(row)
-
-            ws.cell(row=row_idx, column=1, value=row_dict.get('safeplace_no', ''))
-            ws.cell(row=row_idx, column=2, value=row_dict.get('created_at', ''))
-            ws.cell(row=row_idx, column=3, value=row_dict.get('created_by', ''))
-
-            custom_data = row_dict.get('custom_data', {})
-            if not isinstance(custom_data, dict):
-                try:
-                    custom_data = _json.loads(custom_data) if custom_data else {}
-                except Exception:
-                    custom_data = {}
-
-            start_col = 4
-            for offset, col in enumerate(expanded_columns):
-                if col.get('_virtual') == 1:
-                    src = col.get('_source_scoring_key')
-                    iid = col.get('_source_item_id')
-                    group_obj = custom_data.get(src, {})
-                    if isinstance(group_obj, str):
-                        try:
-                            group_obj = _json.loads(group_obj)
-                        except Exception:
-                            group_obj = {}
-                    value = 0
-                    if isinstance(group_obj, dict):
-                        value = group_obj.get(iid, 0)
-                    ws.cell(row=row_idx, column=start_col + offset, value=value)
-                elif col.get('column_type') == 'score_total':
-                    try:
-                        conf = col.get('scoring_config')
-                        if conf and isinstance(conf, str):
-                            conf = _json.loads(conf)
-                        base = (conf or {}).get('base_score', 100)
-                        include_keys = (conf or {}).get('include_keys') or []
-                        total = base
-                        if include_keys:
-                            for key in include_keys:
-                                sc_col = next((c for c in scoring_cols if c.get('column_key') == key), None)
-                                if not sc_col:
-                                    continue
-                                sconf = sc_col.get('scoring_config')
-                                if sconf and isinstance(sconf, str):
-                                    try:
-                                        sconf = _json.loads(sconf)
-                                    except Exception:
-                                        sconf = {}
-                                items_cfg = (sconf or {}).get('items') or []
-                                group_obj = custom_data.get(key, {})
-                                if isinstance(group_obj, str):
-                                    try:
-                                        group_obj = _json.loads(group_obj)
-                                    except Exception:
-                                        group_obj = {}
-                                for it in items_cfg:
-                                    iid = it.get('id')
-                                    delta = float(it.get('per_unit_delta') or 0)
-                                    cnt = 0
-                                    if isinstance(group_obj, dict) and iid in group_obj:
-                                        try:
-                                            cnt = int(group_obj.get(iid) or 0)
-                                        except Exception:
-                                            cnt = 0
-                                    total += cnt * delta
-                        ws.cell(row=row_idx, column=start_col + offset, value=total)
-                    except Exception:
-                        ws.cell(row=row_idx, column=start_col + offset, value='')
-                else:
-                    ws.cell(
-                        row=row_idx,
-                        column=start_col + offset,
-                        value=_map_value(col, custom_data.get(col['column_key'], ''))
-                    )
-
-        for column in ws.columns:
-            max_length = 0
-            column_letter = column[0].column_letter
-            for cell in column:
-                try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(str(cell.value))
-                except Exception:
-                    pass
-            adjusted_width = min((max_length + 2) * 1.2, 50)
-            ws.column_dimensions[column_letter].width = adjusted_width
-
-        output = io.BytesIO()
-        wb.save(output)
-        output.seek(0)
-
-        filename = f"safe_workplace_{get_korean_time().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-        conn.close()
-
-        return send_file(
-            output,
-            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            as_attachment=True,
-            download_name=filename
-        )
-
-    except Exception as e:
-        import traceback
-        logging.error(f"Safe Workplace 엑셀 다운로드 중 오류: {e}")
-        logging.error(traceback.format_exc())
-        if conn:
-            conn.close()
-        return jsonify({"success": False, "message": str(e)}), 500
+    from controllers.board_exports import export_dynamic_board
+    return export_dynamic_board(
+        EXPORT_CONTROLLERS["safe_workplace"], request, _get_export_row_limit(), DB_PATH, enforce_permission
+    )
 
 # ===== Full Process 엑셀 다운로드 API =====
 @app.route('/api/full-process-export')
 def export_full_process_excel():
-    """Full Process 데이터 엑셀 다운로드"""
-    try:
-        import openpyxl
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill
-        import io
-
-        max_rows = _get_export_row_limit()
-
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        section_sql = f"""
-            SELECT section_key, section_name, section_order
-            FROM full_process_sections
-            WHERE {sql_is_active_true('is_active', conn)}
-              AND {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY section_order
-        """
-        try:
-            cursor.execute(section_sql)
-            sections = [dict(row) for row in cursor.fetchall()]
-        except Exception:
-            sections = []
-
-        where_c_active = sql_is_active_true('is_active', conn)
-        where_c_notdel = sql_is_deleted_false('is_deleted', conn)
-        dyn_sql = f"""
-            SELECT * FROM full_process_column_config
-            WHERE {where_c_active}
-              AND {where_c_notdel}
-            ORDER BY column_order
-        """
-        cursor.execute(dyn_sql)
-        dynamic_columns_all = [dict(row) for row in cursor.fetchall()]
-
-        dynamic_columns = []
-        if sections:
-            for section in sections:
-                section_columns = [col for col in dynamic_columns_all if col.get('tab') == section['section_key']]
-                dynamic_columns.extend(section_columns)
-            no_section_columns = [
-                col for col in dynamic_columns_all
-                if not col.get('tab') or not any(s['section_key'] == col.get('tab') for s in sections)
-            ]
-            dynamic_columns.extend(no_section_columns)
-        else:
-            dynamic_columns = dynamic_columns_all
-
-        data_sql = f"""
-            SELECT * FROM full_process
-            WHERE {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY created_at DESC
-            LIMIT %s
-        """
-        cursor.execute(data_sql, [max_rows])
-        data = [dict(row) for row in cursor.fetchall()]
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Full Process"
-
-        header_font = Font(bold=True, color="FFFFFF")
-        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-        header_align = Alignment(horizontal="center", vertical="center")
-
-        col_idx = 1
-        basic_headers = ['프로세스 번호', '작성일', '작성자']
-        for header in basic_headers:
-            cell = ws.cell(row=1, column=col_idx, value=header)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-            col_idx += 1
-
-        import json as _json
-
-        def _expand_scoring_columns(_cols):
-            out = []
-            for c in _cols:
-                if c.get('column_type') == 'scoring':
-                    sc = c.get('scoring_config')
-                    if sc and isinstance(sc, str):
-                        try:
-                            sc = _json.loads(sc)
-                        except Exception:
-                            sc = {}
-                    items = (sc or {}).get('items') or []
-                    for it in items:
-                        iid = it.get('id')
-                        label = it.get('label') or iid
-                        if not iid:
-                            continue
-                        out.append({
-                            'column_key': f"{c['column_key']}__{iid}",
-                            'column_name': f"{c.get('column_name', c.get('column_key'))} - {label}",
-                            'column_type': 'number',
-                            '_virtual': 1,
-                            '_source_scoring_key': c['column_key'],
-                            '_source_item_id': iid
-                        })
-                else:
-                    out.append(dict(c))
-            return out
-
-        dyn_cols_list = [dict(x) for x in dynamic_columns]
-        expanded_columns = _expand_scoring_columns(dyn_cols_list)
-        scoring_cols = [dict(c) for c in dyn_cols_list if dict(c).get('column_type') == 'scoring']
-
-        for col in expanded_columns:
-            cell = ws.cell(row=1, column=col_idx, value=col['column_name'])
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-            col_idx += 1
-
-        def _map_value(col, value):
-            if isinstance(value, dict):
-                return value.get('name', str(value))
-            if col.get('column_type') == 'list' and isinstance(value, list):
-                if not value:
-                    return ''
-                try:
-                    return json.dumps(value, ensure_ascii=False)
-                except Exception:
-                    return str(value)
-            if col.get('column_type') == 'dropdown' and value:
-                opts = get_dropdown_options_for_display('full_process', col['column_key'])
-                if opts:
-                    for opt in opts:
-                        if opt['code'] == value:
-                            return opt['value']
-            return value
-
-        for row_idx, row in enumerate(data, 2):
-            row_dict = dict(row)
-            col_idx = 1
-
-            ws.cell(row=row_idx, column=col_idx, value=row_dict.get('fullprocess_number', ''))
-            col_idx += 1
-            ws.cell(row=row_idx, column=col_idx, value=row_dict.get('created_at', ''))
-            col_idx += 1
-            ws.cell(row=row_idx, column=col_idx, value=row_dict.get('created_by', ''))
-            col_idx += 1
-
-            custom_data = row_dict.get('custom_data', {})
-            if not isinstance(custom_data, dict):
-                try:
-                    custom_data = _json.loads(custom_data) if custom_data else {}
-                except Exception:
-                    custom_data = {}
-
-            for col in expanded_columns:
-                if col.get('_virtual') == 1:
-                    src = col.get('_source_scoring_key')
-                    iid = col.get('_source_item_id')
-                    group_obj = custom_data.get(src, {})
-                    if isinstance(group_obj, str):
-                        try:
-                            group_obj = _json.loads(group_obj)
-                        except Exception:
-                            group_obj = {}
-                    v = 0
-                    if isinstance(group_obj, dict):
-                        v = group_obj.get(iid, 0)
-                    ws.cell(row=row_idx, column=col_idx, value=v)
-                else:
-                    if col.get('column_type') == 'score_total':
-                        try:
-                            conf = col.get('scoring_config')
-                            if conf and isinstance(conf, str):
-                                try:
-                                    conf = _json.loads(conf)
-                                except Exception:
-                                    conf = {}
-                            base = (conf or {}).get('base_score', 100)
-                            include_keys = (conf or {}).get('include_keys') or []
-                            total_key = (conf or {}).get('total_key') or 'default'
-                            total = base
-                            if include_keys:
-                                for key in include_keys:
-                                    sc_col = next((c for c in scoring_cols if c.get('column_key') == key), None)
-                                    if not sc_col:
-                                        continue
-                                    sconf = sc_col.get('scoring_config')
-                                    if sconf and isinstance(sconf, str):
-                                        try:
-                                            sconf = _json.loads(sconf)
-                                        except Exception:
-                                            sconf = {}
-                                    items_cfg = (sconf or {}).get('items') or []
-                                    group_obj = custom_data.get(key, {})
-                                    if isinstance(group_obj, str):
-                                        try:
-                                            group_obj = _json.loads(group_obj)
-                                        except Exception:
-                                            group_obj = {}
-                                    for it in items_cfg:
-                                        iid = it.get('id')
-                                        delta = float(it.get('per_unit_delta') or 0)
-                                        cnt = 0
-                                        if isinstance(group_obj, dict) and iid in group_obj:
-                                            try:
-                                                cnt = int(group_obj.get(iid) or 0)
-                                            except Exception:
-                                                cnt = 0
-                                        total += cnt * delta
-                            else:
-                                for sc_col in scoring_cols:
-                                    sconf = sc_col.get('scoring_config')
-                                    if sconf and isinstance(sconf, str):
-                                        try:
-                                            sconf = _json.loads(sconf)
-                                        except Exception:
-                                            sconf = {}
-                                    if ((sconf or {}).get('total_key') or 'default') != total_key:
-                                        continue
-                                    items_cfg = (sconf or {}).get('items') or []
-                                    group_obj = custom_data.get(sc_col.get('column_key'), {})
-                                    if isinstance(group_obj, str):
-                                        try:
-                                            group_obj = _json.loads(group_obj)
-                                        except Exception:
-                                            group_obj = {}
-                                    for it in items_cfg:
-                                        iid = it.get('id')
-                                        delta = float(it.get('per_unit_delta') or 0)
-                                        cnt = 0
-                                        if isinstance(group_obj, dict) and iid in group_obj:
-                                            try:
-                                                cnt = int(group_obj.get(iid) or 0)
-                                            except Exception:
-                                                cnt = 0
-                                        total += cnt * delta
-                            ws.cell(row=row_idx, column=col_idx, value=total)
-                        except Exception:
-                            ws.cell(row=row_idx, column=col_idx, value='')
-                    else:
-                        v = custom_data.get(col['column_key'], '')
-                        ws.cell(row=row_idx, column=col_idx, value=_map_value(col, v))
-                col_idx += 1
-
-        for column in ws.columns:
-            max_length = 0
-            column_letter = column[0].column_letter
-            for cell in column:
-                try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(str(cell.value))
-                except Exception:
-                    pass
-            adjusted_width = min((max_length + 2) * 1.2, 50)
-            ws.column_dimensions[column_letter].width = adjusted_width
-
-        output = io.BytesIO()
-        wb.save(output)
-        output.seek(0)
-
-        filename = f"full_process_{get_korean_time().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-        conn.close()
-
-        return send_file(
-            output,
-            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            as_attachment=True,
-            download_name=filename
-        )
-
-    except Exception as e:
-        import traceback
-        logging.error(f"Full Process 엑셀 다운로드 중 오류: {e}")
-        logging.error(traceback.format_exc())
-        if conn:
-            conn.close()
-        return jsonify({"success": False, "message": str(e)}), 500
+    from controllers.board_exports import export_dynamic_board
+    return export_dynamic_board(
+        EXPORT_CONTROLLERS["full_process"], request, _get_export_row_limit(), DB_PATH, enforce_permission
+    )
 
 # ===== Safety Instruction 엑셀 다운로드 API =====
 @app.route('/api/safety-instruction-export')
 def export_safety_instruction_excel():
     """Safety Instruction 데이터 엑셀 다운로드"""
     try:
-        import openpyxl
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill
-        import io
+        from controllers.board_exports import workbook_sheet, download_sheet, select_for_export
 
         max_rows = _get_export_row_limit()
 
-        conn = get_db_connection()
-        cursor = conn.cursor()
+        board = "safety_instruction"
+        guard = enforce_permission(board.upper(), 'view', response_type='json')
+        if guard:
+            return guard
+        controller = _safety_instruction_controller
+        dynamic_columns, total, data = select_for_export(controller, request, max_rows)
 
-        section_sql = f"""
-            SELECT section_key, section_name, section_order
-            FROM safety_instruction_sections
-            WHERE {sql_is_active_true('is_active', conn)}
-              AND {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY section_order
-        """
-        try:
-            cursor.execute(section_sql)
-            sections = [dict(row) for row in cursor.fetchall()]
-        except Exception:
-            try:
-                section_sql = f"""
-                    SELECT section_key, section_name, section_order
-                    FROM section_config
-                    WHERE board_type = 'safety_instruction'
-                      AND {sql_is_active_true('is_active', conn)}
-                      AND {sql_is_deleted_false('is_deleted', conn)}
-                    ORDER BY section_order
-                """
-                cursor.execute(section_sql)
-                sections = [dict(row) for row in cursor.fetchall()]
-            except Exception:
-                sections = []
-
-        where_c_active = sql_is_active_true('is_active', conn)
-        where_c_notdel = sql_is_deleted_false('is_deleted', conn)
-        dyn_sql = f"""
-            SELECT * FROM safety_instruction_column_config
-            WHERE {where_c_active}
-              AND {where_c_notdel}
-            ORDER BY column_order
-        """
-        cursor.execute(dyn_sql)
-        dynamic_columns_all = [dict(row) for row in cursor.fetchall()]
-
-        dynamic_columns = []
-        if sections:
-            for section in sections:
-                section_columns = [col for col in dynamic_columns_all if col.get('tab') == section['section_key']]
-                dynamic_columns.extend(section_columns)
-            no_section_columns = [
-                col for col in dynamic_columns_all
-                if not col.get('tab') or not any(s['section_key'] == col.get('tab') for s in sections)
-            ]
-            dynamic_columns.extend(no_section_columns)
-        else:
-            dynamic_columns = dynamic_columns_all
-
-        data_sql = f"""
-            SELECT * FROM safety_instructions
-            WHERE {sql_is_deleted_false('is_deleted', conn)}
-            ORDER BY created_at DESC, issue_number DESC
-            LIMIT %s
-        """
-        cursor.execute(data_sql, [max_rows])
-        data = [dict(row) for row in cursor.fetchall()]
-
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "Safety Instructions"
-
-        header_font = Font(bold=True, color="FFFFFF")
-        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-        header_align = Alignment(horizontal="center", vertical="center")
-
-        col_idx = 1
         basic_headers = ['발부번호', '발부자', '위반일자', '징계일자', '피징계자']
-        for header in basic_headers:
-            cell = ws.cell(row=1, column=col_idx, value=header)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-            col_idx += 1
-
         basic_column_keys = ['issue_number', 'issuer', 'violation_date', 'discipline_date', 'disciplined_person']
-        for col in dynamic_columns:
-            if col['column_key'] not in basic_column_keys:
-                cell = ws.cell(row=1, column=col_idx, value=col['column_name'])
-                cell.font = header_font
-                cell.fill = header_fill
-                cell.alignment = header_align
-                col_idx += 1
-
+        basic_headers.extend(col['column_name'] for col in dynamic_columns if col['column_key'] not in basic_column_keys)
+        ws = workbook_sheet("Safety Instructions", basic_headers)
         data_list = []
         for row in data:
             row_dict = dict(row)
@@ -8361,39 +6347,12 @@ def export_safety_instruction_excel():
                     ws.cell(row=row_idx, column=col_idx, value=value)
                     col_idx += 1
 
-        for column in ws.columns:
-            max_length = 0
-            column_letter = column[0].column_letter
-            for cell in column:
-                try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(str(cell.value))
-                except Exception:
-                    pass
-            adjusted_width = min((max_length + 2) * 1.2, 50)
-            ws.column_dimensions[column_letter].width = adjusted_width
-
-        output = io.BytesIO()
-        wb.save(output)
-        output.seek(0)
-
-        filename = f"safety_instruction_{get_korean_time().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-        conn.close()
-
-        return send_file(
-            output,
-            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            as_attachment=True,
-            download_name=filename
-        )
+        return download_sheet(ws, "safety_instruction", scale=1.2, total=total)
 
     except Exception as e:
         logging.error(f"Safety Instruction 엑셀 다운로드 중 오류: {e}")
         import traceback
         logging.error(traceback.format_exc())
-        if conn:
-            conn.close()
         return jsonify({"success": False, "message": str(e)}), 500
 
 # ===== 기준정보 변경요청 엑셀 다운로드 API =====
@@ -8401,10 +6360,7 @@ def export_safety_instruction_excel():
 def export_change_requests_excel():
     """기준정보 변경요청 데이터 엑셀 다운로드"""
     try:
-        import openpyxl
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill
-        import io
+        from controllers.board_exports import workbook_sheet, download_sheet
 
         max_rows = _get_export_row_limit()
 
@@ -8414,82 +6370,73 @@ def export_change_requests_excel():
         created_date_start = request.args.get('created_date_start', '')
         created_date_end = request.args.get('created_date_end', '')
 
-        conn = get_db_connection()
+        from contextlib import closing
+        with closing(get_db_connection()) as conn:
 
-        section_sql = f"""
-            SELECT section_key, section_name, section_order
-            FROM section_config
-            WHERE board_type = 'change_request'
-              AND {sql_is_active_true('is_active', conn)}
-            ORDER BY section_order
-        """
-        sections = conn.execute(section_sql).fetchall()
+            section_sql = f"""
+                SELECT section_key, section_name, section_order
+                FROM section_config
+                WHERE board_type = 'change_request'
+                  AND {sql_is_active_true('is_active', conn)}
+                ORDER BY section_order
+            """
+            sections = conn.execute(section_sql).fetchall()
 
-        where_c_active = sql_is_active_true('is_active', conn)
-        where_c_notdel = sql_is_deleted_false('is_deleted', conn)
-        dyn_sql = f"""
-            SELECT * FROM change_request_column_config
-            WHERE {where_c_active}
-              AND {where_c_notdel}
-            ORDER BY column_order
-        """
-        dynamic_columns_rows = conn.execute(dyn_sql).fetchall()
-        dynamic_columns_all = [dict(row) for row in dynamic_columns_rows]
+            where_c_active = sql_is_active_true('is_active', conn)
+            where_c_notdel = sql_is_deleted_false('is_deleted', conn)
+            dyn_sql = f"""
+                SELECT * FROM change_request_column_config
+                WHERE {where_c_active}
+                  AND {where_c_notdel}
+                ORDER BY column_order
+            """
+            dynamic_columns_rows = conn.execute(dyn_sql).fetchall()
+            dynamic_columns_all = [dict(row) for row in dynamic_columns_rows]
 
-        dynamic_columns = []
-        if sections:
-            for section in sections:
-                section_columns = [col for col in dynamic_columns_all if col.get('tab') == section['section_key']]
-                section_columns.sort(key=lambda x: x.get('column_order', 0))
-                dynamic_columns.extend(section_columns)
-            no_section_columns = [
-                col for col in dynamic_columns_all
-                if not col.get('tab') or not any(section['section_key'] == col.get('tab') for section in sections)
-            ]
-            no_section_columns.sort(key=lambda x: x.get('column_order', 0))
-            dynamic_columns.extend(no_section_columns)
-        else:
-            dynamic_columns = dynamic_columns_all
+            dynamic_columns = []
+            if sections:
+                for section in sections:
+                    section_columns = [col for col in dynamic_columns_all if col.get('tab') == section['section_key']]
+                    section_columns.sort(key=lambda x: x.get('column_order', 0))
+                    dynamic_columns.extend(section_columns)
+                no_section_columns = [
+                    col for col in dynamic_columns_all
+                    if not col.get('tab') or not any(section['section_key'] == col.get('tab') for section in sections)
+                ]
+                no_section_columns.sort(key=lambda x: x.get('column_order', 0))
+                dynamic_columns.extend(no_section_columns)
+            else:
+                dynamic_columns = dynamic_columns_all
 
-        query = f"""
-            SELECT * FROM partner_change_requests
-            WHERE {sql_is_deleted_false('is_deleted', conn)}
-        """
-        params = []
+            query = f"""
+                SELECT * FROM partner_change_requests
+                WHERE {sql_is_deleted_false('is_deleted', conn)}
+            """
+            params = []
 
-        if company_name:
-            query += " AND company_name LIKE %s"
-            params.append(f"%{company_name}%")
-        if business_number:
-            query += " AND business_number LIKE %s"
-            params.append(f"%{business_number}%")
-        if status:
-            query += " AND status = %s"
-            params.append(status)
-        if created_date_start:
-            query += " AND DATE(created_at) >= %s"
-            params.append(created_date_start)
-        if created_date_end:
-            query += " AND DATE(created_at) <= %s"
-            params.append(created_date_end)
+            if company_name:
+                query += " AND company_name LIKE %s"
+                params.append(f"%{company_name}%")
+            if business_number:
+                query += " AND business_number LIKE %s"
+                params.append(f"%{business_number}%")
+            if status:
+                query += " AND status = %s"
+                params.append(status)
+            if created_date_start:
+                query += " AND DATE(created_at) >= %s"
+                params.append(created_date_start)
+            if created_date_end:
+                query += " AND DATE(created_at) <= %s"
+                params.append(created_date_end)
 
-        query += " ORDER BY created_at DESC, id DESC LIMIT %s"
-        params.append(max_rows)
+            query += " ORDER BY created_at DESC, id DESC LIMIT %s"
+            params.append(max_rows)
 
-        change_requests = conn.execute(query, params).fetchall()
+            change_requests = conn.execute(query, params).fetchall()
 
-        def get_display_value(column_key, code_value):
-            if not code_value or code_value == '':
-                return ''
-            try:
-                options = get_dropdown_options_for_display('change_request', column_key)
-                if options:
-                    for option in options:
-                        if option['code'] == code_value:
-                            return option['value']
-                return code_value
-            except Exception:
-                return code_value
+        from common_mapping import export_mapper
+        get_display_value = export_mapper("change_request", dynamic_columns, DB_PATH, extra=("status",))
 
         def format_date(date_value):
             if not date_value:
@@ -8499,24 +6446,11 @@ def export_change_requests_excel():
                 return date_str.split(' ')[0]
             return date_str
 
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "기준정보 변경요청"
-
-        header_font = Font(bold=True, color="FFFFFF")
-        header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-        header_align = Alignment(horizontal="center", vertical="center")
-
         headers = ['요청번호', '회사명', '사업자번호', '상태', '등록일', '수정일']
         for col in dynamic_columns:
             headers.append(col['column_name'])
 
-        for col_idx, header in enumerate(headers, 1):
-            cell = ws.cell(row=1, column=col_idx, value=header)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-
+        ws = workbook_sheet("기준정보 변경요청", headers)
         for row_idx, request_row in enumerate(change_requests, 2):
             request_data = dict(request_row)
 
@@ -8549,48 +6483,16 @@ def export_change_requests_excel():
                         value = value['name']
                     else:
                         value = str(value)
-                elif isinstance(value, list):
-                    if not value:
-                        value = ''
-                    else:
-                        try:
-                            value = pyjson.dumps(value, ensure_ascii=False)
-                        except Exception:
-                            value = str(value)
-                elif col['column_type'] == 'dropdown' and value:
+                elif col['column_type'] == 'dropdown':
                     value = get_display_value(col['column_key'], value)
+                elif isinstance(value, list):
+                    value = pyjson.dumps(value, ensure_ascii=False) if value else ''
                 elif col['column_type'] in ['date', 'datetime'] and value:
                     value = format_date(value)
 
                 ws.cell(row=row_idx, column=col_idx, value=value)
 
-        for column in ws.columns:
-            max_length = 0
-            column_letter = column[0].column_letter
-            for cell in column:
-                try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(str(cell.value))
-                except Exception:
-                    pass
-            adjusted_width = min(max_length + 2, 50)
-            ws.column_dimensions[column_letter].width = adjusted_width
-
-        output = io.BytesIO()
-        wb.save(output)
-        output.seek(0)
-
-        korean_time = get_korean_time()
-        filename = f"기준정보_변경요청_{korean_time.strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-        conn.close()
-
-        return send_file(
-            output,
-            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            as_attachment=True,
-            download_name=filename
-        )
+        return download_sheet(ws, "기준정보_변경요청")
 
     except Exception as e:
         logging.error(f"변경요청 엑셀 다운로드 중 오류: {e}")
@@ -8600,10 +6502,8 @@ def export_change_requests_excel():
 @app.route('/api/partners/export')
 def export_partners_to_excel():
     try:
-        import openpyxl
-        from openpyxl import Workbook
-        from openpyxl.styles import Font, Alignment, PatternFill
-        import io
+        from controllers.board_exports import workbook_sheet, download_sheet
+        conn = None
 
         max_rows = _get_export_row_limit()
 
@@ -8653,136 +6553,48 @@ def export_partners_to_excel():
 
             partners = cursor.execute(query, params).fetchall()
 
-            wb = Workbook()
-            ws = wb.active
-            ws.title = "협력사 기준정보"
+        finally:
+            if conn is not None:
+                conn.close()
 
-            header_font = Font(bold=True, color="FFFFFF")
-            header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-            header_align = Alignment(horizontal="center", vertical="center")
+        headers = [
+            '협력사명', '사업자번호', 'Class', '업종(대분류)', '업종(소분류)',
+            '위험작업여부', '대표자성명', '주소', '평균연령', '매출액',
+            '거래차수', '상시근로자'
+        ]
 
-            headers = [
-                '협력사명', '사업자번호', 'Class', '업종(대분류)', '업종(소분류)',
-                '위험작업여부', '대표자성명', '주소', '평균연령', '매출액',
-                '거래차수', '상시근로자'
-            ]
+        ws = workbook_sheet("협력사 기준정보", headers)
+        for row_idx, partner_row in enumerate(partners, 2):
+            partner = dict(partner_row)
 
-            for col_idx, header in enumerate(headers, 1):
-                cell = ws.cell(row=1, column=col_idx, value=header)
-                cell.font = header_font
-                cell.fill = header_fill
-                cell.alignment = header_align
+            ws.cell(row=row_idx, column=1, value=partner.get('company_name', ''))
+            ws.cell(row=row_idx, column=2, value=partner.get('business_number', ''))
+            ws.cell(row=row_idx, column=3, value=partner.get('partner_class', ''))
+            ws.cell(row=row_idx, column=4, value=partner.get('business_type_major', ''))
+            ws.cell(row=row_idx, column=5, value=partner.get('business_type_minor', ''))
 
-            for row_idx, partner_row in enumerate(partners, 2):
-                partner = dict(partner_row)
+            hazard_work = partner.get('hazard_work_flag', '')
+            hazard_text = '예' if hazard_work == 'O' else '아니오' if hazard_work == 'X' else ''
+            ws.cell(row=row_idx, column=6, value=hazard_text)
 
-                ws.cell(row=row_idx, column=1, value=partner.get('company_name', ''))
-                ws.cell(row=row_idx, column=2, value=partner.get('business_number', ''))
-                ws.cell(row=row_idx, column=3, value=partner.get('partner_class', ''))
-                ws.cell(row=row_idx, column=4, value=partner.get('business_type_major', ''))
-                ws.cell(row=row_idx, column=5, value=partner.get('business_type_minor', ''))
+            ws.cell(row=row_idx, column=7, value=partner.get('representative', ''))
+            ws.cell(row=row_idx, column=8, value=partner.get('address', ''))
+            ws.cell(row=row_idx, column=9, value=partner.get('average_age', ''))
 
-                hazard_work = partner.get('hazard_work_flag', '')
-                hazard_text = '예' if hazard_work == 'O' else '아니오' if hazard_work == 'X' else ''
-                ws.cell(row=row_idx, column=6, value=hazard_text)
+            revenue = partner.get('annual_revenue')
+            if revenue:
+                revenue_text = f"{revenue // 100000000}억원"
+            else:
+                revenue_text = ''
+            ws.cell(row=row_idx, column=10, value=revenue_text)
 
-                ws.cell(row=row_idx, column=7, value=partner.get('representative', ''))
-                ws.cell(row=row_idx, column=8, value=partner.get('address', ''))
-                ws.cell(row=row_idx, column=9, value=partner.get('average_age', ''))
+            ws.cell(row=row_idx, column=11, value=partner.get('transaction_count', ''))
 
-                revenue = partner.get('annual_revenue')
-                if revenue:
-                    revenue_text = f"{revenue // 100000000}억원"
-                else:
-                    revenue_text = ''
-                ws.cell(row=row_idx, column=10, value=revenue_text)
+            workers = partner.get('permanent_workers')
+            workers_text = f"{workers}명" if workers else ''
+            ws.cell(row=row_idx, column=12, value=workers_text)
 
-                ws.cell(row=row_idx, column=11, value=partner.get('transaction_count', ''))
-
-                workers = partner.get('permanent_workers')
-                workers_text = f"{workers}명" if workers else ''
-                ws.cell(row=row_idx, column=12, value=workers_text)
-
-            for column in ws.columns:
-                max_length = 0
-                column_letter = column[0].column_letter
-                for cell in column:
-                    try:
-                        if len(str(cell.value)) > max_length:
-                            max_length = len(str(cell.value))
-                    except Exception:
-                        pass
-                adjusted_width = min(max_length + 2, 50)
-                ws.column_dimensions[column_letter].width = adjusted_width
-
-            output = io.BytesIO()
-            wb.save(output)
-            output.seek(0)
-
-            conn.close()
-
-            filename = f"partners_list_{get_korean_time().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-            return send_file(
-                output,
-                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                as_attachment=True,
-                download_name=filename
-            )
-
-        except Exception as db_error:
-            logging.error(f"협력사 데이터 조회 중 오류: {db_error}")
-            wb = Workbook()
-            ws = wb.active
-            ws.title = "협력사 기준정보"
-
-            headers = [
-                '협력사명', '사업자번호', 'Class', '업종(대분류)', '업종(소분류)',
-                '위험작업여부', '대표자성명', '주소', '평균연령', '매출액',
-                '거래차수', '상시근로자'
-            ]
-
-            header_font = Font(bold=True, color="FFFFFF")
-            header_fill = PatternFill(start_color="366092", end_color="366092", fill_type="solid")
-            header_align = Alignment(horizontal="center", vertical="center")
-
-            for col_idx, header in enumerate(headers, 1):
-                cell = ws.cell(row=1, column=col_idx, value=header)
-                cell.font = header_font
-                cell.fill = header_fill
-                cell.alignment = header_align
-
-            sample_data = [
-                '샘플 협력사', '123-45-67890', 'A', '제조업', '전자제품',
-                '예', '김대표', '서울시 강남구', '35', '100억원', '5', '50명'
-            ]
-            for col_idx, value in enumerate(sample_data, 1):
-                ws.cell(row=2, column=col_idx, value=value)
-
-            for column in ws.columns:
-                max_length = 0
-                column_letter = column[0].column_letter
-                for cell in column:
-                    try:
-                        if len(str(cell.value)) > max_length:
-                            max_length = len(str(cell.value))
-                    except Exception:
-                        pass
-                adjusted_width = min(max_length + 2, 30)
-                ws.column_dimensions[column_letter].width = adjusted_width
-
-            output = io.BytesIO()
-            wb.save(output)
-            output.seek(0)
-
-            filename = f"partners_list_{get_korean_time().strftime('%Y%m%d_%H%M%S')}.xlsx"
-
-            return send_file(
-                output,
-                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                as_attachment=True,
-                download_name=filename
-            )
+        return download_sheet(ws, "partners_list")
 
     except Exception as e:
         logging.error(f"협력사 엑셀 다운로드 중 오류: {e}")
@@ -8927,6 +6739,9 @@ def audit_request_activity(response):
             'endpoint': endpoint,
             'status_code': status_code,
         }
+        if endpoint == 'contract_evaluation.contract_evaluation_detail_page' and request.args.get('panel') == 'grading':
+            scope = 'API'
+            details['automatic_refresh'] = True
         if request.args:
             details['query'] = {
                 key: request.args.getlist(key) if len(request.args.getlist(key)) > 1 else request.args.get(key)
@@ -9452,7 +7267,9 @@ def board_dropdown_audit_summary(board):
         cur.execute("""
             SELECT column_name
             FROM information_schema.columns
-            WHERE table_name = 'dropdown_code_audit'
+            WHERE table_name = 'dropdown_code_audit' AND table_schema = (
+                SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                WHERE c.oid=to_regclass('dropdown_code_audit'))
         """)
         cols = [r[0] for r in cur.fetchall()]
         if 'board_type' in cols:
@@ -9462,7 +7279,7 @@ def board_dropdown_audit_summary(board):
                        COUNT(*) as total_changes,
                        COUNT(DISTINCT column_key) as columns_changed
                 FROM dropdown_code_audit
-                WHERE board_type = %s AND changed_at >= datetime('now','-7 days')
+                WHERE board_type = %s AND changed_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
                 GROUP BY DATE(changed_at)
                 ORDER BY date DESC
                 """,
@@ -9487,7 +7304,7 @@ def board_dropdown_audit_summary(board):
                        COUNT(*) as total_changes,
                        COUNT(DISTINCT column_key) as columns_changed
                 FROM dropdown_code_audit
-                WHERE changed_at >= datetime('now','-7 days')
+                WHERE changed_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
                 GROUP BY DATE(changed_at)
                 ORDER BY date DESC
                 """,
@@ -9701,12 +7518,9 @@ def upload_inline_image():
         upload_dir = os.path.join('uploads', 'content')
         os.makedirs(upload_dir, exist_ok=True)
 
-        # 안전한 파일명
-        import time
+        from attachment_storage import save_upload
         basename = sanitize_filename(file.filename, fallback_prefix='inline')
-        fname = f"{int(time.time())}_{basename}"
-        path = os.path.join(upload_dir, fname)
-        file.save(path)
+        fname = os.path.basename(save_upload(upload_dir, basename, file))
 
         url = f"/uploads/content/{fname}"
         return jsonify({ 'url': url })
@@ -10629,18 +8443,8 @@ if __name__ == "__main__":
     
     # 데이터베이스 초기화 및 동기화 (서버 시작 시 한 번만 실행)
     print("데이터베이스 초기화 중...", flush=True)
-    init_db()
-    start_contract_evaluation_worker()
-    
-    # 일일 동기화 체크 (24시간 경과 시만 동기화)
-    from database_config import maybe_daily_sync
-    if db_config.external_db_enabled:
-        try:
-            print("일일 동기화 체크 중...", flush=True)
-            maybe_daily_sync()
-        except Exception as e:
-            print(f"일일 동기화 체크 중 오류: {e}", flush=True)
-    
+    boot_sync_once()
+
     # JSON 컬럼 설정 동기화 (조건부 - GPT 제안대로 단순화)
     if db_config.config.getboolean('COLUMNS', 'SYNC_ON_STARTUP', fallback=False):
         try:

@@ -2,6 +2,7 @@
 
 import logging
 import configparser
+from time import monotonic
 from typing import Optional
 
 from db.postgres import PostgresConnection
@@ -44,7 +45,13 @@ def get_db_connection(db_path: str = None, timeout: float = 10.0, **_legacy_opti
     lease = request_connection(config, dsn, timeout)
     if lease is not None:
         return lease
-    return PostgresConnection(dsn=dsn, timeout=timeout)
+    started = monotonic()
+    try:
+        return PostgresConnection(dsn=dsn, timeout=timeout)
+    except Exception as exc:
+        logging.error("[TEAM POSTGRES] Direct connection failed elapsed=%.2fs timeout=%ss error=%s",
+                      monotonic() - started, timeout, type(exc).__name__, stacklevel=2)
+        raise
 
 
 def get_postgres_dsn() -> str:

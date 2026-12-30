@@ -7,7 +7,6 @@ import logging
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 from db_connection import get_db_connection
-from db.schema import column_exists
 from list_schema_utils import (
     resolve_child_schema,
     dump_child_schema,
@@ -15,7 +14,7 @@ from list_schema_utils import (
 
 # 시스템/폼 전용 보호 컬럼 키 (관리자 컬럼 설정 화면에서 숨김 + 수정/삭제 금지)
 PROTECTED_KEYS = {"attachments", "detailed_content", "notes", "note", "created_at"}
-JSONB_ONLY_BOARDS = {"subcontract_report", "subcontract_approval"}
+JSONB_ONLY_BOARDS = {"subcontract_report", "subcontract_approval", "change_request"}
 
 def _protected_for_board(board_type: str) -> set[str]:
     per_board = {
@@ -67,7 +66,7 @@ class ColumnConfigService:
         table_map = {
             'accident': 'accidents_cache',
             'safety_instruction': 'safety_instructions',
-            'change_request': 'change_requests',
+            'change_request': 'partner_change_requests',
             'partner_standards': 'partner_standards',
             'follow_sop': 'follow_sop',
             'full_process': 'full_process',
@@ -97,7 +96,10 @@ class ColumnConfigService:
 
     def _ensure_tables_exist(self):
         """필요한 테이블 생성"""
-        conn = get_db_connection(self.db_path)
+        with get_db_connection(self.db_path) as conn:
+            self._prepare_columns(conn)
+
+    def _prepare_columns(self, conn):
         cursor = conn.cursor()
         
         # 컬럼 설정 테이블 (PostgreSQL 전용)
@@ -123,55 +125,49 @@ class ColumnConfigService:
         # 데이터 테이블 체크는 스킵 - 컬럼 설정에는 불필요
         # IQADB 테이블은 존재하지 않을 수 있음
         
-        # 누락 컬럼 보강 (PostgreSQL/SQLite 공용)
-        def _has_column_pg(table: str, col: str) -> bool:
-            try:
-                return column_exists(conn, table, col)
-            except Exception:
-                return False
-
-        def has_column(table: str, col: str) -> bool:
-            return _has_column_pg(table.lower(), col.lower())
+        # A single catalog lookup follows the same search path as the board queries.
+        self._columns = existing = {
+            row["attname"]: row["is_bool"] for row in conn.execute("""
+                SELECT attname, atttypid='boolean'::regtype AS is_bool
+                FROM pg_catalog.pg_attribute
+                WHERE attrelid=to_regclass(%s) AND attnum>0 AND NOT attisdropped
+            """, (self.table_name,)).fetchall()
+        }
 
         def add_column(col: str, ddl: str):
-            try:
-                cursor.execute(f"ALTER TABLE {self.table_name} ADD COLUMN {col} {ddl}")
-            except Exception:
-                # 이미 존재하거나 권한 문제 등은 조용히 무시 (다음 단계로 진행)
-                pass
+            cursor.execute(f"ALTER TABLE {self.table_name} ADD COLUMN IF NOT EXISTS {col} {ddl}")
+            existing[col] = False
 
         # 필수 컬럼 체크/추가
-        if not has_column(self.table_name, 'is_required'):
+        if 'is_required' not in existing:
             add_column('is_required', 'INTEGER DEFAULT 0')
-        if not has_column(self.table_name, 'tab'):
+        if 'tab' not in existing:
             add_column('tab', 'TEXT')
-        if not has_column(self.table_name, 'column_span'):
+        if 'column_span' not in existing:
             add_column('column_span', 'INTEGER DEFAULT 1')
-        if not has_column(self.table_name, 'linked_columns'):
+        if 'linked_columns' not in existing:
             add_column('linked_columns', 'TEXT')
-        if not has_column(self.table_name, 'is_deleted'):
+        if 'is_deleted' not in existing:
             add_column('is_deleted', 'INTEGER DEFAULT 0')
-        if not has_column(self.table_name, 'input_type'):
+        if 'input_type' not in existing:
             add_column('input_type', 'TEXT')
-        if not has_column(self.table_name, 'list_item_type'):
+        if 'list_item_type' not in existing:
             add_column('list_item_type', 'TEXT')
-        if not has_column(self.table_name, 'child_schema'):
+        if 'child_schema' not in existing:
             add_column('child_schema', 'TEXT')
         # 테이블 메타 컬럼 보강
-        if not has_column(self.table_name, 'table_group'):
+        if 'table_group' not in existing:
             add_column('table_group', 'TEXT')
-        if not has_column(self.table_name, 'table_type'):
+        if 'table_type' not in existing:
             add_column('table_type', 'TEXT')
-        if not has_column(self.table_name, 'table_name'):
+        if 'table_name' not in existing:
             add_column('table_name', 'TEXT')
         # 채점 시스템 설정 저장 컬럼 추가
-        if not has_column(self.table_name, 'scoring_config'):
+        if 'scoring_config' not in existing:
             add_column('scoring_config', 'TEXT')
-        if not has_column(self.table_name, 'is_system'):
+        if 'is_system' not in existing:
             add_column('is_system', 'INTEGER DEFAULT 0')
 
-        conn.commit()
-        conn.close()
     
     def list_columns(self, active_only: bool = False) -> List[Dict[str, Any]]:
         """
@@ -411,14 +407,7 @@ class ColumnConfigService:
             elif list_item_type_value is not None:
                 list_item_type_value = self._normalize_list_preset(list_item_type_value)
 
-            # 테이블 컬럼 존재 여부 확인
-            # PostgreSQL: information_schema를 통해 컬럼 정보 조회
-            cursor.execute("""
-                SELECT column_name
-                FROM information_schema.columns
-                WHERE table_name = %s
-            """, (self.table_name,))
-            cols = [col[0] for col in cursor.fetchall()]
+            cols = self._columns
             has_input_type = 'input_type' in cols
             has_list_item_type = 'list_item_type' in cols
             has_table_group = 'table_group' in cols
@@ -431,28 +420,9 @@ class ColumnConfigService:
             # boolean 필드 처리: 대상 컬럼 타입에 따라 안전하게 값 결정
             _to_bool = lambda v: (v in (1, '1', True, 'true', 't', 'T'))
 
-            def _is_boolean_column(cn: str) -> bool:
-                try:
-                    if hasattr(conn, 'is_postgres') and conn.is_postgres:
-                        cursor.execute(
-                            """
-                            SELECT data_type FROM information_schema.columns
-                            WHERE table_name = %s AND column_name = %s
-                            """,
-                            (self.table_name.lower(), cn.lower())
-                        )
-                        row = cursor.fetchone()
-                        return (row and (row[0] == 'boolean'))
-                except Exception:
-                    return False
-                return False
-
             def _bool_param(cn: str, v):
                 b = _to_bool(v)
-                if _is_boolean_column(cn):
-                    return True if b else False
-                # 정수 컬럼 호환
-                return 1 if b else 0
+                return b if cols.get(cn) else int(b)
 
             is_active_val = _bool_param('is_active', column_data.get('is_active', 1))
             is_required_val = _bool_param('is_required', column_data.get('is_required', 0))
@@ -484,24 +454,14 @@ class ColumnConfigService:
                 values.append(column_data.get('table_name'))
 
             # scoring_config 지원: JSON 문자열로 저장
-            try:
-                # PostgreSQL: information_schema를 통해 컬럼 정보 조회
-                cursor.execute("""
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_name = %s
-                """, (self.table_name,))
-                cols2 = [col[0] for col in cursor.fetchall()]
-            except Exception:
-                cols2 = []
-            if 'scoring_config' in column_data and 'scoring_config' in cols2:
+            if 'scoring_config' in column_data and 'scoring_config' in cols:
                 fields.append('scoring_config')
                 sc = column_data.get('scoring_config')
                 if isinstance(sc, (dict, list)):
                     sc = json.dumps(sc, ensure_ascii=False)
                 values.append(sc)
 
-            if 'child_schema' in cols2:
+            if 'child_schema' in cols:
                 fields.append('child_schema')
                 values.append(child_schema_json)
 
@@ -637,14 +597,7 @@ class ColumnConfigService:
             if 'list_item_type' in column_data:
                 column_data['list_item_type'] = preset_value
             
-            # input_type이 지원되는지 확인
-            # PostgreSQL: information_schema를 통해 컬럼 정보 조회
-            cursor.execute("""
-                SELECT column_name
-                FROM information_schema.columns
-                WHERE table_name = %s
-            """, (self.table_name,))
-            columns = [col[0] for col in cursor.fetchall()]
+            columns = self._columns
             has_input_type = 'input_type' in columns
             has_list_item_type = 'list_item_type' in columns
             
@@ -685,25 +638,8 @@ class ColumnConfigService:
                 if field in column_data:
                     update_fields.append(f"{field} = %s")
                     if field in ('is_active','is_required'):
-                        # 필드 타입 확인 후 안전한 값 전달
-                        try:
-                            if hasattr(conn, 'is_postgres') and conn.is_postgres:
-                                cursor.execute(
-                                    """
-                                    SELECT data_type FROM information_schema.columns
-                                    WHERE table_name = %s AND column_name = %s
-                                    """,
-                                    (self.table_name.lower(), field.lower())
-                                )
-                                row = cursor.fetchone()
-                                if row and row[0] == 'boolean':
-                                    update_values.append(True if _to_bool(column_data[field]) else False)
-                                else:
-                                    update_values.append(1 if _to_bool(column_data[field]) else 0)
-                            else:
-                                update_values.append(1 if _to_bool(column_data[field]) else 0)
-                        except Exception:
-                            update_values.append(1 if _to_bool(column_data[field]) else 0)
+                        value = _to_bool(column_data[field])
+                        update_values.append(value if columns.get(field) else int(value))
                     else:
                         # scoring_config는 dict/list면 JSON 문자열로 변환
                         val = column_data[field]
@@ -717,15 +653,7 @@ class ColumnConfigService:
                         update_values.append(val)
             
             if update_fields:
-                # PostgreSQL에서 updated_at 컬럼 확인
-                cursor.execute(
-                    """
-                    SELECT column_name FROM information_schema.columns
-                    WHERE table_name = %s AND column_name = 'updated_at'
-                    """,
-                    (self.table_name.lower(),)
-                )
-                if cursor.fetchone():
+                if 'updated_at' in columns:
                     update_fields.append("updated_at = CURRENT_TIMESTAMP")
 
                 update_values.append(column_id)

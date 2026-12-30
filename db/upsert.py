@@ -158,13 +158,10 @@ def safe_upsert(conn, table: str, data: Dict[str, Any],
     return _upsert_postgresql(cursor, table, data, conflict_cols, update_cols)
 
 
-def _upsert_postgresql(cursor, table: str, data: Dict[str, Any],
-                      conflict_cols: List[str], update_cols: List[str]) -> int:
-    """PostgreSQL용 ON CONFLICT UPSERT"""
-    
-    # timestamp 컬럼들을 INSERT에서 제거하고 DEFAULT 적용되도록 처리
-    timestamp_columns = ['updated_at', 'last_master_sync', 'last_full_sync', 'sync_date', 'first_sync_at', 'created_at']
-    
+_TIMESTAMPS = {'updated_at', 'last_master_sync', 'last_full_sync', 'sync_date', 'first_sync_at', 'created_at'}
+
+
+def _insert_fields(data):
     # INSERT용 컬럼과 값 준비 (timestamp 컬럼은 None이면 제외)
     insert_columns = []
     insert_placeholders = []
@@ -175,7 +172,7 @@ def _upsert_postgresql(cursor, table: str, data: Dict[str, Any],
         if isinstance(val, str) and val.strip() == '':
             val = None
 
-        if col in timestamp_columns and (val is None or val == 'now'):
+        if col in _TIMESTAMPS and (val is None or val == 'now'):
             # timestamp 컬럼이 None이거나 'now'면 INSERT에서 제외 (DEFAULT 적용)
             continue
         else:
@@ -183,10 +180,27 @@ def _upsert_postgresql(cursor, table: str, data: Dict[str, Any],
             insert_placeholders.append('%s')
             insert_values.append(val)
     
+    return insert_columns, insert_placeholders, insert_values
+
+
+def insert_new(conn, table: str, data: Dict[str, Any]) -> int:
+    """신규 등록에서 기존 행을 덮어쓰지 않는다."""
+    from db.schema import quote_identifier
+    columns, placeholders, values = _insert_fields(data)
+    fields = ", ".join(map(quote_identifier, columns))
+    cursor = conn.cursor()
+    cursor.execute(f"INSERT INTO {quote_identifier(table)} ({fields}) "
+                   f"VALUES ({', '.join(placeholders)})", values)
+    return cursor.rowcount
+
+
+def _upsert_postgresql(cursor, table: str, data: Dict[str, Any],
+                      conflict_cols: List[str], update_cols: List[str]) -> int:
+    insert_columns, insert_placeholders, insert_values = _insert_fields(data)
     # UPDATE SET 구성
     update_sets = []
     for col in update_cols:
-        if col in timestamp_columns:
+        if col in _TIMESTAMPS:
             update_sets.append(f"{col} = CURRENT_TIMESTAMP")
         elif col in data and col in insert_columns:
             # INSERT에 포함된 컬럼만 EXCLUDED 사용 가능

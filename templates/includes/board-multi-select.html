@@ -1,0 +1,37 @@
+{# Options may have been saved as codes or, on older posts, labels. #}
+{% set codes = {} %}
+{% set labels = {} %}
+{% for opt in options %}
+    {% set _ = codes.update({opt.code|string: opt}) %}
+    {% set _ = labels.setdefault(opt.value|string, opt) %}
+{% endfor %}
+{% set selected = [] %}
+{% set captions = [] %}
+{% set values = stored if stored is sequence and stored is not string else [stored] %}
+{% for value in values if value is not none and value != '' %}
+    {% set opt = codes.get(value|string) or labels.get(value|string) %}
+    {# Keep legacy/inactive codes for an unchanged control without offering them for selection. #}
+    {% set code = opt.code|string if opt else value|string %}
+    {% if code not in selected %}
+        {% set _ = selected.append(code) %}
+        {% if opt %}{% set _ = captions.append(opt.value) %}{% endif %}
+    {% endif %}
+{% endfor %}
+<div class="dropdown-multi-summary text-muted mb-1" data-summary-for="{{ col.column_key }}">{{ captions|join(', ') if captions else '-' }}</div>
+<div class="dropdown-multi-checkboxes" data-checkbox-for="{{ col.column_key }}" data-section="{{ section.section_key }}">
+    {% for opt in options %}
+    <label class="dropdown-multi-option form-check">
+        <input type="checkbox"
+               class="form-check-input me-2 dropdown-multi-checkbox"
+               value="{{ opt.code }}"
+               data-multi-key="{{ col.column_key }}"
+               data-section="{{ section.section_key }}"
+               {% if opt.code|string in selected %}checked{% endif %}>
+        <span class="form-check-label flex-grow-1">{{ opt.value }}</span>
+    </label>
+    {% endfor %}
+</div>
+<input type="hidden" class="dropdown-multi-hidden-value"
+       data-field="{{ col.column_key }}" data-section="{{ section.section_key }}"
+       data-field-type="dropdown_multi_hidden"
+       value="{{ selected|tojson|forceescape if selected else '' }}">
